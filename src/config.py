@@ -213,6 +213,12 @@ class AuthConfig:
     # Public URL of this server. When set, it advertises the issuer as its
     # authorization server (RFC 9728), so MCP clients can find where to log in.
     resource_url: str | None = None
+    # What MCP clients are told to ask the identity provider for, in the
+    # protected resource metadata and the 401 challenge, when that differs
+    # from what the tokens carry: Entra ID wants api://<app>/mcp.access asked
+    # for and puts mcp.access in scp. MCP_AUTH_SCOPES; empty advertises
+    # required_scopes, as before.
+    advertised_scopes: list[str] = field(default_factory=list)
     # Claims that carry scopes or roles, merged; a dot reaches into an object
     # (realm_access.roles). MCP_AUTH_SCOPE_CLAIMS.
     scope_claims: tuple[str, ...] = DEFAULT_SCOPE_CLAIMS
@@ -285,6 +291,14 @@ class AuthConfig:
                 f"MCP_AUTH_ALGORITHM={self.algorithm} is a shared-secret "
                 "algorithm; set the secret in MCP_AUTH_PUBLIC_KEY, not a JWKS URI."
             )
+        if self.advertised_scopes and not self.resource_url:
+            # Without the metadata nobody is told them: say so rather than
+            # look configured.
+            raise ValueError(
+                "MCP_AUTH_SCOPES is what this server advertises to MCP clients, "
+                "in the metadata MCP_AUTH_RESOURCE_URL turns on: set "
+                "MCP_AUTH_RESOURCE_URL too."
+            )
         if not self.scope_claims:
             raise ValueError("MCP_AUTH_SCOPE_CLAIMS names no claim.")
         unknown = sorted(
@@ -329,6 +343,11 @@ def _load_auth_config() -> AuthConfig:
         resource_url=os.getenv("MCP_AUTH_RESOURCE_URL") or None,
         # Parsed only where they are used, so a stray value cannot stop a
         # server that has authentication off.
+        advertised_scopes=(
+            os.getenv("MCP_AUTH_SCOPES", "").replace(",", " ").split()
+            if mode == "jwt"
+            else []
+        ),
         scope_claims=(
             parse_scope_claims(claims)
             if mode == "jwt" and claims is not None

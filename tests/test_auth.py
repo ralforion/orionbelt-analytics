@@ -148,6 +148,76 @@ def test_a_resource_url_advertises_the_issuer_for_login():
     assert isinstance(provider, RemoteAuthProvider)
 
 
+# --- what MCP clients are told to ask the identity provider for --------------
+
+ENTRA_SCOPES = ["api://oba-app/mcp.access", "offline_access"]
+_METADATA = "http://127.0.0.1/.well-known/oauth-protected-resource/mcp"
+
+
+def test_advertised_scopes_are_read_only_with_authentication_on(monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_SCOPES", "api://oba-app/mcp.access, offline_access")
+    monkeypatch.setenv("MCP_AUTH", "none")
+    assert ConfigManager().get_auth_config().advertised_scopes == []
+    monkeypatch.setenv("MCP_AUTH", "jwt")
+    monkeypatch.setenv("MCP_AUTH_ISSUER", ISSUER)
+    monkeypatch.setenv("MCP_AUTH_AUDIENCE", AUDIENCE)
+    assert ConfigManager().get_auth_config().advertised_scopes == ENTRA_SCOPES
+
+
+def test_advertised_scopes_need_the_metadata_that_carries_them():
+    with pytest.raises(ValueError, match="MCP_AUTH_RESOURCE_URL"):
+        _jwt_config(advertised_scopes=ENTRA_SCOPES).validate()
+
+
+async def _advertised(monkeypatch, **overrides) -> tuple[dict, str]:
+    """The metadata and the 401 challenge the real server answers with."""
+    config = _jwt_config(resource_url="http://127.0.0.1", **overrides)
+    monkeypatch.setattr(mcp, "auth", build_auth_provider(config))
+    async with asgi_server(mcp) as server, server.http_client() as http:
+        metadata = (await http.get(_METADATA)).json()
+        refused = await http.post(
+            server.url,
+            json=_INITIALIZE,
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+    assert refused.status_code == 401
+    return metadata, refused.headers.get("www-authenticate", "")
+
+
+async def test_clients_are_told_to_ask_for_the_advertised_scopes(monkeypatch):
+    """Entra ID wants api://<app>/mcp.access asked for; its tokens say mcp.access.
+
+    Advertising only the required scopes (the tokens' form) made a client ask
+    Entra for no scope of this server's, and get a token it then refused.
+    """
+    metadata, challenge = await _advertised(
+        monkeypatch, advertised_scopes=ENTRA_SCOPES, required_scopes=["mcp.access"]
+    )
+    assert metadata["scopes_supported"] == ENTRA_SCOPES
+    assert metadata["authorization_servers"] == [ISSUER]
+    assert metadata["resource_name"] == "OrionBelt Analytics"
+    assert 'scope="api://oba-app/mcp.access offline_access"' in challenge
+
+
+async def test_without_advertised_scopes_the_required_ones_are_said(monkeypatch):
+    metadata, challenge = await _advertised(monkeypatch, required_scopes=["oba:use"])
+    assert metadata["scopes_supported"] == ["oba:use"]
+    assert 'scope="oba:use"' in challenge
+
+
+async def test_a_token_in_the_short_form_still_gets_through(monkeypatch):
+    """The advertised form is for asking; the check reads what tokens carry."""
+    config = _jwt_config(
+        resource_url="http://127.0.0.1",
+        advertised_scopes=ENTRA_SCOPES,
+        required_scopes=["mcp.access"],
+    )
+    monkeypatch.setattr(mcp, "auth", build_auth_provider(config))
+    token = _token("alice", scp="mcp.access")
+    async with asgi_client(mcp, auth=token) as client:
+        assert any(t.name == "list_databases" for t in await client.list_tools())
+
+
 def test_the_user_is_issuer_and_subject():
     class Token:
         def __init__(self, claims):

@@ -496,6 +496,7 @@ MCP_AUTH_AUDIENCE=orionbelt-analytics
 # Optional
 MCP_AUTH_REQUIRED_SCOPES=oba:use
 MCP_AUTH_RESOURCE_URL=https://analytics.example.com
+MCP_AUTH_SCOPES=oba:use offline_access   # what clients ask for; see below
 ```
 
 The token's issuer and subject (`iss` + `sub`) identify the user; a token
@@ -530,6 +531,62 @@ must name exactly the same issuer -- a trailing slash counts, since tokens are
 checked against `MCP_AUTH_ISSUER` character for character -- and a key set; if
 it cannot be read or does not, the server does not start. Set the key set or key explicitly for air-gapped
 installs; `MCP_AUTH_TOKEN_ENDPOINT` wins over the document's.
+
+### Connecting MCP clients (Entra ID, Okta)
+
+With `MCP_AUTH_RESOURCE_URL` set, the server publishes protected resource
+metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp`, naming
+`MCP_AUTH_ISSUER` as where to sign in, and answers a request without a valid
+token with HTTP 401 and a `WWW-Authenticate` challenge pointing there. An MCP
+client, such as a Claude connector, reads it, signs the user in at the
+identity provider and sends the token it gets. The server only checks tokens;
+it issues none and keeps no sign-in state.
+
+| Setting | Meaning |
+| --- | --- |
+| `MCP_AUTH_RESOURCE_URL` | This server's public base URL; the metadata names `<it>/mcp` as the resource |
+| `MCP_AUTH_SCOPES` | What clients are told to ask the identity provider for: the metadata's `scopes_supported` and the challenge's `scope`. Default: `MCP_AUTH_REQUIRED_SCOPES`. Needs `MCP_AUTH_RESOURCE_URL`, or the server does not start |
+
+`MCP_AUTH_SCOPES` is for identity providers that want a scope asked for in
+another form than the one tokens carry, and for scopes worth asking for that
+a token need not hold: `offline_access`, so the client can renew the user's
+token without a new sign-in. `MCP_AUTH_REQUIRED_SCOPES` stays what tokens must
+carry.
+
+**Client registration.** An identity provider that lets a client register
+itself (dynamic client registration) needs nothing more. Entra ID and Okta
+generally do not: register the MCP client there by hand, with the redirect URI
+the MCP client documents for its connectors, and enter its client ID (and
+secret, for a confidential client) in the client's connector settings.
+
+**Entra ID:**
+
+- `MCP_AUTH_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0`, and
+  this server's app registration on v2 access tokens
+  (`requestedAccessTokenVersion: 2` in its manifest; otherwise the tokens'
+  issuer is `https://sts.windows.net/<tenant-id>/`).
+- `MCP_AUTH_AUDIENCE=<the app's client ID>`: v2 tokens carry it as `aud`.
+- Expose a scope on the app's API, `api://<app>/mcp.access`, and set
+  `MCP_AUTH_SCOPES=api://<app>/mcp.access offline_access`. Tokens carry it as
+  `scp: mcp.access`, so `MCP_AUTH_REQUIRED_SCOPES`, if set, says `mcp.access`.
+- The MCP client is this app (with the redirect URI added) or another app
+  registration with a delegated permission on its API, consented by an admin
+  where the tenant requires it. Either way the tokens are issued for this
+  server's app -- what Entra's on-behalf-of flow needs when a Snowflake
+  connection logs in as the user, with that app as `MCP_AUTH_CLIENT_ID`
+  ([Warehouse single sign-on](warehouse-sso.md#snowflake)).
+- OrionBelt's tiers come from app roles, in the `roles` claim:
+  `MCP_AUTH_SCOPE_MAP=Analysts=oba:read,Modelers=oba:write`.
+
+**Okta:**
+
+- A custom authorization server, such as `default`:
+  `MCP_AUTH_ISSUER=https://<org>.okta.com/oauth2/default`, and its audience as
+  `MCP_AUTH_AUDIENCE`. Access tokens of the org authorization server are meant
+  for Okta's own APIs, not for this server to check.
+- A scope on that authorization server (`mcp.access`) and an access policy
+  rule granting it to the MCP client; `MCP_AUTH_SCOPES=mcp.access
+  offline_access`, with the refresh token grant allowed for the client.
 
 ### Scopes
 

@@ -47,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep working. Without `MCP_AUTH_JWKS_URI` or `MCP_AUTH_PUBLIC_KEY`, the key
   set (and the token endpoint, for warehouse sign-in) comes from the
   issuer's discovery document at startup. See docs/configuration.md.
+- **MCP connectors through Entra ID and Okta.** `MCP_AUTH_SCOPES` says what
+  MCP clients ask the identity provider for, in the protected resource
+  metadata and the 401 challenge, apart from what tokens must carry: Entra
+  ID wants `api://<app>/mcp.access` asked for and puts `mcp.access` in
+  `scp`, so advertising the required scopes made a client ask for no scope
+  of this server's and get a token it refused. `offline_access` can be asked
+  for too. The metadata names the resource `OrionBelt Analytics`. The guide
+  covers registering the connector by hand, as neither offers dynamic client
+  registration, and both providers' setup; the server still issues no
+  tokens and keeps no sign-in state, as OrionBelt Semantic Layer's MCP
+  server does.
 - **Sketches of the fix**: a fan-trap finding carries `example` when the
   query's shape says how to write it instead -- `union_all_legs`, one leg
   per fact combined by `UNION ALL`, when both tables are summed (sales lines
