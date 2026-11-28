@@ -122,10 +122,16 @@ def build_auth_provider(config: AuthConfig) -> AuthProvider | None:
     )
     if not config.resource_url:
         return verifier
+    # What clients ask the identity provider for, when it is not the form the
+    # tokens carry (Entra ID). Unset, both say the required scopes, as before.
+    advertised = config.advertised_scopes or None
     return RemoteAuthProvider(
         token_verifier=verifier,
         authorization_servers=[config.issuer],  # type: ignore[list-item]
         base_url=config.resource_url,
+        scopes_supported=advertised,
+        challenge_scopes=advertised,
+        resource_name="OrionBelt Analytics",
     )
 
 
