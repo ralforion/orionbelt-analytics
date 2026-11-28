@@ -33,9 +33,15 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 # Upper bound on one write, whatever the client reports. ChromaDB 1.5 allows
-# 5,461; capping below it keeps the payload of a single call modest and leaves
-# room for a build that reports a larger figure than it can hold.
-DEFAULT_MAX_WRITE_BATCH = 2000
+# 5,461; capping far below it keeps the payload of a single call modest, leaves
+# room for a build that reports a larger figure than it can hold -- and bounds
+# how long one write holds the GIL. ChromaDB's native write keeps it for the
+# whole call, so while indexing writes in a worker thread, the event loop gets
+# a turn only between two writes: at 300 tables of 12 columns the longest wait
+# was 300-370 ms in writes of 2,000 (the cap before) and is about 60 ms in
+# writes of 128, which take 10-30% longer in all -- in the worker, not on the
+# loop.
+DEFAULT_MAX_WRITE_BATCH = 128
 
 # Every element_type the store can hold. Keep in step with the embedder's
 # create_*_embedding methods -- get_statistics() reports a per-type breakdown
@@ -315,24 +321,32 @@ class ChromaDBVectorStore:
         # Upsert for the same reason as add_element: this is the path
         # discover_schema takes, and it runs again every time a schema is
         # rediscovered.
-        #
-        # In chunks the backend accepts. A wide schema reaches thousands of
-        # elements -- 500 tables of 20 columns is over 10,000 -- and ChromaDB
-        # refuses a single write past its own maximum, so one call would have
-        # failed on exactly the schemas that need the index most.
-        batch_size = self._max_write_batch()
         try:
-            for start in range(0, len(ids), batch_size):
-                stop = start + batch_size
-                self.collection.upsert(
-                    ids=ids[start:stop],
-                    embeddings=embeddings[start:stop],
-                    metadatas=metadatas[start:stop],
-                )
+            self._upsert_in_chunks(ids, embeddings, metadatas)
             logger.info(f"Stored {len(elements)} elements in ChromaDB vector store")
         except Exception as e:
             logger.error(f"Failed to store elements: {e}")
             raise
+
+    def _upsert_in_chunks(
+        self, ids: list[Any], embeddings: list[Any], metadatas: list[Any]
+    ) -> None:
+        """Upsert in writes the backend accepts.
+
+        A wide schema reaches thousands of elements -- 500 tables of 20 columns
+        is over 10,000 -- and ChromaDB refuses a single write past its own
+        maximum, so one call would fail on exactly the schemas that need the
+        index most. Small writes also let the event loop run between them when
+        this runs in a worker (see ``DEFAULT_MAX_WRITE_BATCH``).
+        """
+        batch_size = self._max_write_batch()
+        for start in range(0, len(ids), batch_size):
+            stop = start + batch_size
+            self.collection.upsert(
+                ids=ids[start:stop],
+                embeddings=embeddings[start:stop],
+                metadatas=metadatas[start:stop],
+            )
 
     def _max_write_batch(self) -> int:
         """How many elements the client accepts in one write.
@@ -778,10 +792,10 @@ class ChromaDBVectorStore:
 
             # Upsert, so restoring over a collection that already holds some
             # of these ids replaces them rather than keeping what was there.
-            if ids:
-                self.collection.upsert(
-                    ids=ids, embeddings=embeddings, metadatas=metadatas
-                )
+            # In chunks: in one write, restoring a schema of more elements
+            # than ChromaDB takes at once (5,461) failed, so a wide schema
+            # indexed fine and then never came back.
+            self._upsert_in_chunks(ids, embeddings, metadatas)
 
             logger.info(
                 f"Imported ChromaDB vector store ({len(ids)} elements) from {filepath}"

@@ -109,6 +109,9 @@ async def _save_graphrag_state(
     manager = pinned.graphrag.graphrag_manager
     output_dir = ensure_output_dir()
 
+    # Not started while another schema's indexing on this connection is
+    # writing its vectors, which would save half of them.
+    await manager.settled()
     snapshot_files = await asyncio.to_thread(
         manager.save_state, output_dir, version, schema_name
     )
@@ -488,7 +491,10 @@ async def _auto_initialize_graphrag_background(
             if not accumulate:
                 # First schema — initialize from scratch
                 logger.info(f"Initializing GraphRAG for schema '{schema_name}'...")
-                graphrag.graphrag_manager = GraphRAGManager(
+                # In a worker: the first one in a process imports the embedding
+                # backend and opens ChromaDB, 1.5 s that held the loop.
+                graphrag.graphrag_manager = await asyncio.to_thread(
+                    GraphRAGManager,
                     connection_id=pinned.connection_id,
                     schema_name=schema_name,
                 )
@@ -682,7 +688,9 @@ async def initialize_graphrag(
         async with _index_lock(graph_pin.graphrag):
             accumulate = graph_pin.graphrag.graphrag_manager is not None
             if not accumulate:
-                graph_pin.graphrag.graphrag_manager = GraphRAGManager(
+                # In a worker, as in the background initialization.
+                graph_pin.graphrag.graphrag_manager = await asyncio.to_thread(
+                    GraphRAGManager,
                     embedding_model=embedding_model,
                     embedding_dimension=384,
                     connection_id=graph_pin.connection_id,
@@ -829,9 +837,23 @@ async def graphrag_add_semantic_context(
         return err
 
     try:
-        result = session.graphrag_manager.add_semantic_context(
-            target=target, context=context
-        )
+        # Not into a schema half-written by an indexing in progress: its own
+        # replace-or-add check reads the index it writes. The manager and the
+        # connection are taken before the wait and checked after it: a
+        # connect_database meanwhile would otherwise send the context into
+        # the newly connected database's index, shared by its sessions.
+        pinned = pin_connection(session)
+        manager = session.graphrag_manager
+        await manager.settled()
+        if not still_connected(session, pinned) or (
+            session.graphrag_manager is not manager
+        ):
+            return connection_changed_response(
+                services,
+                f"the context for {target} was waiting for an indexing",
+                "add_semantic_context()",
+            )
+        result = manager.add_semantic_context(target=target, context=context)
 
         if result.get("searchable"):
             await notify_client(ctx, f"Indexed semantic context for {target}")
@@ -1483,7 +1505,21 @@ async def graphrag_overview(
         return err
 
     try:
-        overview = session.graphrag_manager.get_schema_overview()
+        # Read from the manager waited on, and only if it is still the
+        # session's: after a connect_database meanwhile, it would describe
+        # another database than the one asked about.
+        pinned = pin_connection(session)
+        manager = session.graphrag_manager
+        await manager.settled()
+        if not still_connected(session, pinned) or (
+            session.graphrag_manager is not manager
+        ):
+            return connection_changed_response(
+                services,
+                "the overview was waiting for an indexing",
+                "graphrag_search(overview=True)",
+            )
+        overview = manager.get_schema_overview()
 
         await notify_client(
             ctx, f"Generated schema overview for: {overview['schema_name']}"
