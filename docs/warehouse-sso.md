@@ -43,7 +43,7 @@ DB_FINANCE_DATABRICKS_SCHEMA=gold
 | `DB_<NAME>_AUTH` | `service` (default) or `user` |
 | `DB_<NAME>_OAUTH_CLIENT_ID` | Databricks: only for a service-principal federation policy |
 | `DB_<NAME>_OAUTH_EXCHANGE` | Snowflake: `entra_obo` (Entra ID's on-behalf-of flow) or `token_exchange` (RFC 8693: Okta, Keycloak) |
-| `DB_<NAME>_OAUTH_SCOPE` | Snowflake: what to ask for, e.g. `api://<Snowflake app ID>/session:role-any`, `session:role:ANALYST`; required for `entra_obo` |
+| `DB_<NAME>_OAUTH_SCOPE` | Snowflake: what to ask for, e.g. `api://<Snowflake app ID>/session:role-any` (the integration must allow any role, see [Snowflake](#snowflake)), `session:role:ANALYST`; required for `entra_obo` |
 | `DB_<NAME>_OAUTH_AUDIENCE` | Snowflake with `token_exchange`: Okta's authorization server audience, Keycloak's target client |
 | `DB_<NAME>_WORKFORCE_PROVIDER` | BigQuery: `//iam.googleapis.com/locations/global/workforcePools/<pool>/providers/<provider>` |
 | `DB_<NAME>_WORKFORCE_USER_PROJECT` | BigQuery: the project billed for the exchange; the connection's project by default |
@@ -97,8 +97,8 @@ pooled, so every query reads the current one.
 
 Snowflake trusts the identity provider through an **External OAuth security
 integration**, which names its issuer, its key set, the audience of the
-Snowflake tokens, and which token claim matches which Snowflake user, for
-example:
+Snowflake tokens, which token claim matches which Snowflake user, and
+whether a token may use any of the user's roles, for example:
 
 ```sql
 CREATE SECURITY INTEGRATION oba_external_oauth
@@ -109,23 +109,36 @@ CREATE SECURITY INTEGRATION oba_external_oauth
   EXTERNAL_OAUTH_JWS_KEYS_URL = 'https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys'
   EXTERNAL_OAUTH_AUDIENCE_LIST = ('api://<Snowflake app ID>')
   EXTERNAL_OAUTH_TOKEN_USER_MAPPING_CLAIM = 'upn'
-  EXTERNAL_OAUTH_SNOWFLAKE_USER_MAPPING_ATTRIBUTE = 'login_name';
+  EXTERNAL_OAUTH_SNOWFLAKE_USER_MAPPING_ATTRIBUTE = 'login_name'
+  EXTERNAL_OAUTH_ANY_ROLE_MODE = 'ENABLE';  -- for session:role-any, below
 ```
 
 See Snowflake's External OAuth documentation for your identity provider; the
 values above are Entra ID's shape. Every user who signs in needs a Snowflake
 user whose login name matches the claim.
 
+The scope you ask for and the integration must agree on the role:
+
+| Scope | The integration | The role |
+| --- | --- | --- |
+| `session:role-any` | `EXTERNAL_OAUTH_ANY_ROLE_MODE = 'ENABLE'`, or `'ENABLE_FOR_PRIVILEGE'` for only the roles granted `USE_ANY_ROLE` on the integration | `SNOWFLAKE_ROLE` when set, else the user's default role |
+| `session:role:<ROLE>` | nothing more | `<ROLE>` only; `SNOWFLAKE_ROLE`, if set, must be it |
+
+Left at its default (`DISABLE`), the integration refuses a `session:role-any`
+token: the identity provider issues it, and Snowflake still turns the login
+down.
+
 - **Entra ID** (`entra_obo`): register a Snowflake resource application with
   a `session:role-any` (or per-role) scope, give our client permission to it,
-  and set `DB_<NAME>_OAUTH_SCOPE=api://<Snowflake app ID>/session:role-any`.
+  and set `DB_<NAME>_OAUTH_SCOPE=api://<Snowflake app ID>/session:role-any`
+  (or `.../session:role:<ROLE>`).
 - **Okta, Keycloak** (`token_exchange`): allow our client the token exchange
-  for the Snowflake audience, and set `DB_<NAME>_OAUTH_AUDIENCE` (and a
-  `session:role:<ROLE>` scope where the integration expects one).
+  for the Snowflake audience, set `DB_<NAME>_OAUTH_AUDIENCE`, and ask for one
+  of the two scopes with `DB_<NAME>_OAUTH_SCOPE` where the integration reads
+  roles from the token.
 
-`SNOWFLAKE_ROLE`, when set, is still requested; otherwise the user's default
-role applies. The connection pool is kept: each connection it opens, or
-reopens when the check on checkout finds one gone, reads the current token.
+The connection pool is kept: each connection it opens, or reopens when the
+check on checkout finds one gone, reads the current token.
 
 ## BigQuery
 
