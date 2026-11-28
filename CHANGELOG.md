@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-11-28
+
 ### Added
 - **Warehouse single sign-on for Databricks.** A named connection with
   `DB_<NAME>_AUTH=user` runs each user's queries as that user: their
@@ -83,6 +85,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   right, both passed). 38 cases, 16 wrong; OBQC blocks 14 with declared or
   checked keys, 12 of them with a sketch of the fix, and lets 21 of the 22
   right answers through.
+
+### Changed
+- **`connect_database(db_type=...)` with named connections of that type**
+  connects to the named connection, or, when there are several, asks which
+  (`database=<name>`). It used to connect with the type's unprefixed
+  variables, which for named connections are only their shared defaults --
+  and so could step around a named connection's `DB_<NAME>_AUTH=user` with
+  the service login. A type without named connections connects as before.
 
 ### Fixed
 - **Indexing GraphRAG held up every other session.** The embedding already
