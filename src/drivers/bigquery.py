@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import MetaData, create_engine, event, inspect, text
@@ -53,6 +54,41 @@ def _name_client(
     client = cparams.get("client")
     if client is not None:
         client._connection.user_agent = CLIENT_NAME
+
+
+def _user_client(
+    project_id: str, dataset: str, token: Callable[[], str]
+) -> Callable[..., None]:
+    """A ``do_connect`` listener giving each connection a client as the user.
+
+    In a worker thread, with the token renewed before the call; it never
+    exchanges. The credentials carry no refresh token: the next connection
+    gets the next one.
+
+    The client carries the connection's dataset as its queries' default, as
+    the one the dialect builds for a service login does: with
+    ``user_supplied_client`` the dialect leaves that to whoever makes the
+    client, and ``SELECT * FROM orders`` would find no ``orders``.
+    """
+
+    def give_client(
+        _dialect: Any, _record: Any, _args: Any, cparams: dict[str, Any]
+    ) -> None:
+        from google.cloud import bigquery
+        from google.oauth2.credentials import Credentials
+
+        job_config = None
+        if dataset:
+            job_config = bigquery.QueryJobConfig(
+                default_dataset=f"{project_id}.{dataset}"
+            )
+        cparams["client"] = bigquery.Client(
+            project=project_id,
+            credentials=Credentials(token=token()),
+            default_query_job_config=job_config,
+        )
+
+    return give_client
 
 
 def _valid_project_id(project_id: str) -> bool:
@@ -115,8 +151,11 @@ class BigQueryDriver(DatabaseDriver):
         """
         project_id = params.get("project_id")
         dataset = params.get("dataset", "")
-        credentials_path = params.get("credentials_path")
-        credentials_json = params.get("credentials_json")
+        # A user login: a callable giving the signed-in user's current Google
+        # token each time a connection opens; no key file, no inline key.
+        token_provider: Callable[[], str] | None = params.get("token_provider")
+        credentials_path = None if token_provider else params.get("credentials_path")
+        credentials_json = None if token_provider else params.get("credentials_json")
 
         try:
             if not project_id:
@@ -141,7 +180,13 @@ class BigQueryDriver(DatabaseDriver):
             # accepted and then ignored, so a connection configured as one
             # service account ran as whatever the environment signed in as.
             engine_kwargs: dict[str, Any] = {}
-            if credentials_path:
+            if token_provider is not None:
+                # The dialect builds no client of its own; each connection gets
+                # one with the user's token (below).
+                connection_string = (
+                    f"bigquery://{project_id}/{dataset}?user_supplied_client=true"
+                )
+            elif credentials_path:
                 connection_string = f"bigquery://{project_id}/{dataset}?credentials_path={credentials_path}"
             elif credentials_json:
                 try:
@@ -176,6 +221,12 @@ class BigQueryDriver(DatabaseDriver):
                 # a TypeError.
                 **engine_kwargs,
             )
+            if token_provider is not None:
+                event.listen(
+                    self.engine,
+                    "do_connect",
+                    _user_client(project_id, dataset, token_provider),
+                )
             event.listen(self.engine, "do_connect", _name_client)
             self.metadata = MetaData()
 

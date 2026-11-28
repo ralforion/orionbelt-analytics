@@ -62,16 +62,64 @@ class FakeBigQueryHTTP:
 
 @pytest.fixture
 def bigquery_http():
-    """The HTTP session of every client the dialect creates."""
-    http = FakeBigQueryHTTP()
+    """The HTTP session of every client: the dialect's, and the driver's own.
 
-    def client(**kwargs: Any) -> bigquery.Client:
-        return bigquery.Client(
-            project="p", credentials=AnonymousCredentials(), _http=http
+    The dialect's keeps the job configuration the dialect gives it, the
+    driver's (a user login, ``user_supplied_client``) everything the driver
+    gives it, so what each sends is what it would send BigQuery.
+    """
+    http = FakeBigQueryHTTP()
+    real_client = bigquery.Client
+
+    def dialect_client(**kwargs: Any) -> bigquery.Client:
+        return real_client(
+            project="p",
+            credentials=AnonymousCredentials(),
+            _http=http,
+            default_query_job_config=kwargs.get("default_query_job_config"),
         )
 
-    with patch("sqlalchemy_bigquery._helpers.create_bigquery_client", client):
+    def driver_client(**kwargs: Any) -> bigquery.Client:
+        return real_client(**kwargs, _http=http)
+
+    with (
+        patch("sqlalchemy_bigquery._helpers.create_bigquery_client", dialect_client),
+        patch("google.cloud.bigquery.Client", driver_client),
+    ):
         yield http
+
+
+def _default_dataset(request: dict[str, Any]) -> Any:
+    return json.loads(request["data"]).get("defaultDataset")
+
+
+def test_a_user_login_queries_the_dataset_a_service_login_does(bigquery_http):
+    """``SELECT * FROM orders`` must find the connection's dataset's ``orders``.
+
+    With ``user_supplied_client`` the dialect sets no default dataset on the
+    client: the driver's own client has to.
+    """
+    assert BigQueryDriver().connect(project_id="analytics-prod", dataset="sales")
+    assert BigQueryDriver().connect(
+        project_id="analytics-prod", dataset="sales", token_provider=lambda: "ya29.u"
+    )
+
+    service, user = bigquery_http.requests
+    assert _default_dataset(service) == {
+        "projectId": "analytics-prod",
+        "datasetId": "sales",
+    }
+    assert _default_dataset(user) == _default_dataset(service)
+    assert user["headers"]["User-Agent"].startswith(f"{CLIENT_NAME} gl-python/")
+
+
+def test_a_user_login_without_a_dataset_sets_none(bigquery_http):
+    assert BigQueryDriver().connect(
+        project_id="analytics-prod", dataset="", token_provider=lambda: "ya29.u"
+    )
+
+    (user,) = bigquery_http.requests
+    assert _default_dataset(user) is None
 
 
 def test_connect_runs_its_test_query(bigquery_http):
