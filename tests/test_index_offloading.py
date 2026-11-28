@@ -1,9 +1,10 @@
-"""Indexing a schema embeds off the event loop, and one schema at a time.
+"""Indexing a schema embeds and writes off the event loop, one schema at a time.
 
 Embedding is 99% of indexing on MiniLM, the default backend: 8.2 s of the 8.3 s
 a 60-table schema costs. It ran on the event loop, so every other session on
-the server was frozen for that whole time. It runs in a worker now, and only the
-writes to the shared graph and vector store happen back on the loop.
+the server was frozen for that whole time. It runs in a worker now, and so do
+the vector store's writes, the next 0.8 s at 300 tables; only the graph is
+published back on the loop, and searches wait until it is.
 
 That changes what can interleave, which is the other half of these tests: two
 indexings on one connection used to be serialized by the blocked loop, and are
@@ -197,6 +198,347 @@ class TestOneIndexingAtATime:
             ["analytics:new", "public:add"],
         )
 
+    async def test_the_manager_is_built_in_another_thread(self, monkeypatch):
+        """The first one in a process imports the backend and opens ChromaDB."""
+        threads: list[int] = []
+
+        class Recording:
+            def __init__(self, **_kw):
+                threads.append(threading.get_ident())
+                self.graph_retriever = Mock()
+                self.graph_retriever.graph.number_of_nodes.return_value = 1
+                self._schema_names: list[str] = []
+
+            async def aindex_schema(self, **_kw):
+                pass
+
+        session = Mock()
+        session.graphrag = GraphRAGState()
+        session.connection_id = "conn-1"
+        monkeypatch.setattr(handler, "GraphRAGManager", Recording)
+        monkeypatch.setattr(handler, "_save_graphrag_state", _noop)
+        monkeypatch.setattr(handler, "update_workspace_section", _noop)
+        monkeypatch.setattr(handler, "_table_info_to_dict", lambda t: t)
+        monkeypatch.setattr(handler, "_view_info_to_dict", lambda v: v)
+        monkeypatch.setenv("AUTO_ONTOLOGY", "false")
+
+        await handler._auto_initialize_graphrag_background(
+            "public", _tables(1), session, Mock()
+        )
+
+        assert threads and threads[0] != threading.get_ident()
+
+
+def _hold_vector_writes(manager: GraphRAGManager, monkeypatch) -> tuple[Any, Any]:
+    """Make the manager's vector writes wait for a release.
+
+    Returns:
+        An event set once the writes have started, and the release.
+    """
+    started, release = threading.Event(), threading.Event()
+    real = manager._write_vectors
+
+    def held(embeddings, dropped):
+        started.set()
+        assert release.wait(timeout=10)
+        real(embeddings, dropped)
+
+    monkeypatch.setattr(manager, "_write_vectors", held)
+    return started, release
+
+
+class TestVectorWritesLeaveTheLoop:
+    """After embedding, the vector store's writes held the loop next: 0.8 s
+    at 300 tables of 12 columns, nearly all of indexing on TF-IDF."""
+
+    async def test_they_run_in_another_thread(self, manager, monkeypatch):
+        threads: list[int] = []
+        real = manager.vector_store.add_elements_batch
+
+        def record(elements):
+            threads.append(threading.get_ident())
+            return real(elements)
+
+        monkeypatch.setattr(manager.vector_store, "add_elements_batch", record)
+
+        await manager.aindex_schema(_tables(), "public", accumulate=False)
+
+        assert threads and threading.get_ident() not in threads
+        assert manager.vector_store.get_statistics()["total_elements"] > 0
+
+    async def test_the_loop_runs_while_they_write(self, manager, monkeypatch):
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        ticks = 0
+
+        async def tick() -> None:
+            nonlocal ticks
+            while not release.is_set():
+                ticks += 1
+                await asyncio.sleep(0)
+
+        indexing = asyncio.create_task(
+            manager.aindex_schema(_tables(), "public", accumulate=False)
+        )
+        ticking = asyncio.create_task(tick())
+        assert await asyncio.to_thread(started.wait, 10), "writes never started"
+        release.set()
+        await indexing
+        await ticking
+
+        assert ticks > 0
+        assert manager.graph_retriever.graph.number_of_nodes() == 2
+
+
+class TestSearchesSeeTheSchemaWhole:
+    """With the vectors written from a worker, the index holds some of a
+    schema while the graph holds none of it; searches wait that out."""
+
+    async def test_a_search_waits_for_the_graph(self, manager, monkeypatch):
+        await manager.aindex_schema(_tables(2), "public", accumulate=False)
+        other = [dict(t, name=f"o_{t['name']}", schema="sales") for t in _tables(2)]
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        nodes_seen: list[int] = []
+        real_search = manager.search_schema
+
+        def search(*args, **kwargs):
+            nodes_seen.append(manager.graph_retriever.graph.number_of_nodes())
+            return real_search(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "search_schema", search)
+
+        indexing = asyncio.create_task(
+            manager.aindex_schema(other, "sales", accumulate=True)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        searching = asyncio.create_task(manager.asearch_schema("value"))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not searching.done(), "the search read a half-written index"
+
+        release.set()
+        await indexing
+        await searching
+
+        assert nodes_seen == [4]
+
+    async def test_nothing_to_wait_for_returns_at_once(self, manager):
+        await manager.settled()
+        await manager.aindex_schema(_tables(), "public", accumulate=False)
+        await manager.settled()
+        assert manager._writing is None
+
+    async def test_a_failed_write_lets_searches_go_on(self, manager, monkeypatch):
+        def fail(_elements):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(manager.vector_store, "add_elements_batch", fail)
+
+        with pytest.raises(RuntimeError, match="disk full"):
+            await manager.aindex_schema(_tables(), "public", accumulate=False)
+
+        await asyncio.wait_for(manager.settled(), timeout=1)
+        assert manager._initialized is False
+
+    async def test_a_cancelled_indexing_holds_searches_until_its_writes_end(
+        self, manager, monkeypatch
+    ):
+        """The worker keeps writing after its task is cancelled."""
+        await manager.aindex_schema(_tables(2), "public", accumulate=False)
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        indexing = asyncio.create_task(
+            manager.aindex_schema(_tables(3), "public", accumulate=True)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+
+        indexing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await indexing
+        waiting = asyncio.create_task(manager.settled())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+
+        release.set()
+        await asyncio.wait_for(waiting, timeout=10)
+        assert manager._writing is None
+
+    async def test_a_cancelled_indexing_still_publishes_the_graph_it_wrote_for(
+        self, manager, monkeypatch
+    ):
+        """Its vectors land; a search let through then must find them joinable.
+
+        Releasing searches with the vectors in and the graph not, a search found
+        public.t2 while the graph held only t0 and t1.
+        """
+        await manager.aindex_schema(_tables(2), "public", accumulate=False)
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        indexing = asyncio.create_task(
+            manager.aindex_schema(_tables(3), "public", accumulate=True)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        indexing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await indexing
+
+        release.set()
+        await asyncio.wait_for(manager.settled(), timeout=10)
+
+        found = {
+            hit["element"]["name"]
+            for hit in await manager.asearch_schema("t2", element_type="table")
+        }
+        assert "t2" in found
+        assert manager.graph_retriever.graph.number_of_nodes() == 3
+
+    async def test_the_next_indexing_writes_after_a_cancelled_ones_writes(
+        self, manager, monkeypatch
+    ):
+        """The caller's lock ends with the cancelled task, not its worker."""
+        started, release = threading.Event(), threading.Event()
+        events: list[str] = []
+        real = manager._write_vectors
+
+        def held(embeddings, dropped):
+            events.append("start")
+            if len(events) == 1:
+                started.set()
+                assert release.wait(timeout=10)
+            real(embeddings, dropped)
+            events.append("end")
+
+        monkeypatch.setattr(manager, "_write_vectors", held)
+        first = asyncio.create_task(
+            manager.aindex_schema(_tables(2), "public", accumulate=False)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        second = asyncio.create_task(
+            manager.aindex_schema(_tables(3), "public", accumulate=False)
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert events == ["start"], "the next writes started alongside"
+
+        release.set()
+        await asyncio.wait_for(second, timeout=10)
+        assert events == ["start", "end", "start", "end"]
+        assert manager.graph_retriever.graph.number_of_nodes() == 3
+
+    async def test_a_cancelled_search_leaves_the_others_waiting(
+        self, manager, monkeypatch
+    ):
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        indexing = asyncio.create_task(
+            manager.aindex_schema(_tables(), "public", accumulate=False)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        first = asyncio.create_task(manager.settled())
+        second = asyncio.create_task(manager.settled())
+        await asyncio.sleep(0)
+
+        first.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        await indexing
+        await asyncio.wait_for(second, timeout=10)
+
 
 async def _noop(*_args: Any, **_kwargs: Any) -> Any:
     return None
+
+
+class _IndexingManager:
+    """A manager with an indexing to wait out; the wait is where a
+    ``connect_database`` can land."""
+
+    def __init__(self) -> None:
+        self.during_wait: Any = None
+        self.written: list[str] = []
+
+    async def settled(self) -> None:
+        if self.during_wait is not None:
+            self.during_wait()
+
+    def add_semantic_context(self, target, context, source="client"):
+        self.written.append(target)
+        return {"element_id": f"semantic:{target}", "searchable": True}
+
+    def get_schema_overview(self) -> dict[str, Any]:
+        return {"schema_name": "public"}
+
+
+def _switching_session() -> tuple[Any, _IndexingManager, _IndexingManager]:
+    """A session on one database that moves to another during the wait."""
+    from src.session import ConnectionRuntime, SessionData
+
+    old_manager, new_manager = _IndexingManager(), _IndexingManager()
+    session = SessionData()
+    old = ConnectionRuntime("old-database")
+    old.graphrag.graphrag_manager = old_manager
+    old.graphrag.graphrag_initialized = True
+    session.bind_runtime(old)
+    session.connection_id = "old-database"
+
+    def reconnect() -> None:
+        session.unbind_runtime()
+        new = ConnectionRuntime("new-database")
+        new.graphrag.graphrag_manager = new_manager
+        new.graphrag.graphrag_initialized = True
+        session.bind_runtime(new)
+        session.connection_id = "new-database"
+
+    old_manager.during_wait = reconnect
+    return session, old_manager, new_manager
+
+
+def _services_for(session: Any) -> Any:
+    from src.handler_context import HandlerContext
+
+    return HandlerContext(
+        get_session_data=lambda _ctx: session,
+        create_error_response=lambda message, code=None, *rest: {
+            "success": False,
+            "error": message,
+            "error_type": code,
+        },
+    )
+
+
+class TestWaitingWorkStaysWithItsDatabase:
+    """After waiting for an indexing, a call writes into the index it waited
+    on, and only while the session is still on that database: the newly
+    connected database's index is shared by every session on it."""
+
+    async def test_semantic_context_is_not_written_into_another_database(self):
+        session, old, new = _switching_session()
+
+        result = await handler.graphrag_add_semantic_context(
+            Mock(), "orders.total", "revenue", _services_for(session)
+        )
+
+        assert result["error_type"] == "connection_changed"
+        assert old.written == [] and new.written == []
+
+    async def test_an_unchanged_connection_still_writes(self):
+        session, old, _new = _switching_session()
+        old.during_wait = None
+
+        result = await handler.graphrag_add_semantic_context(
+            Mock(), "orders.total", "revenue", _services_for(session)
+        )
+
+        assert result["success"] is True
+        assert old.written == ["orders.total"]
+
+    async def test_the_overview_is_not_another_databases(self):
+        session, _old, _new = _switching_session()
+
+        result = await handler.graphrag_overview(Mock(), _services_for(session))
+
+        assert result["error_type"] == "connection_changed"
