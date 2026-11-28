@@ -838,11 +838,22 @@ async def graphrag_add_semantic_context(
 
     try:
         # Not into a schema half-written by an indexing in progress: its own
-        # replace-or-add check reads the index it writes.
-        await session.graphrag_manager.settled()
-        result = session.graphrag_manager.add_semantic_context(
-            target=target, context=context
-        )
+        # replace-or-add check reads the index it writes. The manager and the
+        # connection are taken before the wait and checked after it: a
+        # connect_database meanwhile would otherwise send the context into
+        # the newly connected database's index, shared by its sessions.
+        pinned = pin_connection(session)
+        manager = session.graphrag_manager
+        await manager.settled()
+        if not still_connected(session, pinned) or (
+            session.graphrag_manager is not manager
+        ):
+            return connection_changed_response(
+                services,
+                f"the context for {target} was waiting for an indexing",
+                "add_semantic_context()",
+            )
+        result = manager.add_semantic_context(target=target, context=context)
 
         if result.get("searchable"):
             await notify_client(ctx, f"Indexed semantic context for {target}")
@@ -1494,8 +1505,21 @@ async def graphrag_overview(
         return err
 
     try:
-        await session.graphrag_manager.settled()
-        overview = session.graphrag_manager.get_schema_overview()
+        # Read from the manager waited on, and only if it is still the
+        # session's: after a connect_database meanwhile, it would describe
+        # another database than the one asked about.
+        pinned = pin_connection(session)
+        manager = session.graphrag_manager
+        await manager.settled()
+        if not still_connected(session, pinned) or (
+            session.graphrag_manager is not manager
+        ):
+            return connection_changed_response(
+                services,
+                "the overview was waiting for an indexing",
+                "graphrag_search(overview=True)",
+            )
+        overview = manager.get_schema_overview()
 
         await notify_client(
             ctx, f"Generated schema overview for: {overview['schema_name']}"

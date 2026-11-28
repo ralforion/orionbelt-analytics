@@ -362,6 +362,34 @@ class TestSearchesSeeTheSchemaWhole:
         await asyncio.wait_for(waiting, timeout=10)
         assert manager._writing is None
 
+    async def test_a_cancelled_indexing_still_publishes_the_graph_it_wrote_for(
+        self, manager, monkeypatch
+    ):
+        """Its vectors land; a search let through then must find them joinable.
+
+        Releasing searches with the vectors in and the graph not, a search found
+        public.t2 while the graph held only t0 and t1.
+        """
+        await manager.aindex_schema(_tables(2), "public", accumulate=False)
+        started, release = _hold_vector_writes(manager, monkeypatch)
+        indexing = asyncio.create_task(
+            manager.aindex_schema(_tables(3), "public", accumulate=True)
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        indexing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await indexing
+
+        release.set()
+        await asyncio.wait_for(manager.settled(), timeout=10)
+
+        found = {
+            hit["element"]["name"]
+            for hit in await manager.asearch_schema("t2", element_type="table")
+        }
+        assert "t2" in found
+        assert manager.graph_retriever.graph.number_of_nodes() == 3
+
     async def test_the_next_indexing_writes_after_a_cancelled_ones_writes(
         self, manager, monkeypatch
     ):
@@ -423,3 +451,94 @@ class TestSearchesSeeTheSchemaWhole:
 
 async def _noop(*_args: Any, **_kwargs: Any) -> Any:
     return None
+
+
+class _IndexingManager:
+    """A manager with an indexing to wait out; the wait is where a
+    ``connect_database`` can land."""
+
+    def __init__(self) -> None:
+        self.during_wait: Any = None
+        self.written: list[str] = []
+
+    async def settled(self) -> None:
+        if self.during_wait is not None:
+            self.during_wait()
+
+    def add_semantic_context(self, target, context, source="client"):
+        self.written.append(target)
+        return {"element_id": f"semantic:{target}", "searchable": True}
+
+    def get_schema_overview(self) -> dict[str, Any]:
+        return {"schema_name": "public"}
+
+
+def _switching_session() -> tuple[Any, _IndexingManager, _IndexingManager]:
+    """A session on one database that moves to another during the wait."""
+    from src.session import ConnectionRuntime, SessionData
+
+    old_manager, new_manager = _IndexingManager(), _IndexingManager()
+    session = SessionData()
+    old = ConnectionRuntime("old-database")
+    old.graphrag.graphrag_manager = old_manager
+    old.graphrag.graphrag_initialized = True
+    session.bind_runtime(old)
+    session.connection_id = "old-database"
+
+    def reconnect() -> None:
+        session.unbind_runtime()
+        new = ConnectionRuntime("new-database")
+        new.graphrag.graphrag_manager = new_manager
+        new.graphrag.graphrag_initialized = True
+        session.bind_runtime(new)
+        session.connection_id = "new-database"
+
+    old_manager.during_wait = reconnect
+    return session, old_manager, new_manager
+
+
+def _services_for(session: Any) -> Any:
+    from src.handler_context import HandlerContext
+
+    return HandlerContext(
+        get_session_data=lambda _ctx: session,
+        create_error_response=lambda message, code=None, *rest: {
+            "success": False,
+            "error": message,
+            "error_type": code,
+        },
+    )
+
+
+class TestWaitingWorkStaysWithItsDatabase:
+    """After waiting for an indexing, a call writes into the index it waited
+    on, and only while the session is still on that database: the newly
+    connected database's index is shared by every session on it."""
+
+    async def test_semantic_context_is_not_written_into_another_database(self):
+        session, old, new = _switching_session()
+
+        result = await handler.graphrag_add_semantic_context(
+            Mock(), "orders.total", "revenue", _services_for(session)
+        )
+
+        assert result["error_type"] == "connection_changed"
+        assert old.written == [] and new.written == []
+
+    async def test_an_unchanged_connection_still_writes(self):
+        session, old, _new = _switching_session()
+        old.during_wait = None
+
+        result = await handler.graphrag_add_semantic_context(
+            Mock(), "orders.total", "revenue", _services_for(session)
+        )
+
+        assert result["success"] is True
+        assert old.written == ["orders.total"]
+
+    async def test_the_overview_is_not_another_databases(self):
+        session, _old, _new = _switching_session()
+
+        result = await handler.graphrag_overview(Mock(), _services_for(session))
+
+        assert result["error_type"] == "connection_changed"

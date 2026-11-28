@@ -864,9 +864,22 @@ async def apply_semantic_names(
             # Only what the generator matched -- see semantic_context_entries.
             applied_names = generator.applied_semantic_names()
             try:
-                await session.graphrag_manager.settled()
+                manager = session.graphrag_manager
+                await manager.settled()
+                # Into the index of the database the names were applied to,
+                # only. The awaits since the ontology was written -- the wait
+                # above among them -- may have seen a connect_database, and
+                # the newly connected database's index is shared by its
+                # sessions.
+                if not still_connected(session, pinned) or (
+                    session.graphrag_manager is not manager
+                ):
+                    raise RuntimeError(
+                        "the connection changed before the names were indexed, "
+                        "so none went into the database now connected"
+                    )
                 for target, context_text in semantic_context_entries(applied_names):
-                    session.graphrag_manager.add_semantic_context(
+                    manager.add_semantic_context(
                         target=target, context=context_text, source="ontology"
                     )
                     indexed_count += 1

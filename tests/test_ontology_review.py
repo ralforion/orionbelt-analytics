@@ -727,6 +727,62 @@ async def test_a_reviewed_name_survives_regeneration(shop_db: Path) -> None:
         assert str(graph.value(nm, OBA.reviewStatus)) == REVIEWED
 
 
+async def test_semantic_names_never_go_into_another_databases_index(
+    shop_db: Path,
+) -> None:
+    """Mirroring applied names into GraphRAG waits for any indexing first.
+
+    A connect_database during that wait binds the session to another
+    database, whose index every session on it shares: the names must not
+    land there, nor in the index left behind.
+    """
+    from src.session import ConnectionRuntime
+
+    written: dict[str, list[str]] = {"old": [], "new": []}
+
+    class Index:
+        def __init__(self, name: str, during_wait: Any = None) -> None:
+            self.name, self.during_wait = name, during_wait
+
+        async def settled(self) -> None:
+            if self.during_wait is not None:
+                self.during_wait()
+
+        def add_semantic_context(self, target, context, source="client"):
+            written[self.name].append(target)
+            return {"element_id": target, "searchable": True}
+
+    async with Client(mcp) as client:
+        on = await _connect(client)
+        session = state_module._server_state.peek_handle(on["connection"])
+
+        def reconnect() -> None:
+            session.unbind_runtime()
+            other = ConnectionRuntime("another-database")
+            other.graphrag.graphrag_manager = Index("new")
+            other.graphrag.graphrag_initialized = True
+            session.bind_runtime(other)
+            session.connection_id = "another-database"
+
+        session.graphrag.graphrag_manager = Index("old", during_wait=reconnect)
+        session.graphrag_initialized = True
+        rename = {
+            "properties": [
+                {
+                    "original_name": "nm",
+                    "table_name": "customers",
+                    "suggested_name": "Customer Name",
+                }
+            ]
+        }
+        applied = await client.call_tool(
+            "apply_semantic_names", {**on, "suggestions": json.dumps(rename)}
+        )
+
+    assert written == {"old": [], "new": []}
+    assert "the connection changed before the names were indexed" in str(applied.data)
+
+
 async def test_marking_reviews_runs_off_the_event_loop(
     shop_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

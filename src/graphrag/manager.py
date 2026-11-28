@@ -573,18 +573,38 @@ class GraphRAGManager:
             if not done.done():
                 done.set_result(None)
 
+        def finish(_: object = None) -> None:
+            # This task stopped waiting (cancelled) or the write failed. Vectors
+            # the worker wrote are in the index, and an upsert cannot be taken
+            # back, so after a write that succeeded the graph that goes with
+            # them is published too -- on the loop, where done callbacks run --
+            # before any search sees either.
+            try:
+                if not writing.cancelled() and writing.exception() is None:
+                    self._publish_graph(
+                        tables_info, schema_name, dropped, accumulate=accumulate
+                    )
+            except Exception as e:
+                logger.error(f"Publishing schema '{schema_name}' failed: {e}")
+            finally:
+                reopen()
+
         try:
             await asyncio.shield(writing)
+        except BaseException:
+            if writing.done():
+                finish()
+            else:
+                # Searches keep waiting until the worker has finished and the
+                # graph is in, not just until this task is gone.
+                writing.add_done_callback(finish)
+            raise
+        try:
             self._publish_graph(
                 tables_info, schema_name, dropped, accumulate=accumulate
             )
         finally:
-            if writing.done():
-                reopen()
-            else:
-                # Cancelled while the worker still writes: searches keep
-                # waiting until it has finished, not just this task.
-                writing.add_done_callback(reopen)
+            reopen()
         logger.info(
             f"Schema '{schema_name}' indexed. Total schemas: {self._schema_names}, "
             f"Total tables: {self.graph_retriever.graph.number_of_nodes()}"
