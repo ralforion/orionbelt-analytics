@@ -56,12 +56,19 @@ def _name_client(
         client._connection.user_agent = CLIENT_NAME
 
 
-def _user_client(project_id: str, token: Callable[[], str]) -> Callable[..., None]:
+def _user_client(
+    project_id: str, dataset: str, token: Callable[[], str]
+) -> Callable[..., None]:
     """A ``do_connect`` listener giving each connection a client as the user.
 
     In a worker thread, with the token renewed before the call; it never
     exchanges. The credentials carry no refresh token: the next connection
     gets the next one.
+
+    The client carries the connection's dataset as its queries' default, as
+    the one the dialect builds for a service login does: with
+    ``user_supplied_client`` the dialect leaves that to whoever makes the
+    client, and ``SELECT * FROM orders`` would find no ``orders``.
     """
 
     def give_client(
@@ -70,8 +77,15 @@ def _user_client(project_id: str, token: Callable[[], str]) -> Callable[..., Non
         from google.cloud import bigquery
         from google.oauth2.credentials import Credentials
 
+        job_config = None
+        if dataset:
+            job_config = bigquery.QueryJobConfig(
+                default_dataset=f"{project_id}.{dataset}"
+            )
         cparams["client"] = bigquery.Client(
-            project=project_id, credentials=Credentials(token=token())
+            project=project_id,
+            credentials=Credentials(token=token()),
+            default_query_job_config=job_config,
         )
 
     return give_client
@@ -209,7 +223,9 @@ class BigQueryDriver(DatabaseDriver):
             )
             if token_provider is not None:
                 event.listen(
-                    self.engine, "do_connect", _user_client(project_id, token_provider)
+                    self.engine,
+                    "do_connect",
+                    _user_client(project_id, dataset, token_provider),
                 )
             event.listen(self.engine, "do_connect", _name_client)
             self.metadata = MetaData()

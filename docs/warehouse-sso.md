@@ -46,7 +46,7 @@ DB_FINANCE_DATABRICKS_SCHEMA=gold
 | `DB_<NAME>_OAUTH_SCOPE` | Snowflake: what to ask for, e.g. `api://<Snowflake app ID>/session:role-any` (the integration must allow any role, see [Snowflake](#snowflake)), `session:role:ANALYST`; required for `entra_obo` |
 | `DB_<NAME>_OAUTH_AUDIENCE` | Snowflake with `token_exchange`: Okta's authorization server audience, Keycloak's target client |
 | `DB_<NAME>_WORKFORCE_PROVIDER` | BigQuery: `//iam.googleapis.com/locations/global/workforcePools/<pool>/providers/<provider>` |
-| `DB_<NAME>_WORKFORCE_USER_PROJECT` | BigQuery: the project billed for the exchange; the connection's project by default |
+| `DB_<NAME>_WORKFORCE_USER_PROJECT` | BigQuery: the project billed for the exchange, on which the pool's users need `roles/serviceusage.serviceUsageConsumer`; the connection's project by default |
 
 Snowflake's token is issued by the identity provider, asked by this server as
 its own confidential client there -- the client the users' tokens are issued
@@ -150,16 +150,24 @@ Cloud organization:
   `MCP_AUTH_AUDIENCE` -- the audience of the tokens your MCP clients send,
   which Google checks;
 - its attribute mapping names the user (`google.subject=assertion.sub`, or
-  the email), and the pool's users are granted BigQuery roles on the project
-  (`roles/bigquery.user`, `roles/bigquery.dataViewer` on the datasets) as
+  the email);
+- the pool's users, as
   `principal://iam.googleapis.com/locations/global/workforcePools/<pool>/subject/<sub>`
-  or a `principalSet`.
+  or a `principalSet`, are granted:
+  - **`roles/serviceusage.serviceUsageConsumer`** (its
+    `serviceusage.services.use`) on the project the exchange is billed to,
+    `DB_<NAME>_WORKFORCE_USER_PROJECT` or else the connection's project.
+    Google requires it for the exchange itself: without it, the sign-in is
+    refused before BigQuery is ever asked;
+  - BigQuery roles: `roles/bigquery.user` on the project, and
+    `roles/bigquery.dataViewer` on the datasets.
 
 The user's token is sent to Google as an ID token
 (`subject_token_type=id_token`), as Google's workforce federation takes an
 OIDC provider's tokens. No secret of this server is involved, and no service
 account key: each connection gets a BigQuery client made from the user's
-current Google token. The exchange is billed to
+current Google token, with the connection's dataset as its queries' default
+dataset, as under the service login. The exchange is billed to
 `DB_<NAME>_WORKFORCE_USER_PROJECT`, else the connection's project.
 
 ## Who the connection is
