@@ -173,6 +173,9 @@ class GraphRAGManager:
         self._schema_name: str | None = schema_name
         self._schema_names: list[str] = []
         self._connection_id: str = connection_id or "default"
+        # Set while a schema's vectors are being written from a worker; done
+        # once the graph that goes with them is published. See settled().
+        self._writing: asyncio.Future[None] | None = None
 
     def _copy_source(
         self,
@@ -319,10 +322,10 @@ class GraphRAGManager:
         Embedding the query is 75 ms of the ~82 a retrieval costs on MiniLM, and
         it ran on the loop for every call. It reads only the text and the
         embedder, so it moves to a worker. The searches stay here: they read
-        the graph and the index, which indexing rewrites on the loop in one
-        block, and on the loop they see it before that block or after it --
-        from a thread they could see it half-way. Near-copies are matched in a
-        worker too, from a snapshot of the tables taken here.
+        the graph and the index, and wait (:meth:`settled`) while indexing is
+        writing a schema into them, so they see it before or after, never
+        half-way. Near-copies are matched in a worker too, from a snapshot of
+        the tables taken here.
 
         Args:
             query: Natural language query or SQL requirement.
@@ -334,6 +337,7 @@ class GraphRAGManager:
             What :meth:`get_query_context` returns.
         """
         embedding = await asyncio.to_thread(self._try_embed, query)
+        await self.settled()
         context, shown = self._query_context(
             query,
             max_tables,
@@ -359,6 +363,7 @@ class GraphRAGManager:
             What :meth:`search_schema` returns.
         """
         embedding = await asyncio.to_thread(self._try_embed, query)
+        await self.settled()
         return self.search_schema(
             query, top_k=top_k, element_type=element_type, query_embedding=embedding
         )
@@ -397,15 +402,30 @@ class GraphRAGManager:
     ) -> None:
         """Write prepared embeddings and the graph into the shared state.
 
-        Synchronous on purpose, with no await inside: every reader of this
-        manager runs on the same event loop, so an atomic block is what lets
-        them see either the schema or not, never a graph mid-rebuild.
+        The synchronous path, both halves in one go; :meth:`aindex_schema`
+        writes the vectors from a worker instead.
 
         Args:
             embeddings: What :meth:`_prepare_schema` produced.
             tables_info: The same table metadata, for the relationship graph.
             schema_name: The schema being indexed.
             accumulate: Add to the existing graph rather than replacing it.
+        """
+        dropped = self._dropped_tables(tables_info, schema_name)
+        self._write_vectors(embeddings, dropped)
+        self._publish_graph(tables_info, schema_name, dropped, accumulate=accumulate)
+
+    def _dropped_tables(
+        self, tables_info: list[dict[str, Any]], schema_name: str
+    ) -> set[str]:
+        """The tables this schema used to hold and no longer reports.
+
+        Args:
+            tables_info: The schema's tables as discovered now.
+            schema_name: The schema being indexed.
+
+        Returns:
+            Their qualified identities.
         """
         # What this schema used to hold and no longer does. Rediscovery is how
         # a dropped table is noticed, and until now nothing acted on it: the
@@ -425,16 +445,26 @@ class GraphRAGManager:
         }
         dropped = self.graph_retriever.tables_of_schema(schema_name) - present
         dropped -= self.graph_retriever.tables_claimed_elsewhere(schema_name, dropped)
+        return dropped
+
+    def _write_vectors(
+        self, embeddings: dict[str, list[Any]], dropped: set[str]
+    ) -> None:
+        """Write a schema's vectors, and delete those of its dropped tables.
+
+        The slow half of publishing -- 0.8 s of 0.83 at 300 tables of 12
+        columns -- and it touches the vector store only, never the graph, so
+        :meth:`aindex_schema` runs it in a worker.
+
+        Args:
+            embeddings: What :meth:`_prepare_schema` produced.
+            dropped: What :meth:`_dropped_tables` found.
+        """
         if dropped:
-            logger.info(
-                f"Schema '{schema_name}' no longer reports {len(dropped)} "
-                f"table(s): {sorted(dropped)}"
-            )
-            self.graph_retriever.remove_tables(dropped)
             try:
                 self.vector_store.delete_tables(sorted(dropped))
             except Exception as e:
-                # The graph is already consistent; a stale vector is a search
+                # The graph will be consistent; a stale vector is a search
                 # nuisance, not a wrong join, so do not fail the discovery.
                 logger.warning(f"Could not delete vectors for dropped tables: {e}")
 
@@ -444,6 +474,34 @@ class GraphRAGManager:
         self.vector_store.add_elements_batch(embeddings["relationships"])
         self.vector_store.add_elements_batch(embeddings["views"])
         self.vector_store.build_index()
+
+    def _publish_graph(
+        self,
+        tables_info: list[dict[str, Any]],
+        schema_name: str,
+        dropped: set[str],
+        *,
+        accumulate: bool,
+    ) -> None:
+        """Put the schema into the relationship graph, and say it is indexed.
+
+        Synchronous on purpose, with no await inside, and run on the event
+        loop, where every reader of the graph runs: one block is what lets
+        them see the graph before or after, never mid-rebuild. It is a few
+        milliseconds at 300 tables.
+
+        Args:
+            tables_info: The table metadata, for the relationship graph.
+            schema_name: The schema being indexed.
+            dropped: What :meth:`_dropped_tables` found.
+            accumulate: Add to the existing graph rather than replacing it.
+        """
+        if dropped:
+            logger.info(
+                f"Schema '{schema_name}' no longer reports {len(dropped)} "
+                f"table(s): {sorted(dropped)}"
+            )
+            self.graph_retriever.remove_tables(dropped)
 
         if accumulate:
             logger.info("Adding to relationship graph...")
@@ -470,13 +528,19 @@ class GraphRAGManager:
         *,
         accumulate: bool,
     ) -> None:
-        """Index a schema with the embedding work off the event loop.
+        """Index a schema with the embedding and the vector writes off the loop.
 
         Embedding is 99% of indexing on the default backend and held the loop
         for its whole duration, so every other session on the server was frozen
         while one schema was indexed -- 8.2 s for 60 tables. It runs in a worker
-        here, and only the writes to the shared graph and vector store happen
-        back on the loop, in one synchronous block.
+        here. So do the vector store's writes, which held the loop next: 0.8 s
+        at 300 tables of 12 columns, the most of indexing on TF-IDF, and once
+        per user under warehouse sign-in, where each user indexes their own.
+        Only the graph is published back on the loop, in one synchronous block.
+
+        Searches wait from the first vector write until that block is done
+        (:meth:`settled`), so they see the schema in the index and the graph
+        together or not at all.
 
         The caller serializes calls per connection: the embedder fits its
         vocabulary as it goes, and two concurrent indexings of one manager would
@@ -491,13 +555,55 @@ class GraphRAGManager:
         embeddings = await asyncio.to_thread(
             self._prepare_schema, tables_info, views_info
         )
-        self._publish_schema(
-            embeddings, tables_info, schema_name, accumulate=accumulate
+        # The writes of an indexing cancelled before this one may still be
+        # running in their worker; the caller's lock ended with that task.
+        await self.settled()
+        dropped = self._dropped_tables(tables_info, schema_name)
+        writing = asyncio.ensure_future(
+            asyncio.to_thread(self._write_vectors, embeddings, dropped)
         )
+        done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._writing = done
+
+        def reopen(_: object = None) -> None:
+            if writing.done() and not writing.cancelled():
+                writing.exception()  # retrieved here, raised by the await below
+            if self._writing is done:
+                self._writing = None
+            if not done.done():
+                done.set_result(None)
+
+        try:
+            await asyncio.shield(writing)
+            self._publish_graph(
+                tables_info, schema_name, dropped, accumulate=accumulate
+            )
+        finally:
+            if writing.done():
+                reopen()
+            else:
+                # Cancelled while the worker still writes: searches keep
+                # waiting until it has finished, not just this task.
+                writing.add_done_callback(reopen)
         logger.info(
             f"Schema '{schema_name}' indexed. Total schemas: {self._schema_names}, "
             f"Total tables: {self.graph_retriever.graph.number_of_nodes()}"
         )
+
+    async def settled(self) -> None:
+        """Return once no schema is half-written into the index.
+
+        While :meth:`aindex_schema` writes a schema's vectors from a worker,
+        the index holds some of them and the graph none: a search then could
+        find tables it cannot join. Await this right before reading the index
+        or the graph synchronously on the loop -- nothing may be awaited in
+        between -- and the read sees the schema in both or in neither. Returns
+        at once when nothing is being indexed.
+        """
+        while (writing := self._writing) is not None:
+            # Shielded: a search that is cancelled must not cancel the wait of
+            # every other one.
+            await asyncio.shield(writing)
 
     def search_schema(
         self,

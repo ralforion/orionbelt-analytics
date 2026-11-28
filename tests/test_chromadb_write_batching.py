@@ -92,6 +92,33 @@ class TestWritesAreChunked:
         assert set(stored["ids"]) == {"t.c0", f"t.c{count - 1}"}
 
 
+class TestARestoreIsChunkedToo:
+    """Restore wrote everything in one call, so a schema of more elements than
+    ChromaDB takes at once (5,461) indexed fine and then never came back."""
+
+    def test_a_restore_takes_several_writes(self, store, tmp_path, monkeypatch):
+        count = DEFAULT_MAX_WRITE_BATCH + 25
+        store.add_elements_batch(_elements(count))
+        saved = tmp_path / "saved.json"
+        store.save(saved)
+        restored = ChromaDBVectorStore(connection_id="restored", schema_name="public")
+        sizes: list[int] = []
+        # On the class: load() clears, which replaces the collection object.
+        collection_type = type(restored.collection)
+        original = collection_type.upsert
+
+        def counting(self: Any, **kwargs: Any) -> Any:
+            sizes.append(len(kwargs["ids"]))
+            return original(self, **kwargs)
+
+        monkeypatch.setattr(collection_type, "upsert", counting)
+        restored.load(saved)
+
+        assert restored.collection.count() == count
+        assert sum(sizes) == count
+        assert max(sizes) <= DEFAULT_MAX_WRITE_BATCH
+
+
 class TestTheBoundComesFromTheClient:
     """The client's own maximum is respected, and capped by ours."""
 

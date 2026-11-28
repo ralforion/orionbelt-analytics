@@ -242,11 +242,14 @@ columns (TF-IDF embeddings, a local DuckDB file, an Apple-silicon laptop):
 | Step | Time per user |
 | --- | --- |
 | Reflecting the schema | 0.4 s, 7 round trips (a warehouse adds its latency to each) |
-| Indexing GraphRAG | 2.8 s |
+| Indexing GraphRAG | 2.9 s, in background workers |
 | Generating an ontology | 5.6 s, when they generate one |
 
-Under the service login, a second session on the same database pays none of
-this: it shares the first one's runtime.
+Indexing does not hold up the other users meanwhile: their calls wait at most
+about 0.07 s for the server (it was 2.8 s), and only a search of the database
+being indexed waits until the schema is in. Under the service login, a second
+session on the same database pays none of this: it shares the first one's
+runtime.
 
 Disk: one workspace and one Chroma directory per user and database.
 `cleanup_workspace` and `cleanup_old_versions` work on the caller's own.

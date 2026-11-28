@@ -167,7 +167,10 @@ async def _restore_workspace_core(
             graphrag_section = schemas[sname].get("graphrag", {})
             if graphrag_section.get("initialized"):
                 try:
-                    manager = GraphRAGManager(
+                    # In a worker, as loading is: opening ChromaDB and the
+                    # embedding backend held the loop.
+                    manager = await asyncio.to_thread(
+                        GraphRAGManager,
                         embedding_dimension=384,
                         connection_id=connection_id,
                         schema_name=sname,

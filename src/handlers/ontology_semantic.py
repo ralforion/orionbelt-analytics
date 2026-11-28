@@ -864,6 +864,7 @@ async def apply_semantic_names(
             # Only what the generator matched -- see semantic_context_entries.
             applied_names = generator.applied_semantic_names()
             try:
+                await session.graphrag_manager.settled()
                 for target, context_text in semantic_context_entries(applied_names):
                     session.graphrag_manager.add_semantic_context(
                         target=target, context=context_text, source="ontology"

@@ -74,6 +74,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   right answers through.
 
 ### Fixed
+- **Indexing GraphRAG held up every other session.** The embedding already
+  ran in a worker, but writing the vectors into ChromaDB and building the
+  manager did not: at 300 tables of 12 columns the server answered no one
+  for 2.8 s, and under warehouse sign-in every user indexes their own. Both
+  run in workers now, the vectors in writes small enough to let the event
+  loop in between: the longest wait is about 0.07 s. A search of the
+  database being indexed waits until its schema is in the index and the
+  graph together, as before.
+- **Restoring a wide GraphRAG index failed**: a schema of more elements than
+  ChromaDB takes in one write (5,461 tables, columns and relationships
+  together: 400 tables of 12 columns are past it) was
+  written back in one, so it indexed fine and never came back from its
+  workspace. It is written in chunks now, as indexing does.
 - **BigQuery project IDs with hyphens** -- nearly all of them, Google's IDs
   being like `my-project-123` -- were refused as invalid identifiers, so most
   projects could not be connected to at all. They are accepted now, hyphens
