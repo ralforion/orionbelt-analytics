@@ -31,6 +31,8 @@ _QueryBody = Annotated[str, Field(max_length=100_000)]
 _DocBody = Annotated[str, Field(max_length=5_000_000)]
 # URIs.
 _Uri = Annotated[str, Field(max_length=2048)]
+# A query result kept by execute_sql_query, e.g. 'qr_3fa91c0e'.
+_ResultId = Annotated[str, Field(max_length=64)]
 
 
 class ReviewItem(BaseModel):

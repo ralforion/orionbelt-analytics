@@ -10,8 +10,10 @@ Each MCP session gets its own SessionData instance containing:
 
 import asyncio
 import logging
+import secrets
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
@@ -276,6 +278,75 @@ class PreparedOntologyCache:
             return len(self._entries)
 
 
+@dataclass(frozen=True)
+class QueryResult:
+    """One query result's rows, as the client received them."""
+
+    rows: list[dict[str, Any]]
+    columns: list[str]
+
+
+class QueryResultCache:
+    """A session's latest query results, by the result ID it was given.
+
+    ``execute_sql_query`` keeps each result that has rows here and returns its
+    ID, so ``generate_chart`` reads the rows on the server. Without it a model
+    charting a result had to copy every row back into the call -- up to 5,000
+    of them, paid for in tokens a second time and open to transcription errors.
+
+    Bounded two ways, least recently used dropped first: by count, and by rows
+    in all, since at 5,000 rows a result ten of them would hold 50,000 rows for
+    one session. The newest result is always kept, whatever its size. Used on
+    the event loop only.
+    """
+
+    def __init__(self, capacity: int = 10, max_rows: int = 20_000) -> None:
+        self._capacity = capacity
+        self._max_rows = max_rows
+        self._entries: OrderedDict[str, QueryResult] = OrderedDict()
+        self._rows = 0
+
+    def put(self, rows: list[dict[str, Any]], columns: list[str]) -> str:
+        """Keep a result and return its new ID.
+
+        Args:
+            rows: The result rows, as returned to the client.
+            columns: The result's column names, in order.
+
+        Returns:
+            The result ID, e.g. ``qr_3fa91c0e``.
+        """
+        result_id = f"qr_{secrets.token_hex(4)}"
+        while result_id in self._entries:
+            result_id = f"qr_{secrets.token_hex(4)}"
+        self._entries[result_id] = QueryResult(rows=rows, columns=columns)
+        self._rows += len(rows)
+        while len(self._entries) > 1 and (
+            len(self._entries) > self._capacity or self._rows > self._max_rows
+        ):
+            _, dropped = self._entries.popitem(last=False)
+            self._rows -= len(dropped.rows)
+        return result_id
+
+    def get(self, result_id: str) -> QueryResult | None:
+        """The result kept under *result_id*, or None if it is not (or no longer).
+
+        Args:
+            result_id: An ID :meth:`put` returned.
+
+        Returns:
+            The result, now the most recently used one, or None.
+        """
+        entry = self._entries.get(result_id)
+        if entry is not None:
+            self._entries.move_to_end(result_id)
+        return entry
+
+    def __len__(self) -> int:
+        """How many results are kept."""
+        return len(self._entries)
+
+
 class ConnectionRuntime:
     """Facts about one database, shared by every session connected to it.
 
@@ -386,6 +457,12 @@ class SessionData:
         # Whether the log has already said that a caller without session or
         # handle was placed here (the sole-session fallback). Once is enough.
         self.fallback_noted: bool = False
+
+        # Rows of this session's latest query results, for generate_chart to
+        # read by result_id. The user's own, like the queries that made them:
+        # never on the shared runtime, where another session could chart them.
+        # Kept across a connection change -- a result stays what it was.
+        self.query_results = QueryResultCache()
 
         # Activity tracking for idle eviction
         self.created_at: datetime = utc_now()

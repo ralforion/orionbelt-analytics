@@ -449,7 +449,7 @@ User: "Show me a bar chart of orders by month"
 
 Claude calls:
 generate_chart(
-  data=[...],  // from previous query
+  result_id="qr_3fa91c0e",  // from the previous execute_sql_query; the server reads the rows
   chart_type="bar",
   x_column="month",
   y_column="order_count",
@@ -850,7 +850,7 @@ semantic_layer.query("revenue by region last quarter")
 → Returns guaranteed-correct SQL with proper joins
 
 Step 5: Visualize (Analytics)
-generate_chart(data=..., chart_type="bar")
+generate_chart(data_source=<the rows semantic_layer returned>, chart_type="bar")
 ```
 
 ### Example: Using Existing OBML Model
@@ -863,7 +863,7 @@ semantic_layer.query("revenue by region last quarter")
 → Uses pre-built OBML model
 
 Step 2: Visualize (Analytics)
-generate_chart(data=..., chart_type="bar")
+generate_chart(data_source=<the rows semantic_layer returned>, chart_type="bar")
 ```
 
 ### Why GraphRAG is Essential (Even with Semantic Layer)

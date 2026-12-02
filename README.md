@@ -238,7 +238,7 @@ connect_database("duckdb") -> list_schemas() -> sample_table_data("events")
 **Query with visualization:**
 
 ```
-execute_sql_query(query) -> generate_chart(data, "bar", ...)
+execute_sql_query(query) -> generate_chart(result_id=..., chart_type="bar", ...)
 ```
 
 `execute_sql_query` runs OBQC validation, security checks, and fan-trap detection before executing — no separate validation step is needed.

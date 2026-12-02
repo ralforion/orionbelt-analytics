@@ -274,13 +274,15 @@ def for_tool(tool: str, session: Any, result: Any) -> list[dict[str, Any]]:
             )
         ]
     if tool == "execute_sql_query":
-        if not data.get("success"):
+        # result_id is there only when the query returned rows to chart.
+        if not data.get("success") or not data.get("result_id"):
             return []
         return [
             _step(
                 "generate_chart",
-                "Optional: chart the result in the chat",
-                data_source="<the result rows>",
+                "Optional: chart the result in the chat; the server reads the "
+                "rows by result_id, so do not copy them",
+                result_id=data["result_id"],
                 chart_type="bar | line | scatter | heatmap",
                 x_column="<column>",
             )

@@ -64,7 +64,7 @@ Successful results of the main tools name the most likely next call, read from t
 | `validate_relationship` | questions; or `graphrag_find_join_path` when refuted |
 | `confirm_join`, `review_ontology` | questions |
 | `graphrag_query_context`, `graphrag_find_join_path`, `plan_composite_query`, `reachable_from`, `measurable_from` | `execute_sql_query` |
-| `execute_sql_query` | `generate_chart` (optional) |
+| `execute_sql_query` | `generate_chart` with the result's `result_id` (optional; only when the query returned rows) |
 
 ## The `connection` Argument
 
@@ -562,11 +562,11 @@ Execute a SQL query with built-in validation, fan-trap protection, and automatic
 **Returns:** Dictionary containing:
 - `success` -- boolean execution result
 - `columns` -- array of column names
-- `rows` -- array of result rows
+- `data` -- array of result rows, one object per row
 - `row_count` -- number of rows returned
+- `result_id` -- present when the query returned rows, e.g. `qr_3fa91c0e`. The session keeps the rows under it, so `generate_chart(result_id=...)` charts them without the rows being sent back
 - `execution_time_ms` -- query execution time in milliseconds
 - `obqc_fan_trap` -- `{evaluated, detected, blocking, findings}`, present on every response. `evaluated: false` means the rules never ran (no ontology loaded, or the request failed before validation) -- treat that as unknown, not as clean. A finding may carry `example`, a sketch of the query to write instead (see [Sketches of the fix](obqc.md#sketches-of-the-fix)).
-- `next_tool` -- suggests `generate_chart` when results contain data
 
 **Key Features:**
 - Requires `connect_database` first
@@ -589,9 +589,10 @@ Generate interactive Plotly charts rendered via MCP Apps, or export as static PN
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `data_source` | array | Yes | -- | JSON array of objects, e.g., `[{"name": "A", "value": 10}]`. Pass as an array, not a string. |
 | `chart_type` | string | Yes | -- | Chart type: `bar`, `line`, `scatter`, or `heatmap` |
 | `x_column` | string | Yes | -- | Column name for the X-axis |
+| `result_id` | string | One of these two | None | The `result_id` of an `execute_sql_query` result in this session. The server reads its rows, so they are not copied into the call. |
+| `data_source` | array | One of these two | None | Rows to chart instead, for rows that did not come from a query: a JSON array of objects, e.g., `[{"name": "A", "value": 10}]`. Pass as an array, not a string. |
 | `y_column` | string or array | No | None | Column name(s) for the Y-axis. Pass an array for multi-series charts. |
 | `color_column` | string | No | None | Column for grouping/coloring. For heatmaps: the numeric value column for color intensity. |
 | `title` | string | No | None | Chart title |
@@ -603,6 +604,8 @@ Generate interactive Plotly charts rendered via MCP Apps, or export as static PN
 **Returns:**
 - Interactive mode: `"Chart generated: ui://orionbelt/chart/<uuid>"` -- the chart is registered as a dynamic MCP Apps resource
 - Image mode: `"Chart saved to: <file_path>"` -- path to the saved PNG file
+
+Pass `result_id` or `data_source`, not both. A session keeps up to ten recent query results, fewer when they are large; an ID it no longer holds is refused with a message to run the query again. Results belong to the session that ran the query and are kept across a change of connection.
 
 **Key Features:**
 - Interactive charts are rendered via FastMCP Apps as self-contained HTML with Plotly.js; they are responsive and size to their container (no width/height parameters)

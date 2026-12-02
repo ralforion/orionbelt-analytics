@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`generate_chart(result_id=...)` charts a query result without copying
+  its rows.** `execute_sql_query` keeps each result that has rows in the
+  session and returns a `result_id` (e.g. `qr_3fa91c0e`); `generate_chart`
+  reads the rows on the server. A model used to send every row back as
+  `data_source` -- up to 5,000 rows paid for again in tokens, and open to
+  transcription errors. `data_source` still works, for rows from anywhere
+  else; pass one of the two. A session keeps up to ten recent results (fewer
+  when they hold more than 20,000 rows together), least recently used dropped
+  first; an ID no longer held is refused with a message to run the query
+  again. Results stay with the session that ran the query.
+
+### Removed
+- **`next_tool: "generate_chart"` on `execute_sql_query` results**, and the
+  progress message that asked for a chart after every query. The result's
+  `next_steps` still offers a chart as optional, now with its `result_id`
+  instead of a placeholder asking for the rows.
+
 ## [2.5.0] - 2026-11-28
 
 ### Added
