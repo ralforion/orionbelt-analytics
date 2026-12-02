@@ -64,7 +64,7 @@ Successful results of the main tools name the most likely next call, read from t
 | `validate_relationship` | questions; or `graphrag_find_join_path` when refuted |
 | `confirm_join`, `review_ontology` | questions |
 | `graphrag_query_context`, `graphrag_find_join_path`, `plan_composite_query`, `reachable_from`, `measurable_from` | `execute_sql_query` |
-| `execute_sql_query` | `generate_chart` with the result's `result_id` (optional; only when the query returned rows) |
+| `execute_sql_query` | nothing -- the result is the answer; chart it only when the user asks, with `generate_chart(result_id=...)` |
 
 ## The `connection` Argument
 
