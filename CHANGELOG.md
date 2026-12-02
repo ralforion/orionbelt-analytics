@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-02
+
 ### Added
 - **`generate_chart(result_id=...)` charts a query result without copying
   its rows.** `execute_sql_query` keeps each result that has rows in the
@@ -17,13 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   else; pass one of the two. A session keeps up to ten recent results (fewer
   when they hold more than 20,000 rows together), least recently used dropped
   first; an ID no longer held is refused with a message to run the query
-  again. Results stay with the session that ran the query.
+  again. Results stay with the session that ran the query. (#247)
 
 ### Removed
 - **`next_tool: "generate_chart"` on `execute_sql_query` results**, and the
   progress message that asked for a chart after every query. The result's
   `next_steps` still offers a chart as optional, now with its `result_id`
-  instead of a placeholder asking for the rows.
+  instead of a placeholder asking for the rows. (#247)
+
+### Dependencies
+- `databricks-sql-connector` 4.10.0, `plotly` 7.2.0, `sqlglot` 30.35.0,
+  `huggingface-hub` 2.5.0. (#246)
 
 ## [2.5.0] - 2026-11-28
 
