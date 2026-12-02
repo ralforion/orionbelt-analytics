@@ -27,7 +27,7 @@ Workflow:
 5. Call generate_ontology to create RDF/OWL ontology with SQL mappings.
 6. Use validate_sql_syntax before running queries.
 7. Use execute_sql_query to run validated SQL (set checklist_completed=true).
-8. Use generate_chart to visualize query results.
+8. Use generate_chart to visualize query results when the user asks for a chart.
 
 Rules:
 - Always validate SQL before execution using validate_sql_syntax.

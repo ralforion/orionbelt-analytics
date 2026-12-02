@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions ask the model to follow `next_steps`, so even an "optional"
   chart hint charted every result. A query result now carries no next step;
   charting stays one call away, by `result_id`, when the user asks for it.
+  The server instructions' recommended workflow, the analytical-workflow
+  skill and the integration prompts likewise chart only on request.
 
 ## [2.6.0] - 2026-12-02
 

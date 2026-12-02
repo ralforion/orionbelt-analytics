@@ -3,8 +3,8 @@ name: analytical-workflow
 description: >-
   The tool chain for a full database analysis session, from list_databases and
   connect_database through discover_schema, GraphRAG search and
-  generate_ontology to execute_sql_query and generate_chart, with shortcuts,
-  error handling and timings. Use at the start of an analysis or when unsure
+  generate_ontology to execute_sql_query (and generate_chart when the user asks
+  for a chart), with shortcuts, error handling and timings. Use at the start of an analysis or when unsure
   which tool comes next.
 ---
 
@@ -443,6 +443,9 @@ execute_sql_query(
 
 **Purpose:** Interactive visualizations from query results
 
+**When:** only when the user asks for a chart or a visualization. A query
+result is the answer; do not chart it unasked.
+
 **Example:**
 ```
 User: "Show me a bar chart of orders by month"
@@ -527,7 +530,7 @@ generate_chart(
 4. generate_ontology()  // auto-persist enabled
 5. Ask: "Find join path between X and Y"
 6. execute_sql_query()  // validates (OBQC + fan-trap) automatically, then runs
-7. generate_chart()
+7. generate_chart(result_id=...)  // only if the user asks for a chart
 ```
 
 **Time:** 2-5 minutes
@@ -680,7 +683,7 @@ Ontology state is isolated per schema — switching schemas does not destroy the
 | `discover_schema()` | Get schema + auto-init GraphRAG | 2 |
 | `generate_ontology()` | Create RDF ontology (auto-persist) | 4 |
 | `execute_sql_query()` | Safe SQL execution | 6 |
-| `generate_chart()` | Data visualization | 7 |
+| `generate_chart()` | Data visualization, when the user asks for it | 7 |
 
 ### Discovery Tools
 
@@ -796,7 +799,7 @@ When creating OBML models, users and LLMs leverage GraphRAG to:
    → Use when query falls outside OBML model
    → GraphRAG helps discover new relationships
    → execute_sql_query() for direct SQL execution
-   → generate_chart() for visualization
+   → generate_chart() when the user asks for a chart
 ```
 
 ### Division of Responsibilities
@@ -849,7 +852,7 @@ Step 4: Query via Semantic Layer
 semantic_layer.query("revenue by region last quarter")
 → Returns guaranteed-correct SQL with proper joins
 
-Step 5: Visualize (Analytics)
+Step 5, only if the user asked for a chart: Visualize (Analytics)
 generate_chart(data_source=<the rows semantic_layer returned>, chart_type="bar")
 ```
 
@@ -862,7 +865,7 @@ Step 1: Query Semantic Layer (Primary)
 semantic_layer.query("revenue by region last quarter")
 → Uses pre-built OBML model
 
-Step 2: Visualize (Analytics)
+Step 2, only if the user asked for a chart: Visualize (Analytics)
 generate_chart(data_source=<the rows semantic_layer returned>, chart_type="bar")
 ```
 
@@ -962,7 +965,7 @@ When available, prefer Semantic Layer MCP for business-friendly queries and metr
 2. discover_schema()  // auto-inits GraphRAG
 3. generate_ontology()  // auto-persist
 4. execute_sql_query()
-5. generate_chart()
+5. generate_chart(result_id=...)  // only if the user asks for a chart
 ```
 
 **Resume Workflow (1 step):**
@@ -978,7 +981,7 @@ When available, prefer Semantic Layer MCP for business-friendly queries and metr
 4. generate_ontology()
 5. query_sparql()  // semantic discovery
 6. execute_sql_query()  // validates (OBQC + fan-trap) automatically, then runs
-7. generate_chart()
+7. generate_chart(result_id=...)  // only if the user asks for a chart
 8. save_semantic_model()  // persist model for future sessions
 ```
 
