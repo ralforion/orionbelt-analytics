@@ -212,6 +212,7 @@ from .tool_types import (  # noqa: E402
     _Identifier,
     _QueryBody,
     _QueryText,
+    _ResultId,
     _SafeName,
     _ShortText,
     _Uri,
@@ -1025,6 +1026,10 @@ async def execute_sql_query(
     and join columns and `<...>` placeholders. Adapt it to the question; it
     is not SQL and does not run as it stands.
 
+    A result with rows carries `result_id`; the server keeps the rows for this
+    session, so to chart them pass generate_chart(result_id=...) rather than
+    copying `data`.
+
     REQUIRES: connect_database must be called first.
 
     Args:
@@ -1058,9 +1063,12 @@ async def execute_sql_query(
 @_connection_aware()
 async def generate_chart(
     ctx: Context,
-    data_source: list[dict[str, Any]] | Annotated[str, Field(max_length=5000000)],
     chart_type: Literal["bar", "line", "scatter", "heatmap"],
     x_column: _Identifier,
+    result_id: _ResultId | None = None,
+    data_source: (
+        list[dict[str, Any]] | Annotated[str, Field(max_length=5000000)] | None
+    ) = None,
     y_column: _Identifier | list[_Identifier] | None = None,
     color_column: _Identifier | None = None,
     title: _ShortText | None = None,
@@ -1071,10 +1079,15 @@ async def generate_chart(
 ) -> str | list[str | Image]:
     """Generate a chart from query results. Returns a ui:// MCP Apps widget for interactive use.
 
+    Pass the `result_id` execute_sql_query returned: the server reads those
+    rows itself, so do not copy them into the call. Pass `data_source` only
+    for rows that came from somewhere else. One of the two is required.
+
     Args:
-        data_source: JSON array of objects, e.g. [{"name": "A", "value": 10}, ...] — pass as array, not string
         chart_type: 'bar', 'line', 'scatter', or 'heatmap'
         x_column: Column name for X-axis
+        result_id: The result_id of an execute_sql_query result in this session, e.g. 'qr_3fa91c0e'
+        data_source: Rows to chart instead, as a JSON array of objects, e.g. [{"name": "A", "value": 10}, ...] — pass as array, not string
         y_column: Column name(s) for Y-axis — a string, or a list for multi-series bar/line charts
         color_column: Optional column for grouping/coloring (heatmap: numeric value column for color intensity)
         title: Chart title (auto-generated if omitted)
@@ -1100,6 +1113,7 @@ async def generate_chart(
         sort_order,
         output_format,
         services=_services(),
+        result_id=result_id,
     )
 
 

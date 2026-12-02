@@ -107,10 +107,18 @@ class TestTheRules:
 
         assert _tools(steps) == ["graphrag_find_join_path"]
 
-    def test_a_query_result_can_be_charted(self):
-        steps = for_tool("execute_sql_query", _session(), {"success": True})
+    def test_a_query_result_can_be_charted_by_its_id(self):
+        steps = for_tool(
+            "execute_sql_query", _session(), {"success": True, "result_id": "qr_1"}
+        )
 
         assert _tools(steps) == ["generate_chart"]
+        # The server reads the rows; the hint must not ask for them.
+        assert steps[0]["arguments"]["result_id"] == "qr_1"
+        assert "data_source" not in steps[0]["arguments"]
+
+    def test_a_result_without_rows_has_nothing_to_chart(self):
+        assert for_tool("execute_sql_query", _session(), {"success": True}) == []
 
     @pytest.mark.parametrize(
         "databases, arguments",

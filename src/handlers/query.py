@@ -434,11 +434,18 @@ async def execute_sql_query(
                 f"SQL query executed successfully: {result.get('row_count', 0)} rows returned in {result.get('execution_time_ms', 0)}ms"
             )
             row_count = result.get("row_count", 0)
+            rows = result.get("data")
+            # Kept for generate_chart(result_id=...), which then reads the rows
+            # here instead of having the model copy them back. getattr: the
+            # session may be a stand-in without a cache.
+            results_cache = getattr(session, "query_results", None)
+            if rows and results_cache is not None:
+                result["result_id"] = results_cache.put(
+                    rows, list(result.get("columns") or [])
+                )
             if row_count > 0:
-                result["next_tool"] = "generate_chart"
                 await notify_client(
-                    ctx,
-                    f"SQL query executed successfully with {row_count} rows; next call should be generate_chart for visualization",
+                    ctx, f"SQL query executed successfully with {row_count} rows"
                 )
             else:
                 await notify_client(

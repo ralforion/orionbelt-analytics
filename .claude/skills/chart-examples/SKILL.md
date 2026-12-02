@@ -17,9 +17,22 @@ The `generate_chart` tool creates interactive and static visualizations from SQL
 
 ---
 
-## Data Format
+## Where the Rows Come From
 
-Charts expect data as a list of dictionaries (JSON array of objects):
+**From a query (the usual case):** pass the `result_id` that `execute_sql_query()`
+returned. The server keeps that result's rows for the session and reads them
+itself, so do not copy the `data` rows into the call:
+
+```python
+generate_chart(result_id="qr_3fa91c0e", chart_type="bar", x_column="country")
+```
+
+A result has a `result_id` when the query returned rows. The session keeps up
+to ten recent results (fewer when they are large); an older ID is refused, and
+running the query again gives a new one.
+
+**From anywhere else:** pass the rows as `data_source`, a list of dictionaries
+(JSON array of objects), in the shape `execute_sql_query()` returns in `data`:
 
 ```json
 [
@@ -29,7 +42,7 @@ Charts expect data as a list of dictionaries (JSON array of objects):
 ]
 ```
 
-This is the format returned by `execute_sql_query()` in the `data` field.
+Pass one of the two, not both.
 
 ---
 
@@ -51,7 +64,7 @@ result = execute_sql_query("""
 
 # Generate bar chart
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='bar',
     x_column='category',
     y_column='total',
@@ -74,7 +87,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='bar',
     x_column='region',
     y_column='total',
@@ -99,7 +112,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='bar',
     x_column='region',
     y_column='units',
@@ -123,7 +136,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='line',
     x_column='date',
     y_column='revenue',
@@ -147,7 +160,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='line',
     x_column='month',
     y_column=['revenue', 'expenses', 'profit'],  # List of measures
@@ -168,7 +181,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='scatter',
     x_column='price',
     y_column='quality_score',
@@ -190,7 +203,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='scatter',
     x_column='price',
     y_column='quality_score',
@@ -214,7 +227,7 @@ result = execute_sql_query("""
 """)
 
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='heatmap',
     title='Metric Correlations'
 )
@@ -260,7 +273,7 @@ Add a `color_column` parameter to:
 Example:
 ```python
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='bar',
     x_column='region',
     y_column='sales',
@@ -311,7 +324,7 @@ result = execute_sql_query("""
 
 # 2. Generate chart from results
 generate_chart(
-    data_source=result['data'],
+    result_id=result['result_id'],
     chart_type='line',
     x_column='month',
     y_column='total_revenue',
