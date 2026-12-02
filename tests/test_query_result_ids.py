@@ -265,9 +265,7 @@ async def test_a_query_is_charted_by_its_id_over_mcp(duck):
             },
         )
 
+    # Nothing asks for a chart: the model charts when the user asks.
     assert "next_tool" not in queried
-    (step,) = queried["next_steps"]
-    assert step["tool"] == "generate_chart"
-    assert step["arguments"]["result_id"] == queried["result_id"]
-    assert "data_source" not in step["arguments"]
+    assert "next_steps" not in queried
     assert "Chart generated: ui://orionbelt/chart/" in charted.content[0].text

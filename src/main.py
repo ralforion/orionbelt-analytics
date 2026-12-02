@@ -127,7 +127,7 @@ PostgreSQL, MySQL, Snowflake, ClickHouse, Dremio, BigQuery, DuckDB, Databricks.
 ## Recommended Workflow
 
 `list_databases()` -> `connect_database(database=...)` -> `list_schemas()` -> `discover_schema()` ->
-`generate_ontology()` -> `execute_sql_query()` -> `generate_chart()`
+`generate_ontology()` -> `execute_sql_query()`. Only when the user asks for a chart: `generate_chart(result_id=...)`
 
 ## Skills (MCP resources)
 

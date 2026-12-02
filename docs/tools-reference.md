@@ -18,7 +18,7 @@ Complete reference for all OrionBelt® Analytics MCP tools. These tools are invo
 6. **suggest_semantic_names** -- identify cryptic/abbreviated names for review
 7. **apply_semantic_names** -- apply LLM-suggested improvements
 8. **execute_sql_query** -- run validated SQL with fan-trap protection
-9. **generate_chart** -- visualize results
+9. **generate_chart** -- visualize results, when the user asks for a chart
 
 ### Resuming a Previous Session
 
@@ -39,7 +39,7 @@ Complete reference for all OrionBelt® Analytics MCP tools. These tools are invo
 3. **graphrag_query_context** -- narrow the schema to just the tables/columns relevant to the question (85-95% fewer tokens than the full schema)
 4. *(optional)* **graphrag_find_join_path** -- resolve how two specific tables join, or **graphrag_search** to explore the schema by keyword
 5. **execute_sql_query** -- run SQL informed by the focused context
-6. **generate_chart** -- visualize results
+6. **generate_chart** -- visualize results, when the user asks for a chart
 
 ### Semantic Exploration & Export (SPARQL / RDF)
 
@@ -64,7 +64,7 @@ Successful results of the main tools name the most likely next call, read from t
 | `validate_relationship` | questions; or `graphrag_find_join_path` when refuted |
 | `confirm_join`, `review_ontology` | questions |
 | `graphrag_query_context`, `graphrag_find_join_path`, `plan_composite_query`, `reachable_from`, `measurable_from` | `execute_sql_query` |
-| `execute_sql_query` | `generate_chart` with the result's `result_id` (optional; only when the query returned rows) |
+| `execute_sql_query` | nothing -- the result is the answer; chart it only when the user asks, with `generate_chart(result_id=...)` |
 
 ## The `connection` Argument
 

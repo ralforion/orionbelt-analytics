@@ -107,18 +107,14 @@ class TestTheRules:
 
         assert _tools(steps) == ["graphrag_find_join_path"]
 
-    def test_a_query_result_can_be_charted_by_its_id(self):
-        steps = for_tool(
-            "execute_sql_query", _session(), {"success": True, "result_id": "qr_1"}
-        )
-
-        assert _tools(steps) == ["generate_chart"]
-        # The server reads the rows; the hint must not ask for them.
-        assert steps[0]["arguments"]["result_id"] == "qr_1"
-        assert "data_source" not in steps[0]["arguments"]
-
-    def test_a_result_without_rows_has_nothing_to_chart(self):
-        assert for_tool("execute_sql_query", _session(), {"success": True}) == []
+    @pytest.mark.parametrize(
+        "result",
+        [{"success": True, "result_id": "qr_1"}, {"success": True}],
+        ids=["with rows", "without rows"],
+    )
+    def test_a_query_result_suggests_no_chart(self, result):
+        """The result is the answer; charting it is the user's call."""
+        assert for_tool("execute_sql_query", _session(), result) == []
 
     @pytest.mark.parametrize(
         "databases, arguments",
@@ -219,7 +215,8 @@ async def test_the_workflow_names_each_next_call(duck):
     # graphrag_not_initialized.
     assert "get_table_details(" in generated_text
     assert "graphrag_query_context(" not in generated_text
-    assert _tools(queried["next_steps"]) == ["generate_chart"]
+    assert queried["success"]
+    assert "next_steps" not in queried
 
 
 def test_list_databases_gets_its_hint_without_a_session(monkeypatch):
@@ -308,3 +305,60 @@ def test_a_refuted_relationship_without_graphrag_has_a_usable_route():
     steps = for_tool("validate_relationship", session, {"status": "refuted"})
 
     assert _tools(steps) == ["get_table_details", "validate_relationship"]
+
+
+def test_the_server_instructions_chart_only_on_request():
+    """The recommended workflow ended in generate_chart(), unconditionally.
+
+    With the next_steps hint gone it was the remaining push to chart every
+    query result, and the instructions reach every client.
+    """
+    instructions = mcp.instructions or ""
+    workflow = instructions.split("## Recommended Workflow", 1)[1].split("\n## ")[0]
+
+    assert "-> `generate_chart" not in workflow
+    assert "only when the user asks for a chart" in workflow.lower()
+
+
+def test_the_workflow_skill_charts_only_on_request():
+    """Every workflow in the skill that lists generate_chart makes it conditional."""
+    from pathlib import Path
+
+    skill = (
+        Path(__file__).parent.parent / ".claude/skills/analytical-workflow/SKILL.md"
+    ).read_text()
+    steps = [
+        line
+        for line in skill.splitlines()
+        if re.match(r"\s*\d+\.\s+generate_chart\(", line)
+    ]
+
+    assert steps
+    assert all("only if the user asks for a chart" in step for step in steps), steps
+
+
+def test_the_integration_prompts_chart_only_on_request():
+    """Each integration's agent prompt makes charting conditional.
+
+    These prompts go to their agents verbatim, so one left saying "use
+    generate_chart to visualize query results" charts every result there.
+    READMEs only list the tool.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent / "integrations"
+    mentions = [
+        (path.relative_to(root), line.strip())
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.name != "README.md"
+        for line in path.read_text(errors="ignore").splitlines()
+        if "generate_chart" in line
+    ]
+    unconditional = [
+        f"{path}: {line[:80]}"
+        for path, line in mentions
+        if "when the user asks" not in line.lower()
+    ]
+
+    assert mentions
+    assert not unconditional, unconditional

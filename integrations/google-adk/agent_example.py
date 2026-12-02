@@ -34,7 +34,7 @@ Workflow:
 4. Use get_table_details for deep-dive into specific tables.
 5. Call generate_ontology to create RDF/OWL ontology with SQL mappings.
 6. Use execute_sql_query to run SQL (set checklist_completed=true) — validation is built-in.
-7. Use generate_chart to visualize query results.
+7. Use generate_chart to visualize query results when the user asks for a chart.
 8. Use graphrag_query_context for intelligent schema discovery.
 
 Rules:
