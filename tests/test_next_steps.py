@@ -335,3 +335,30 @@ def test_the_workflow_skill_charts_only_on_request():
 
     assert steps
     assert all("only if the user asks for a chart" in step for step in steps), steps
+
+
+def test_the_integration_prompts_chart_only_on_request():
+    """Each integration's agent prompt makes charting conditional.
+
+    These prompts go to their agents verbatim, so one left saying "use
+    generate_chart to visualize query results" charts every result there.
+    READMEs only list the tool.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent / "integrations"
+    mentions = [
+        (path.relative_to(root), line.strip())
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.name != "README.md"
+        for line in path.read_text(errors="ignore").splitlines()
+        if "generate_chart" in line
+    ]
+    unconditional = [
+        f"{path}: {line[:80]}"
+        for path, line in mentions
+        if "when the user asks" not in line.lower()
+    ]
+
+    assert mentions
+    assert not unconditional, unconditional
