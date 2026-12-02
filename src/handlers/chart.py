@@ -78,7 +78,9 @@ async def generate_chart(
 
     from ..tools.chart import generate_chart as generate_chart_impl
 
-    if result_id is not None and data_source:
+    # By presence, not truthiness: an empty list or string is still a second
+    # source, and accepting it would chart the kept result in its place.
+    if result_id is not None and data_source is not None:
         raise ToolError(
             "Pass either result_id or data_source to generate_chart, not both."
         )

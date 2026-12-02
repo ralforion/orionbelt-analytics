@@ -199,12 +199,15 @@ class TestChartByResultId:
         with pytest.raises(ToolError, match=result_id):
             await _chart(SessionData(), result_id=result_id)
 
-    async def test_both_sources_at_once_are_refused(self):
+    @pytest.mark.parametrize(
+        "data_source", [ROWS, [], ""], ids=["rows", "empty list", "empty string"]
+    )
+    async def test_both_sources_at_once_are_refused(self, data_source):
         session = SessionData()
         result_id = session.query_results.put(ROWS, ["region", "total"])
 
         with pytest.raises(ToolError, match="not both"):
-            await _chart(session, result_id=result_id, data_source=ROWS)
+            await _chart(session, result_id=result_id, data_source=data_source)
 
     async def test_neither_source_is_refused(self):
         with pytest.raises(ToolError, match="result_id"):
