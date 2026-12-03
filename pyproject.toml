@@ -15,16 +15,18 @@ requires-python = ">=3.13"
 # PEP 639 metadata. BUSL-1.1 is a registered SPDX identifier, so the licence is
 # declared as an expression rather than through the deprecated
 # "License :: ..." classifier -- the two are mutually exclusive and build
-# backends reject a project that sets both.
+# backends reject a project that sets both. CC-BY-4.0 is there for the OBA
+# vocabulary and SHACL shapes the wheel force-includes from ontology/ (see
+# ontology/LICENSE); pypi-publish.yml asserts this exact expression.
 #
-# license-files lands both files in the wheel's dist-info/licenses/. Shipping
+# license-files lands all three files in the wheel's dist-info/licenses/. Shipping
 # the third-party notices there as well is deliberate: the PyPI wheel owes no
 # attribution (it declares its dependencies rather than bundling them), but the
 # notice file is the index the Docker image's bundled licences point back to,
 # and a single canonical copy travelling with every artefact beats two that can
 # drift. Regenerate it with scripts/gen-third-party-notices.py.
-license = "BUSL-1.1"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license = "BUSL-1.1 AND CC-BY-4.0"
+license-files = ["LICENSE", "LICENSES/CC-BY-4.0.txt", "THIRD_PARTY_NOTICES.md"]
 keywords = ["mcp", "database", "ontology", "rdf", "schema-analysis", "postgresql", "snowflake", "clickhouse", "bigquery", "duckdb", "databricks", "mysql"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -114,6 +116,18 @@ packages = ["src"]
 "ontology/oba.ttl" = "ontology/oba.ttl"
 "ontology/oba-shacl.ttl" = "ontology/oba-shacl.ttl"
 ".claude/skills" = ".claude/skills"
+
+# The sdist shares the wheel's licence expression (BUSL-1.1 AND CC-BY-4.0), so
+# it leaves out the files under other terms: the Apache-2.0 examples and the
+# all-rights-reserved logos. Nothing builds or tests from them, and the README
+# links the logos by URL. .dockerignore keeps the same files out of the image;
+# pypi-publish.yml checks the sdist before upload.
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/integrations",
+    "/assets/ORIONBELT_Logo.png",
+    "/assets/RALFORION_doo_Logo.png",
+]
 
 [tool.hatch.version]
 path = "src/__init__.py"

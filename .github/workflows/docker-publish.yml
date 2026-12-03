@@ -64,9 +64,14 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
+          # metadata-action would copy GitHub's licence detection, which does
+          # not recognise BUSL-1.1 and reports NOASSERTION. Its labels reach
+          # the image as --label and override the Dockerfile LABEL of the same
+          # key, so the expression is stated here as well as there.
           labels: |
             org.opencontainers.image.title=OrionBelt Analytics
             org.opencontainers.image.description=Ontology-based MCP server for relationship-aware Text-to-SQL.
+            org.opencontainers.image.licenses=BUSL-1.1 AND CC-BY-4.0
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

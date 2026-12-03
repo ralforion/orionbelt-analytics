@@ -16,6 +16,9 @@
 # Usage:
 #   Validate with any SHACL processor (e.g., pySHACL):
 #     pyshacl -s oba-shacl.ttl -e oba.ttl data.ttl
+#
+# License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/), like the
+# OBA vocabulary itself; see ontology/LICENSE.
 # =============================================================================
 
 # Prefix declarations for SPARQL-based constraints (sh:sparql)

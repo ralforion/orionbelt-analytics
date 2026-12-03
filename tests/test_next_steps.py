@@ -347,6 +347,10 @@ def test_the_integration_prompts_chart_only_on_request():
     from pathlib import Path
 
     root = Path(__file__).parent.parent / "integrations"
+    if not root.is_dir():
+        # The sdist leaves the Apache-2.0 examples out (pyproject.toml), and its
+        # tests run without them.
+        pytest.skip("integrations/ is not part of this source tree")
     mentions = [
         (path.relative_to(root), line.strip())
         for path in sorted(root.rglob("*"))

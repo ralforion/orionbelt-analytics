@@ -285,17 +285,24 @@ and checks only the SHA and comment format.
 
 Copyright 2025-2026 [RALFORION d.o.o.](https://ralforion.com)
 
-Licensed under the [Business Source License 1.1](LICENSE). The Licensed Work will convert to Apache License 2.0 on 2030-03-16.
+OrionBelt Analytics is licensed under the [Business Source License 1.1](LICENSE) (BUSL-1.1), version 1.0.0 and later. You may use it for any purpose, including in production. Embedding it in a commercial product, or providing it as part of a commercial service, requires a commercial license from RALFORION d.o.o. Every version converts to the Apache License 2.0 on 2030-03-16.
 
-By contributing to this project, you agree to the [Contributor License Agreement](CLA.md).
+A few parts are licensed differently:
 
-For commercial licensing inquiries, contact: licensing@ralforion.com
+- The OBA vocabulary and SHACL shapes in [`ontology/`](ontology/) are licensed under [CC-BY-4.0](ontology/LICENSE).
+- The examples in [`integrations/`](integrations/) are licensed under the [Apache License 2.0](integrations/LICENSE), so you can copy them into your own code.
+- The OrionBelt and RALFORION logos in `assets/` are not licensed for reuse; see [`LicenseRef-RALFORION-Logo`](LICENSES/LicenseRef-RALFORION-Logo.txt).
+- Versions up to 0.7.0 were released under the Apache License 2.0 and remain under it.
+
+Commercial licensing: licensing@ralforion.com
+
+Contributions are made under the [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Third-party software
 
 OrionBelt Analytics builds on open source. [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists every bundled dependency with its licence, and calls out the few that carry obligations beyond attribution (psycopg2's LGPL, wordfreq's CC-BY-SA data, the MPL-2.0 components).
 
-The Docker image redistributes those packages, so it ships their verbatim licence texts at `/app/licenses/THIRD_PARTY_LICENSES.txt`, alongside the Debian copyright files under `/usr/share/doc/`. The PyPI wheel bundles nothing third-party — it declares its dependencies and the installer fetches them from PyPI.
+The Docker image redistributes those packages, so it ships their verbatim licence texts at `/app/licenses/THIRD_PARTY_LICENSES.txt`, alongside the Debian copyright files under `/usr/share/doc/`. The PyPI wheel bundles nothing third-party: it declares its dependencies and the installer fetches them from PyPI.
 
 ---
 
@@ -306,6 +313,6 @@ The Docker image redistributes those packages, so it ships their verbatim licenc
 </p>
 
 <p align="center">
-  Copyright © 2026 RALFORION d.o.o.<br>
+  Copyright © 2025-2026 RALFORION d.o.o.<br>
   OrionBelt® is a registered trademark of RALFORION d.o.o.
 </p>
