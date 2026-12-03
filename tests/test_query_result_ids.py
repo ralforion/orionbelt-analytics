@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """generate_chart reads a query's rows on the server, by result_id.
 
 A model charting a result used to copy every row back into generate_chart as

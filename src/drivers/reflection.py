@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Reflecting a whole schema in one pass, for the plain SQLAlchemy drivers.
 
 Discovery asked the database about one table at a time: a connection, a fresh

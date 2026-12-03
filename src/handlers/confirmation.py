@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Asking the user a yes/no question before a tool does something drastic.
 
 How a server asks depends on the protocol era of the request. From MCP

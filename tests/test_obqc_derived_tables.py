@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A fan-out inside a CTE or derived table is judged where its rows are added up.
 
 ``WITH x AS (SELECT o.total FROM orders o JOIN order_items oi ...) SELECT

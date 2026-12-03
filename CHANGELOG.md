@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   licence detection, which does not recognise BUSL-1.1. The label now reads
   `BUSL-1.1 AND CC-BY-4.0`, set in the publish workflow and the Dockerfile,
   and the PR image build checks it.
+- **Every file states its copyright and licence (REUSE 3.3).** Code files
+  carry SPDX headers, `REUSE.toml` covers data, docs and config, and
+  `LICENSES/` holds each licence text. The new `reuse` CI job runs
+  `reuse lint` and checks that the licence copies kept in two places are
+  identical; a pre-commit hook runs the same lint. reuse is locked in its
+  own `license` dependency group, which `dev` includes.
 
 ## [2.6.1] - 2026-12-02
 

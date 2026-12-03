@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """SQL the drivers send on their own behalf, built as sqlglot trees.
 
 Names go into the tree as identifiers and values as literals, and sqlglot

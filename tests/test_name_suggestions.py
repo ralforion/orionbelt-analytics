@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """OBQC's "did you mean" for a table or column the query got wrong.
 
 A wrong name was answered with the first ten tables or columns the ontology

@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 # Bump the OrionBelt Analytics version everywhere it is recorded, in one step.
 #
 # Updates: src/__init__.py, server.json (both version fields), the README

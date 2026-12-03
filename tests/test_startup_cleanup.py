@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for AUTO_CLEANUP_ON_STARTUP workspace cleanup.
 
 The output directory holds two different kinds of child directory:

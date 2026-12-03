@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Discovery reflects a schema in one pass instead of one table at a time.
 
 Each `analyze_table` opened its own connection, built its own Inspector --

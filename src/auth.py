@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Bearer-token authentication for the HTTP transport.
 
 With ``MCP_AUTH=jwt`` every HTTP request must carry a JSON Web Token that the

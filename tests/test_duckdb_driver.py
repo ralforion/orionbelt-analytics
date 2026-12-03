@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for the DuckDB driver against a real in-process database.
 
 DuckDB is the one supported backend that needs no server, so these run for

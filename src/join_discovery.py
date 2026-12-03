@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Joins found in the data where column names do not say them.
 
 Relationships are inferred from names: ``customer_id`` names ``customers``.

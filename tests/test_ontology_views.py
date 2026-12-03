@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for modelling database views in the ontology.
 
 Views are emitted as oba:View, not owl:Class, and their columns as

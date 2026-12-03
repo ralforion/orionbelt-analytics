@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A requested row limit actually bounds what comes back.
 
 The limit used to be applied by looking for the word LIMIT in the query text,

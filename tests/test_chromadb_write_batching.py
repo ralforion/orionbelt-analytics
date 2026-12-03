@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A schema's vectors are written in chunks ChromaDB accepts.
 
 A wide schema reaches thousands of elements -- 500 tables of 20 columns is over

@@ -59,6 +59,7 @@ Config comes from `.env` (copy from `.env.template`). At minimum set credentials
   copyleft terms, does — and a new copyleft dependency fails the check until it
   has a written notice. See `THIRD_PARTY_NOTICES.md`.
 - Type hints required on all public functions (strict mypy); Google-style docstrings; 88-char lines; async handlers.
+- Every code file (`.py`, `.sh`, `.ts`, Dockerfile) opens with the SPDX header `reuse annotate` writes (below a shebang, and below the Dockerfile's `# syntax=` line, which BuildKit only honours as the first line): `BUSL-1.1`, or `Apache-2.0` under `integrations/`; data and docs are covered by `REUSE.toml` instead. CI's `reuse` job runs `reuse lint` (`uv run reuse lint` locally); a file that quotes someone else's copyright line needs `REUSE-IgnoreStart` and `REUSE-IgnoreEnd` comments around it, as in `scripts/gen-third-party-notices.py`.
 - SQL a driver sends on its own behalf is built with the helpers in `src/sql_build.py` (sqlglot trees: names as identifiers, values as literals), never with f-strings or string concatenation.
 - Tests in `tests/` as `test_*.py`; `pytest-asyncio` in `auto` mode (no `@pytest.mark.asyncio` needed).
 - Releases are **squash-only** (merge commits disabled). Tagging `v*.*.*` publishes

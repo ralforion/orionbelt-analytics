@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A blocked fan-trap comes with a sketch of the query to write instead.
 
 The sketch is the shape of the fix -- one leg per fact, or a semi-join -- with

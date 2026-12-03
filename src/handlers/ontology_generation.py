@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Ontology generation handler: build OWL/RDF from a database schema."""
 
 import asyncio

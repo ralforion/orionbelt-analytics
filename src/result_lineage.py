@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Which tables' columns reach a query's result.
 
 ``SELECT x.e FROM (SELECT lower(email) AS e FROM users) x`` returns

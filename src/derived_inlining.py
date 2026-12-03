@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A query with its CTEs and derived tables written into the queries that read them.
 
 OBQC judges each SELECT's joins against that SELECT's aggregates. A join inside

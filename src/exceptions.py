@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Custom exception hierarchy for OrionBelt Analytics.
 
 Provides structured error handling with consistent error types

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """DuckDB connections read files only where the configuration allows.
 
 These go to the driver directly, past the query checks in front of it, to

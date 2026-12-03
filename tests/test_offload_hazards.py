@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """What moving work off the event loop made possible, and must not.
 
 Three things became reachable once database work ran in a worker, all found in

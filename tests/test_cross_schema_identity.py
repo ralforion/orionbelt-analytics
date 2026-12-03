@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Two schemas may hold a table of the same name without becoming one table.
 
 The graph keyed nodes by bare name and vector ids came from the same names, so

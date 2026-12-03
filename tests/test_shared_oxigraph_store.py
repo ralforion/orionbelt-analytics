@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The Oxigraph store is shared per connection, not opened per session.
 
 RocksDB allows exactly one open handle per directory, even inside a single

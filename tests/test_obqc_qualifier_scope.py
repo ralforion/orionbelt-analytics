@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A column's qualifier must name a table or alias the reference can see.
 
 ``SELECT products.category FROM orders`` names a table of the schema that the

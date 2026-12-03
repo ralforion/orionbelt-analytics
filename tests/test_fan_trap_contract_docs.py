@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Keep the documented fan-trap contract in step with the code.
 
 The verdict's shape and severity rules changed several times while this was

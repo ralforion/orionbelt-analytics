@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Constrained parameter types for MCP tool signatures.
 
 These bound input size and shape at the MCP boundary so invalid or oversized

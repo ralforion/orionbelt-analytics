@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Infer how a column stores dates that its SQL type does not call dates.
 
 A date kept as text or as a number -- ``'20150601'``, ``950324``,

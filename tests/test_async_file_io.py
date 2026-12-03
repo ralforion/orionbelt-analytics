@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for the non-blocking file I/O helpers in src.utils.
 
 These back the ASYNC230 fix: handlers must not call blocking open() on the

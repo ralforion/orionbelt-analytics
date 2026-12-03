@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Row serialization utilities for OrionBelt Analytics.
 
 Extracts the duplicated row-to-dict serialization logic that was present

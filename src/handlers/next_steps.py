@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The most likely next tool call, attached to a tool's result.
 
 Hints existed, but scattered and unequal: some results carried a

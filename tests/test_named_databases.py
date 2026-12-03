@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Databases are configured by name, so a person can say which one they mean.
 
 A server held one connection per database type, and nothing told the model

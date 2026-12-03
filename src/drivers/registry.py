@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Central registry of supported databases and their drivers.
 
 Single source of truth that ties each ``db_type`` to its driver class and

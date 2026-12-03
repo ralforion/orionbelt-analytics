@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """OBQC's view of an ontology is extracted once per revision, not per session.
 
 Parsing Turtle and extracting from it is what the first query after an ontology

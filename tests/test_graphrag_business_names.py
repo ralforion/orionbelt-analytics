@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Business names reach the per-question context; questions cross languages.
 
 Business names -- from apply_semantic_names or graphrag_add_semantic_context --

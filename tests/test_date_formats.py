@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Dates stored as text or numbers: inferred, annotated, and checked.
 
 A column holding ``'20150601'`` compared with ``'2015-06-01'`` compares text:

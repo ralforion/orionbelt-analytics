@@ -72,6 +72,17 @@ repos:
         language: python
         stages: [pre-commit]
 
+  # Licence compliance, as CI's `reuse` job checks it: every file states its
+  # copyright and licence, so a new code file needs its SPDX header (see
+  # CONTRIBUTING.md). Lints the whole tree, which takes about a second.
+  - repo: local
+    hooks:
+      - id: reuse
+        name: reuse lint
+        entry: uv run reuse lint
+        language: system
+        pass_filenames: false
+
   # Third-party attribution: keep THIRD_PARTY_NOTICES.md in step with the
   # locked production tree. Scoped to the files that can change the dependency
   # set, so it does not run (and does not need the venv) on an ordinary commit.

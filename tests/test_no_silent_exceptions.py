@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Guard against silently swallowed exceptions.
 
 `except Exception` is a legitimate and necessary pattern at the MCP tool

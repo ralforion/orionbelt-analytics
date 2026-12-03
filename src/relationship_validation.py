@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Checking a relationship against the data, and recording the verdict.
 
 An inferred relationship -- or one an uploaded ontology states -- is a claim

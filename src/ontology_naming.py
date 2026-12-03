@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Local names of the OWL vocabulary generated from a database schema.
 
 The ontology generator and the R2RML generator both name classes and

@@ -152,6 +152,17 @@ dev = [
     "locust>=2.20.0,<3.0.0",
     "ruff>=0.15.10",
     "vulture>=2.16",
+    # Licence compliance (REUSE), also on its own below
+    {include-group = "license"},
+]
+# The REUSE tool, locked like every other tool here. A group of its own so CI's
+# `reuse` job installs only this (`uv run --only-group license reuse lint`);
+# `dev` includes it, so `uv run reuse` works locally and in the pre-commit
+# hook. reuse is GPL-3.0-or-later; as a dev tool it never reaches the wheel or
+# the image. The charset-normalizer extra lets it detect file encodings without
+# libmagic.
+license = [
+    "reuse[charset-normalizer]>=6.3.0,<7",
 ]
 
 # Tool configurations

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """One validator serves a session's queries, so no query state may live on it.
 
 A CTE is a table the query defines for itself, recorded per *reference* -- the

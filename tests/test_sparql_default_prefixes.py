@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The prefixes query_sparql promises are predeclared, and a bad query is not an error log.
 
 The tool description told the model rdf, rdfs, owl and xsd were "available by

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Indexing embeds in batches, and the result is what per-element embedding gave.
 
 Asking a backend once for many texts costs far less than once per text: a

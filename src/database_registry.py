@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Databases this server can connect to, by name.
 
 A server used to hold one connection per database type, read from that type's

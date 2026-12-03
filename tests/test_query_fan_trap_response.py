@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The fan-trap verdict must reach the caller as a field, not as prose.
 
 An agent keys off ``success``. When a query silently returned inflated numbers,

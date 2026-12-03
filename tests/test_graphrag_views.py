@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for database view discovery and GraphRAG indexing.
 
 Views are indexed for search but deliberately kept out of the ontology: a view

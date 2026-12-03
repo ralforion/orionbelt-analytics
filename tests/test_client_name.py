@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Each driver names OrionBelt Analytics to its database, as OBSL does.
 
 Where the database client library is installed, the driver runs through

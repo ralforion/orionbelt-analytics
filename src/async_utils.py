@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Async/sync bridge utilities for OrionBelt Analytics.
 
 Provides a single utility for running async code from synchronous contexts,

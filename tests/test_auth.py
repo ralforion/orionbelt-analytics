@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Bearer-token authentication, and the session ownership it makes possible.
 
 With MCP_AUTH=jwt every HTTP request needs a token from the configured issuer

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """OrionBelt Analytics - Ontology-based MCP server for your Text-2-SQL convenience."""
 
 __version__ = "2.6.1"

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tool output schemas must admit the error dicts the handlers return.
 
 FastMCP derives a tool's output schema from the wrapper's return annotation. A

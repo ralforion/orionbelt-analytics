@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Signing in to a database as the user who called, not as the server.
 
 A named connection with ``DB_<NAME>_AUTH=user`` runs its queries as the

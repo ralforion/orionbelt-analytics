@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Regression tests for Oxigraph SPARQL read/write and store correctness.
 
 Cover the paths that broke against pyoxigraph 0.5.x (issue #38):

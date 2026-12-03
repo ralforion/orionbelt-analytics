@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """pyoxigraph results must be freed on the thread that made them.
 
 pyoxigraph results are bound to their thread. A CONSTRUCT result held in the

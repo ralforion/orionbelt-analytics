@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Keeping a tool's results with the database they were computed from.
 
 Discovery, ontology generation, semantic naming and loading an ontology all

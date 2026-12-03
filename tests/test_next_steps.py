@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Every main tool's result names the most likely next call.
 
 Hints existed but scattered: some results had a next_steps dict, some a
