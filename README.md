@@ -294,6 +294,8 @@ A few parts are licensed differently:
 - The OrionBelt and RALFORION logos in `assets/` are not licensed for reuse; see [`LicenseRef-RALFORION-Logo`](LICENSES/LicenseRef-RALFORION-Logo.txt).
 - Versions up to 0.7.0 were released under the Apache License 2.0 and remain under it. So does the source of the `v1.0.0` GitHub release: its tag points at the same commit as `v0.7.0`, not at the 1.0.0 release commit.
 
+The [licensing FAQ](https://ralforion.com/licensing.html) explains with examples what needs a commercial license, and the [trademark policy](https://ralforion.com/trademarks.html) how the OrionBelt and RALFORION names and logos may be used.
+
 Commercial licensing: licensing@ralforion.com
 
 Contributions are made under the [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
