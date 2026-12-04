@@ -8,7 +8,17 @@ OrionBelt Analytics is licensed under the Business Source License 1.1, and
 RALFORION d.o.o. also offers it under commercial licenses. Both depend on
 every contribution being made under the [Contributor License Agreement](CLA.md).
 By opening a pull request, or submitting code in any other way, you agree to
-it. For significant contributions we may ask you to confirm that explicitly.
+it.
+
+Pull requests are also signed explicitly. The CLA Assistant bot identifies the
+contributors from a pull request's commits, not only whoever opened it, and
+posts one comment listing those who have not signed yet, with a link to sign.
+Each signs once with their GitHub account, and that signature covers their
+later pull requests to all OrionBelt repositories until the CLA text changes.
+A pull request can be merged only when the CLA check passes, that is, when
+every contributor the bot identifies has signed. A contribution made outside a
+pull request, such as a patch in an issue or by email, is taken only after you
+have signed through CLA Assistant or confirmed the CLA in writing.
 
 ## Which license your change falls under
 
