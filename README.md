@@ -292,7 +292,7 @@ A few parts are licensed differently:
 - The OBA vocabulary and SHACL shapes in [`ontology/`](ontology/) are licensed under [CC-BY-4.0](ontology/LICENSE).
 - The examples in [`integrations/`](integrations/) are licensed under the [Apache License 2.0](integrations/LICENSE), so you can copy them into your own code.
 - The OrionBelt and RALFORION logos in `assets/` are not licensed for reuse; see [`LicenseRef-RALFORION-Logo`](LICENSES/LicenseRef-RALFORION-Logo.txt).
-- Versions up to 0.7.0 were released under the Apache License 2.0 and remain under it.
+- Versions up to 0.7.0 were released under the Apache License 2.0 and remain under it. So does the source of the `v1.0.0` GitHub release: its tag points at the same commit as `v0.7.0`, not at the 1.0.0 release commit.
 
 Commercial licensing: licensing@ralforion.com
 

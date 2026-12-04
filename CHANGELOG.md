@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries the complete BUSL-1.1 text, including the "Covenants of Licensor"
   its last paragraph already referred to, and names "OrionBelt Analytics,
   version 1.0.0 and later" as the Licensed Work: versions up to 0.7.0 were
-  released under Apache-2.0 and stay under it. Copyright years read
+  released under Apache-2.0 and stay under it, as does the source of the
+  `v1.0.0` GitHub release, whose tag points at the 0.7.0 commit. The README
+  says so. Copyright years read
   2025-2026 throughout. The Additional Use Grant and the Change Date
   (2030-03-16) are unchanged. The OBA vocabulary and SHACL shapes in
   `ontology/` are CC-BY-4.0, as `oba.ttl` already declared; the examples in
