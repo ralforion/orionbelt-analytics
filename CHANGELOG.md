@@ -35,6 +35,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reuse lint` and checks that the licence copies kept in two places are
   identical; a pre-commit hook runs the same lint. reuse is locked in its
   own `license` dependency group, which `dev` includes.
+- **The Additional Use Grant says what needs a commercial licence.** It
+  said only that OrionBelt may not be embedded in a commercial product or
+  provided as part of a commercial service. It now defines a Commercial
+  Offering: a product or service provided to third parties as part of a
+  commercial activity, paid for or free, that includes OrionBelt
+  Analytics, needs it to operate, or runs on it, even behind the scenes.
+  It also lists what is not one: internal use, affiliates and contractors
+  included; deliverables made with it; professional services for a
+  client's own use; products that only connect to a copy the customer
+  runs; and infrastructure. The grant is phrased as a limit on the grant
+  of production use, so it no longer restricts what the licence itself
+  grants (copying, modifying, redistributing, non-production use), as
+  the BUSL's Covenants of Licensor require. The README says the same in
+  three sentences. Versions already released keep the grant they were
+  released with. (#254)
 
 ### Fixed
 - **The trademark notice says where OrionBelt is registered and who owns
