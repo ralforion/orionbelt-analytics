@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The README links the licensing FAQ and the trademark policy.** The FAQ
+  on ralforion.com explains with examples what needs a commercial license;
+  the policy says how the OrionBelt and RALFORION names and logos may be
+  used. `LICENSES/LicenseRef-RALFORION-Logo.txt` is the text every OrionBelt
+  repository carries, which also names the logos in the packages and images
+  built from the repository. (#258)
 - **Licensing is stated per part of the repository.** The LICENSE now
   carries the complete BUSL-1.1 text, including the "Covenants of Licensor"
   its last paragraph already referred to, and names "OrionBelt Analytics,
