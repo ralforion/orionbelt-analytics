@@ -116,13 +116,19 @@ jobs:
           # excluded in pyproject.toml, and a change there would go unnoticed.
           SDIST="dist/orionbelt_analytics-${PKG_VERSION}.tar.gz"
           SDIST_ROOT="orionbelt_analytics-${PKG_VERSION}"
-          if ! tar -xzOf "${SDIST}" "${SDIST_ROOT}/PKG-INFO" \
-              | grep -qxF "License-Expression: BUSL-1.1 AND CC-BY-4.0"; then
+          # Read first, as the wheel listing above is, never piped into grep:
+          # grep -q stops at its match, tar then dies of SIGPIPE, and pipefail
+          # fails a correct sdist (35 of 40 runs on one CPU). An unreadable
+          # sdist now stops here too instead of passing the second check.
+          SDIST_PKG_INFO="$(tar -xzOf "${SDIST}" "${SDIST_ROOT}/PKG-INFO")"
+          SDIST_FILES="$(tar -tzf "${SDIST}")"
+          if ! grep -qxF "License-Expression: BUSL-1.1 AND CC-BY-4.0" \
+              <<<"${SDIST_PKG_INFO}"; then
             echo "::error::sdist metadata is missing the licence expression"
             exit 1
           fi
-          if tar -tzf "${SDIST}" \
-              | grep -E "^${SDIST_ROOT}/(integrations/|assets/(ORIONBELT|RALFORION_doo)_Logo\.png$)"; then
+          if grep -E "^${SDIST_ROOT}/(integrations/|assets/(ORIONBELT|RALFORION_doo)_Logo\.png$)" \
+              <<<"${SDIST_FILES}"; then
             echo "::error::The sdist carries files its licence expression does not cover."
             exit 1
           fi
