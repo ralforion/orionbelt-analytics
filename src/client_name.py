@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The name OrionBelt Analytics gives itself on the connections it opens.
 
 Each database shows it next to the queries it runs: as the User-Agent on

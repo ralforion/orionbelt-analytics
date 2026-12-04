@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A schema's named graph holds one generation of its ontology, not a union.
 
 pyoxigraph's ``store.load(..., to_graph=...)`` unions into the target graph.

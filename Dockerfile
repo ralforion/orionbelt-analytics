@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1.7
 
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 # ---------- Builder stage ----------
 FROM python:3.14-slim AS builder
 

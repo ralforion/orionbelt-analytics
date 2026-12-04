@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Snowflake logging in as the signed-in user (External OAuth).
 
 The identity provider issues the Snowflake token, asked by this server's own

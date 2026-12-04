@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A table dropped from the database leaves the graph and the index.
 
 Rediscovery is how the server notices a table is gone, and nothing acted on

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Foreign keys as relationships: grouped and named alike in OWL and R2RML."""
 
 from rdflib import Graph, Namespace, URIRef

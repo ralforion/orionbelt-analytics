@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """R2RML mapping generator for creating RDB to RDF mappings from database schemas.
 
 This module generates R2RML (RDB to RDF Mapping Language) mappings that define

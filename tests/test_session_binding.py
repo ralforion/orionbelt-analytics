@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A session stays on one database for as long as one of its tools is running.
 
 Two review rounds found tools publishing results into whichever database the

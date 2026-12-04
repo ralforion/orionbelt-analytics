@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tables whose rows a GROUP BY keeps once per group.
 
 A join that repeats a table's rows inflates a total over that table, unless

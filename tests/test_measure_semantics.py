@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for per-column measure semantics.
 
 Additivity is a property of a column, not of the table holding it. A

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Columns whose names say they hold personal data.
 
 ``email``, ``customer_phone``, ``date_of_birth``: a column named for a kind of

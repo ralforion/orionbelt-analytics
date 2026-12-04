@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Review status: what a person checked in the ontology.
 
 A generated ontology is a draft. review_ontology marks tables, columns and

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The fan-trap benchmark's numbers, as docs/fan-trap-prevention.md states them.
 
 scripts/bench_fan_traps.py runs queries that name only real tables and columns

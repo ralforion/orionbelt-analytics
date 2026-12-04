@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A connection id must identify the database, because sessions share by it.
 
 The workspace on disk and, since sessions share a `ConnectionRuntime`, the

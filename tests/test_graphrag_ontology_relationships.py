@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Join discovery for a schema whose keys the database does not declare.
 
 GraphRAG's join graph was built from declared foreign keys alone. On a layer

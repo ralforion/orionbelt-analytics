@@ -133,3 +133,39 @@ jobs:
 
       - name: Verify every Action is pinned to its named release
         run: ./scripts/check-action-pins.sh
+
+  # Blocking gate: every file states its copyright and licence (REUSE 3.3). A
+  # new code file without its SPDX header fails here; data and docs are
+  # covered by REUSE.toml. The second step keeps each licence that is kept in
+  # two places identical: LICENSES/ holds the filled-in BUSL LICENSE (the SPDX
+  # download has no Parameters block), and the folders licensed differently
+  # carry their own copy for readers who browse them.
+  #
+  # reuse runs from the `license` dependency group, locked in uv.lock, not
+  # from fsfe/reuse-action: that action builds `FROM fsfe/reuse:6`, a tag that
+  # moves, and its owner is not on check-action-pins.sh's allowlist.
+  reuse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+
+      - name: REUSE compliance
+        run: uv run --only-group license reuse lint
+
+      - name: Licence copies are identical
+        run: |
+          status=0
+          for pair in LICENSE:LICENSES/BUSL-1.1.txt \
+                      ontology/LICENSE:LICENSES/CC-BY-4.0.txt \
+                      integrations/LICENSE:LICENSES/Apache-2.0.txt; do
+            if ! cmp -s "${pair%%:*}" "${pair#*:}"; then
+              echo "::error file=${pair#*:}::differs from ${pair%%:*}"
+              status=1
+            fi
+          done
+          exit "$status"

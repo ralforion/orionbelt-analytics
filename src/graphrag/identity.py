@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """How GraphRAG names a table, so two schemas can hold the same one.
 
 The relationship graph keyed nodes by bare table name, and vector ids were

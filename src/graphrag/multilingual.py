@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A multilingual sentence-embedding model, run through ONNX.
 
 all-MiniLM-L6-v2 was trained on English. A German question barely reaches

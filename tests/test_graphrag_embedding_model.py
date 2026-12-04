@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for the GraphRAG embedding backend selection and index invalidation.
 
 The backend is what decides whether semantic schema search works at all. TF-IDF

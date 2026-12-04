@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Every tool says what it does to its environment.
 
 MCP tool annotations let a client, or an approval layer in front of it, tell

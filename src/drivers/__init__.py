@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Database driver implementations for OrionBelt Analytics.
 
 Each driver encapsulates database-specific logic for connection,

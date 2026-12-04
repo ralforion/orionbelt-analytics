@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Saving GraphRAG state derives connection-wide data once, not once per schema.
 
 The graph, the community summaries and the vector collection describe the whole

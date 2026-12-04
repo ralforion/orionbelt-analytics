@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The connection's working schema is known, announced and used.
 
 Without a real schema name a client cannot qualify tables as schema.table, as

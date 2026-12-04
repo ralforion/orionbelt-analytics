@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """A TF-IDF index keeps the vocabulary its vectors were made against.
 
 A TF-IDF vector only means something against the vocabulary and document

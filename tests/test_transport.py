@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """MCP_TRANSPORT: streamable HTTP only; the removed SSE transport is refused."""
 
 import pytest

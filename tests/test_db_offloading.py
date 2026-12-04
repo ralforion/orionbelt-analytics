@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Database calls run in a worker, one at a time per connection.
 
 A connection handshake, metadata reflection and a query all ran on the event

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Names a query may have meant, for an OBQC error about one it got wrong.
 
 ``SELECT * FROM customer`` against a table ``customers`` was answered with

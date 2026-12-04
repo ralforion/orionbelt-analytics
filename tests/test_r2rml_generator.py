@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """R2RML mapping generation: valid Turtle, in the ontology's own vocabulary."""
 
 from rdflib import Graph, Namespace, URIRef

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Cache hints for the tool list, the resource list and resource reads.
 
 MCP 2026-07-28 (SEP-2549) lets a server say how long a client may keep those

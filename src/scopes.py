@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """OrionBelt Analytics' scopes, read from a verified token's claims.
 
 Three scopes, each including the ones below it: ``oba:admin`` implies

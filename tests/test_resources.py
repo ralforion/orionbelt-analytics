@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Skills served over ``skill://``: the shipped ones, the operator's, old URIs.
 
 Driven through a real FastMCP server and an in-memory client, because what

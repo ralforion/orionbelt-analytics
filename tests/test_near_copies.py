@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Near-copies: tables with nearly the same columns, named where tables are shown.
 
 A current table and its archive, yearly copies, staging beside production: a

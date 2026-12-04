@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Server session state and per-request helpers.
 
 Holds the connection/session lifecycle that used to live inline in

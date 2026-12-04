@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Ontology import/load handlers: load custom .ttl ontologies."""
 
 import asyncio

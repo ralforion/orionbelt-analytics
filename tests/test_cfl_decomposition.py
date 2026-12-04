@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for Phase 5 CFL (Composite Fact Layer) decomposition advice."""
 
 from types import SimpleNamespace

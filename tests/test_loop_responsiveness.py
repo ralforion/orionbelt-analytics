@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The event loop keeps serving while the slow work of any tool is in flight.
 
 The plan's P2 asks for responsiveness tests on four paths the older

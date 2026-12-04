@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 # Build and push the OrionBelt Analytics Docker image to Docker Hub.
 #
 # Prerequisites:

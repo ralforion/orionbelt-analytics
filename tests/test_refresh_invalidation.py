@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Resetting the cache reaches the database metadata, and empty means empty.
 
 Two ways the server kept answering from stale or missing knowledge:

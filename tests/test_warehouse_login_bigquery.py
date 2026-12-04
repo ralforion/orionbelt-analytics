@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """BigQuery logging in as the signed-in user (workforce identity federation).
 
 Google's security token service exchanges the user's token for a Google

@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Generate ``THIRD_PARTY_NOTICES.md`` from the resolved production tree.
 
 OrionBelt Analytics itself is BUSL-1.1. The PyPI wheel only *declares* its
@@ -259,6 +264,8 @@ NON_TEXT_SUFFIXES = frozenset({".py", ".pyc", ".pyi", ".pyd", ".so", ".dll", ".d
 # METADATA, or the licence headers in the source files it installs -- rather
 # than from memory. Without an entry here a package is dropped from the bundle
 # silently, which is why collect_texts() refuses to proceed instead.
+# REUSE-IgnoreStart: the notes below quote upstream copyright lines, which
+# the REUSE tooling would otherwise read as this file's own.
 MISSING_TEXT_FALLBACK: dict[str, tuple[str, str, str]] = {
     "fastmcp-slim": (
         "Apache-2.0",
@@ -297,6 +304,7 @@ MISSING_TEXT_FALLBACK: dict[str, tuple[str, str, str]] = {
         "Authors, per package metadata: Nicolas Patry, Anthony Moi.",
     ),
 }
+# REUSE-IgnoreEnd
 
 
 def normalize(name: str) -> str:

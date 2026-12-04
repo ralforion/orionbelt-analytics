@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The OBA shapes select what they must check, and nothing they must not.
 
 Two targeting mistakes in ontology/oba-shacl.ttl:

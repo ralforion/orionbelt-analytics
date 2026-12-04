@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Per-version retention: recording, policy, and cleanup.
 
 The cleanup half of this design shipped long before the recording half, which

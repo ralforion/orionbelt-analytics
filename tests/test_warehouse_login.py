@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Logging in to a database as the signed-in user (DB_<NAME>_AUTH=user).
 
 The caller's token is exchanged for one issued for the warehouse, renewed

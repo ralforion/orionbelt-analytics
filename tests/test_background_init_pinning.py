@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Background work stays with the database it was started for.
 
 GraphRAG initialisation and AUTO_ONTOLOGY generation outlive the tool call

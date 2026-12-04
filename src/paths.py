@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Centralized path management for OrionBelt Analytics.
 
 Single source of truth for all file/directory paths used across the project.

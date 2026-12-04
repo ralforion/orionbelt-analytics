@@ -21,6 +21,19 @@ A contribution is published under the license of the files it changes:
 | [`integrations/`](integrations/): examples for agent frameworks | [Apache-2.0](integrations/LICENSE) |
 | The logos in `assets/` | [All rights reserved](LICENSES/LicenseRef-RALFORION-Logo.txt) |
 
+Every code file states this in an SPDX header, which `reuse annotate` adds:
+
+<!-- REUSE-IgnoreStart -->
+```python
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+```
+<!-- REUSE-IgnoreEnd -->
+
+Data, docs and config files carry none; [`REUSE.toml`](REUSE.toml) covers
+them. CI runs `reuse lint` on every pull request.
+
 ## Before you open a pull request
 
 The [Development guide](docs/development.md#contributing) covers setup, the

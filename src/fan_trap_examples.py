@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Sketches of the query a fan-trap finding asks for, to adapt rather than run.
 
 When OBQC blocks an aggregate for a fan-out, the model has to write the query

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """BigQueryDriver.connect() against a BigQuery that answers in-process.
 
 The driver runs through sqlalchemy-bigquery and google-cloud-bigquery as in

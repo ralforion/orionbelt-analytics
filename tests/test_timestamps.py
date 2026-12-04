@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for timezone-aware timestamp handling (DTZ005/DTZ006 migration).
 
 Workspace metadata persists timestamps as ISO strings and later compares them

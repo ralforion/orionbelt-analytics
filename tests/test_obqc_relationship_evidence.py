@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """OBQC weighs relationships by their evidence: declared, checked or guessed.
 
 Warehouses rarely declare keys, so their relationships are inferred from

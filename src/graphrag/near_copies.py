@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Near-copies: tables with nearly the same columns.
 
 Warehouses keep several tables of one shape: a current table and its archive,

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The SQL drivers send on their own behalf is built, not pasted together.
 
 Each driver's metadata and sample queries come from sqlglot trees (see

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Database connection and schema analysis manager.
 
 Orchestrates database operations by delegating to database-specific drivers
