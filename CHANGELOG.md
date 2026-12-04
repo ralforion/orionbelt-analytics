@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version 1.0.0 and later" as the Licensed Work: versions up to 0.7.0 were
   released under Apache-2.0 and stay under it, as does the source of the
   `v1.0.0` GitHub release, whose tag points at the 0.7.0 commit. The README
-  says so. Copyright years read
-  2025-2026 throughout. The Additional Use Grant and the Change Date
-  (2030-03-16) are unchanged. The OBA vocabulary and SHACL shapes in
+  says so. Copyright years read 2025-2026 throughout. The Change Date
+  (2030-03-16) is unchanged; the Additional Use Grant changes in #254.
+  The OBA vocabulary and SHACL shapes in
   `ontology/` are CC-BY-4.0, as `oba.ttl` already declared; the examples in
   `integrations/` are Apache-2.0; the logos are all rights reserved. Each has
   its licence text, and the new CONTRIBUTING.md lists them.
@@ -35,6 +35,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reuse lint` and checks that the licence copies kept in two places are
   identical; a pre-commit hook runs the same lint. reuse is locked in its
   own `license` dependency group, which `dev` includes.
+- **The Additional Use Grant says what needs a commercial licence.** It
+  said only that OrionBelt may not be embedded in a commercial product or
+  provided as part of a commercial service. It now defines a Commercial
+  Offering: a product or service provided to third parties as part of a
+  commercial activity, paid for or free, that includes OrionBelt
+  Analytics, needs it to operate, or runs on it, even behind the scenes.
+  It also lists what is not one: internal use, affiliates and contractors
+  included; deliverables made with it, when OrionBelt is not part of the
+  delivery and the recipients do not use OrionBelt themselves;
+  professional services for a client's own use; products that only connect
+  to a copy the customer runs; and infrastructure. The grant is phrased as
+  a limit on the grant of production use, and what needs a commercial
+  licence is production use in a Commercial Offering, so it no longer
+  restricts what the licence itself grants (copying, modifying,
+  redistributing, non-production use),
+  as the BUSL's Covenants of Licensor require. The README says the same
+  in three sentences. Versions already released keep the grant they were
+  released with. (#254)
 
 ### Fixed
 - **The trademark notice says where OrionBelt is registered and who owns
