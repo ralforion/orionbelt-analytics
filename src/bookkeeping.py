@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Columns that say how a row is kept rather than what it holds.
 
 Shared by near-copy detection, where they are no evidence that two tables are

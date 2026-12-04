@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """When the model overrides a fan-trap block, the person is asked.
 
 OBQC blocks a query that sums a measure across a one-to-many join, because the

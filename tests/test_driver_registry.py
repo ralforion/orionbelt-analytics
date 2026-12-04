@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Parity tests for the central driver registry.
 
 These lock the previously-drifting lists together: the supported-database list,

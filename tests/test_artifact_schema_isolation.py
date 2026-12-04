@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Regression tests: artifact downloads honor an explicit schema_name.
 
 The file-source ontology and R2RML download paths must read the *requested*

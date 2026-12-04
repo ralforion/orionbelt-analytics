@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Semantic-naming handlers: suggest and apply business-friendly names."""
 
 import asyncio

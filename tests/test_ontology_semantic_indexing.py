@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for mirroring applied semantic names into the GraphRAG index.
 
 Semantic name suggestions carry exactly what schema search lacks -- the

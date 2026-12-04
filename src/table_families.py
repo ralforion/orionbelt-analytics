@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Table families: copies of one schema told apart by a table-name prefix.
 
 A warehouse migrated from one system to another often keeps both copies,

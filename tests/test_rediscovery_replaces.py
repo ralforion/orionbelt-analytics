@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Rediscovering a schema replaces what changed, rather than adding to it.
 
 A schema is rediscovered precisely when it has changed, and the derived data

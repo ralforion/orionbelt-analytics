@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Bounding how many rows a query returns, and how many are ever materialized.
 
 Two independent limits, because neither alone is enough:

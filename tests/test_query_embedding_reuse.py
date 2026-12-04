@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """One query is embedded once, however many searches it drives.
 
 `get_query_context` searches tables and then columns with the same text. Each

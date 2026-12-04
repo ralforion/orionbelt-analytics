@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Ontology-Based Query Check (OBQC) validator for semantic SQL validation.
 
 This module provides deterministic, rule-based validation of SQL queries against

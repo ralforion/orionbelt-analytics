@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """cleanup_workspace asks before it deletes, where the client can be asked.
 
 It removes every ontology version, the RDF store and the saved semantic models

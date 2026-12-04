@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """validate_relationship checks a relationship against the data and records it.
 
 A model asked to confirm inferred relationships ran its own queries and wrote

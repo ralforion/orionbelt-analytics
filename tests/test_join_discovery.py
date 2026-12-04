@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Joins found in the data where column names do not say them.
 
 orders.cust holds customers' ids, but names no table: inference from names

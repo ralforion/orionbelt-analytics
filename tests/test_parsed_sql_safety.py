@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for the dialect-aware parsed SQL safety gate (analyze_sql_statement).
 
 These lock in the cases where the parser is strictly stronger than the legacy

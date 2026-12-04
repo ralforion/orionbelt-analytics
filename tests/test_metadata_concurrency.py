@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Concurrency and integrity guarantees for workspace metadata.json.
 
 metadata.json is a single file holding every workspace section (connection,

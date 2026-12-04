@@ -51,6 +51,13 @@ CLAUDE.md
 tests/
 docs/
 
+# Files under other terms than the image's licence label (BUSL-1.1 AND
+# CC-BY-4.0): the Apache-2.0 examples and the all-rights-reserved logos. The
+# server needs neither; pyproject.toml keeps them out of the sdist as well.
+integrations/
+assets/ORIONBELT_Logo.png
+assets/RALFORION_doo_Logo.png
+
 # Docker meta
 Dockerfile
 .dockerignore

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Every driver's SQLAlchemy dialect is installed.
 
 databricks-sql-connector 4.0 moved its SQLAlchemy dialect into a package of

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The undirected graph is reused between lookups and dropped when it changes.
 
 Join lookups read the graph undirected, because a path may cross a foreign key

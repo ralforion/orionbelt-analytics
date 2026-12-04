@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Regression test for RDF-store auto-restore through HandlerContext.
 
 Guards against a regression where connect_database() passed a bare

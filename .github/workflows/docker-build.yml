@@ -77,6 +77,16 @@ jobs:
             python -V
           '
 
+      - name: Licence label
+        # The Dockerfile states the licence; without it the image carries none,
+        # and docker-publish.yml's NOASSERTION from GitHub would go unnoticed.
+        run: |
+          label=$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.licenses" }}' orionbelt-analytics:pr)
+          if [ "$label" != "BUSL-1.1 AND CC-BY-4.0" ]; then
+            echo "::error::org.opencontainers.image.licenses is '$label'"
+            exit 1
+          fi
+
       - name: Import server module
         # Catches missing runtime deps and dependency/interpreter incompatibility
         # (e.g. chromadb 1.5.2 raising ConfigError on Python 3.14).

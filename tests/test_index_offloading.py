@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Indexing a schema embeds and writes off the event loop, one schema at a time.
 
 Embedding is 99% of indexing on MiniLM, the default backend: 8.2 s of the 8.3 s

@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1.7
 
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 # ---------- Builder stage ----------
 FROM python:3.14-slim AS builder
 
@@ -80,6 +84,11 @@ RUN /opt/venv/bin/python scripts/gen-third-party-notices.py \
 
 # ---------- Runtime stage ----------
 FROM python:3.14-slim AS runtime
+
+# In this stage, not the builder: labels of earlier stages do not reach the
+# image. Covers builds without docker-publish.yml's metadata-action, which sets
+# the same value (docker-build.yml, scripts/publish-docker.sh, local builds).
+LABEL org.opencontainers.image.licenses="BUSL-1.1 AND CC-BY-4.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Personal data: columns whose names say they hold it, and results that return it.
 
 Tagged from names only, recorded in the ontology as oba:personalData, shown by

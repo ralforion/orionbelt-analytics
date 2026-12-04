@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Scopes from a token's claims, the issuer's discovery document, and tool tiers.
 
 Identity providers carry scopes and roles in different claims and name them

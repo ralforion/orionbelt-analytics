@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Bridge tables, and totals grouped so that a fan-out repeats nothing.
 
 A bridge links tables many to many (student_courses between students and

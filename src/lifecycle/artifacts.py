@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Pruning of superseded per-schema artifacts.
 
 Every ``generate_ontology`` / ``discover_schema`` call writes a *new* file:

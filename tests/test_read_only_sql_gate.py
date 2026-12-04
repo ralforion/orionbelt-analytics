@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The read-only gate refuses SELECTs that act like writes.
 
 A statement can be a SELECT and still change state (``setval``), hold the

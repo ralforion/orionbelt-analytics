@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """How suggest_semantic_names gets its rename suggestions.
 
 FastMCP 4 removed ``ctx.sample``. Its replacement is a multi round-trip

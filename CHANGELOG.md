@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Licensing is stated per part of the repository.** The LICENSE now
+  carries the complete BUSL-1.1 text, including the "Covenants of Licensor"
+  its last paragraph already referred to, and names "OrionBelt Analytics,
+  version 1.0.0 and later" as the Licensed Work: versions up to 0.7.0 were
+  released under Apache-2.0 and stay under it, as does the source of the
+  `v1.0.0` GitHub release, whose tag points at the 0.7.0 commit. The README
+  says so. Copyright years read
+  2025-2026 throughout. The Additional Use Grant and the Change Date
+  (2030-03-16) are unchanged. The OBA vocabulary and SHACL shapes in
+  `ontology/` are CC-BY-4.0, as `oba.ttl` already declared; the examples in
+  `integrations/` are Apache-2.0; the logos are all rights reserved. Each has
+  its licence text, and the new CONTRIBUTING.md lists them.
+- **The wheel declares `BUSL-1.1 AND CC-BY-4.0`** and ships the CC-BY-4.0
+  text, since it force-includes the vocabulary. The sdist, which shares that
+  expression, and the Docker image leave out the Apache-2.0 examples and the
+  logos, so the expression covers everything they carry.
+- **The Docker image states its licence.** Images carried
+  `org.opencontainers.image.licenses=NOASSERTION`, copied from GitHub's
+  licence detection, which does not recognise BUSL-1.1. The label now reads
+  `BUSL-1.1 AND CC-BY-4.0`, set in the publish workflow and the Dockerfile,
+  and the PR image build checks it.
+- **Every file states its copyright and licence (REUSE 3.3).** Code files
+  carry SPDX headers, `REUSE.toml` covers data, docs and config, and
+  `LICENSES/` holds each licence text. The new `reuse` CI job runs
+  `reuse lint` and checks that the licence copies kept in two places are
+  identical; a pre-commit hook runs the same lint. reuse is locked in its
+  own `license` dependency group, which `dev` includes.
+
 ### Fixed
 - **The trademark notice says where OrionBelt is registered and who owns
   it.** The README called OrionBelt "a registered trademark of RALFORION
@@ -1658,7 +1687,7 @@ OrionBelt Analytics v1.0.0 now supports:
 6. **DuckDB/MotherDuck** (NEW)
 7. **Databricks SQL** (NEW)
 
-## [0.7.0] - 2024
+## [0.7.0] - 2026-03-11
 
 ### Added
 - SPARQL query support with 7 SPARQL tools
@@ -1670,7 +1699,7 @@ OrionBelt Analytics v1.0.0 now supports:
 - Enhanced documentation
 - Improved repository structure
 
-## [0.6.0] - 2024
+## [0.6.0] - 2026-03-03
 
 ### Added
 - Initial release with PostgreSQL, Snowflake, ClickHouse, and Dremio support

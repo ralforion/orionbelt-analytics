@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """State derived from a database is shared by every session connected to it.
 
 The database manager connects with the server's own credentials and the schema

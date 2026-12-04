@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """suggest_semantic_names parses its ontology at most once per file.
 
 Parsing dominates the tool: 1.7s of the 1.9s a 400-table ontology costs. A

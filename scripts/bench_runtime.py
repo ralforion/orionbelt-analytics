@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Repeatable runtime measurements for the paths performance work touched.
 
 Every number in a performance commit here was produced by a throwaway script,

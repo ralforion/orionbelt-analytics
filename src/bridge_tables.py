@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Bridge tables: tables that only link others, many to many.
 
 ``student_courses(student_id, course_id)`` holds nothing of its own: it says

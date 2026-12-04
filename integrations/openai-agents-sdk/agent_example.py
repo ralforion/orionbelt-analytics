@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: Apache-2.0
+
 """Example: OrionBelt Analytics agent using OpenAI Agents SDK with MCP.
 
 Prerequisites:

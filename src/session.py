@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Session state management for OrionBelt Analytics.
 
 Provides decomposed, focused state objects for per-session isolation.

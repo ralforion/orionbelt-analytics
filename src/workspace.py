@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Workspace detection and summary helpers.
 
 Provides utilities to detect existing workspace artifacts for a connection

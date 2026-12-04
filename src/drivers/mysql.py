@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """MySQL database driver.
 
 Supports MySQL 8.0+ and MariaDB 10.5+.

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for client-supplied semantic context in the GraphRAG index.
 
 Schema search can only match vocabulary the schema itself contains. These

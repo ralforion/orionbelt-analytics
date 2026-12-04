@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """MCP resources: skills served over ``skill://`` URIs.
 
 A skill is a folder holding a ``SKILL.md`` -- YAML frontmatter with ``name`` and

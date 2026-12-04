@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for pruning of superseded per-schema artifacts.
 
 Artifact filenames carry a microsecond timestamp, so every regeneration writes

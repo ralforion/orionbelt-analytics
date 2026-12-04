@@ -474,9 +474,25 @@ docs: update configuration reference for BigQuery
 
    The `pins` job in CI runs the same check and blocks the merge.
 
+8. **Give every new code file its SPDX header** (`.py`, `.sh`, `.ts`,
+   Dockerfiles), and check licence compliance:
+
+   ```bash
+   uv run reuse annotate --copyright "RALFORION d.o.o." --license BUSL-1.1 \
+     --exclude-year path/to/new_file.py
+   uv run reuse lint
+   ```
+
+   Files in `integrations/` take `--license Apache-2.0`. Data, docs and
+   config files carry no header; `REUSE.toml` covers them, so a new kind of
+   data file means a new pattern there rather than a header. The `reuse` job
+   in CI runs the same lint and blocks the merge. See
+   [CONTRIBUTING.md](../CONTRIBUTING.md) for which licence covers what.
+
 ### Code standards
 
 - **Line length**: 88 characters (black)
+- **Licence header**: every code file opens with `SPDX-FileCopyrightText` and `SPDX-License-Identifier` lines (after a shebang or a Dockerfile's `# syntax=` directive, which must stay first; before the docstring)
 - **Type hints**: Required for all public functions
 - **Docstrings**: Google-style
 - **Imports**: Sorted by isort with black-compatible profile

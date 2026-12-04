@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Handler modules for OrionBelt Analytics MCP tools.
 
 Each module contains the implementation logic for a group of related tools.

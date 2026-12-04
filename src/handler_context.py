@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Typed request-scoped services passed to handler functions.
 
 Previously each tool wrapper in ``src/main.py`` threaded a handful of helper

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """The connection handle: how a client without a transport session comes back.
 
 MCP 2026-07-28 removed protocol-level sessions and tells servers that need

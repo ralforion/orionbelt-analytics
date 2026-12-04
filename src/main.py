@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Main MCP server application using FastMCP.
 
 This module is a thin registration layer: it builds the FastMCP server, wires up

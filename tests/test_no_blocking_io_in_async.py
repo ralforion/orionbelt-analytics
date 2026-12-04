@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Guard against blocking file I/O on the event loop.
 
 Ruff's ASYNC230 only matches a literal ``open()`` lexically inside an

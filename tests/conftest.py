@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Global test fixtures for OrionBelt Analytics.
 
 Patches OUTPUT_DIR to use pytest's tmp_path for all tests, preventing

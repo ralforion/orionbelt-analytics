@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Integration regression tests for DatabaseManager.validate_sql_syntax().
 
 These exercise the full gate (regex SQLInjectionValidator -> parser-based

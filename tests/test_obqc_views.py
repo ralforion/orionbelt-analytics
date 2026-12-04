@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for OBQC's handling of database views.
 
 Views are real objects that a query may legitimately name, but they are

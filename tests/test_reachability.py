@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for directed grain reachability (Phase 3): reachable_from / measurable_from.
 
 Schema (edges point finer grain -> coarser grain, i.e. many-to-one):

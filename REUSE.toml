@@ -1,0 +1,52 @@
+# Copyright and licence of every file that does not state its own, per the
+# REUSE specification (https://reuse.software). `reuse lint` checks the whole
+# repository against it in CI. When several tables match a file, the last one
+# wins; `closest` lets a file's own SPDX header win over the table.
+version = 1
+
+# Files that cannot or should not carry a header: docs, data, config, lock
+# and image files. Code files (.py, .sh, .ts, Dockerfile) are left out on
+# purpose, so a new one without its SPDX header fails `reuse lint`. SKILL.md
+# files must open with their frontmatter, and the chart viewer HTML is served
+# to clients as is.
+[[annotations]]
+path = [
+  "**/*.md", "**/*.json", "**/*.yml", "**/*.yaml", "**/*.toml", "**/*.ttl",
+  "**/*.html", "**/*.png", "**/*.txt", "**/.gitignore", ".dockerignore",
+  ".python-version", ".env.template", "uv.lock",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "RALFORION d.o.o."
+SPDX-License-Identifier = "BUSL-1.1"
+
+# The OBA vocabulary, its SHACL shapes and spec, as oba.ttl's own
+# dcterms:license says.
+[[annotations]]
+path = "ontology/**"
+precedence = "override"
+SPDX-FileCopyrightText = "RALFORION d.o.o."
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# Examples meant to be copied into other code. Their .py and .ts files carry
+# Apache-2.0 headers and are left out here, so one without its header fails
+# `reuse lint`; this covers the READMEs, prompts and the n8n workflow.
+[[annotations]]
+path = ["integrations/**/*.md", "integrations/**/*.json"]
+precedence = "closest"
+SPDX-FileCopyrightText = "RALFORION d.o.o."
+SPDX-License-Identifier = "Apache-2.0"
+
+# The Apache License text the notices generator reproduces: not our work.
+[[annotations]]
+path = "scripts/license-texts/Apache-2.0.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "The Apache Software Foundation"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Logos are not licensed at all: without this table the `**/*.png` rule above
+# would put them under BUSL-1.1, and so under Apache-2.0 after the Change Date.
+[[annotations]]
+path = ["assets/ORIONBELT_Logo.png", "assets/RALFORION_doo_Logo.png"]
+precedence = "override"
+SPDX-FileCopyrightText = "RALFORION d.o.o."
+SPDX-License-Identifier = "LicenseRef-RALFORION-Logo"

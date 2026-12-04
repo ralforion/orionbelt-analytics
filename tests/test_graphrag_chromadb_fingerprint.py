@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
 """Tests for the ChromaDB collection embedding fingerprint.
 
 Both embedding backends emit 384-dimension vectors, so a collection built by
