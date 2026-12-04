@@ -62,6 +62,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is first publicly released", the longest the Business Source License
   allows. Versions 1.0.0 to 2.6.1 keep the terms they were released under
   and convert on 2030-03-16 at the latest; the README says so. (#255)
+- **One Contributor License Agreement for every OrionBelt repository, signed
+  through CLA Assistant.** CLA.md no longer names OrionBelt Analytics: it is
+  the text CLA Assistant shows for the whole `ralforion` organization, and
+  once you have agreed to it, it applies to each contribution you make to
+  any of these repositories. Pull requests are signed explicitly: the bot
+  comments with the contributors who have not signed yet, each signs once
+  with their GitHub account, and that signature covers later pull requests
+  to all OrionBelt repositories until the text changes. A pull request is
+  merged only when the CLA check passes, and a contribution made outside
+  one, such as a patch in an issue or by email, is taken only after its
+  author has signed or confirmed the CLA in writing. The terms also define
+  "Project" and "Licensed Work", let you accept on behalf of your employer,
+  cover communicating a contribution to the public in any manner and medium,
+  add a consent to changes and to use without naming the author where moral
+  rights cannot be waived, say that the licenses are granted without
+  remuneration, and are governed by Croatian law. CONTRIBUTING.md describes
+  the signing. (#257)
 
 ### Fixed
 - **The trademark notice says where OrionBelt is registered and who owns
