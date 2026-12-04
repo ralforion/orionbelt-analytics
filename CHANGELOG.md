@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version 1.0.0 and later" as the Licensed Work: versions up to 0.7.0 were
   released under Apache-2.0 and stay under it, as does the source of the
   `v1.0.0` GitHub release, whose tag points at the 0.7.0 commit. The README
-  says so. Copyright years read
-  2025-2026 throughout. The Additional Use Grant and the Change Date
-  (2030-03-16) are unchanged. The OBA vocabulary and SHACL shapes in
+  says so. Copyright years read 2025-2026 throughout. The Change Date
+  (2030-03-16) is unchanged; the Additional Use Grant changes in #254.
+  The OBA vocabulary and SHACL shapes in
   `ontology/` are CC-BY-4.0, as `oba.ttl` already declared; the examples in
   `integrations/` are Apache-2.0; the logos are all rights reserved. Each has
   its licence text, and the new CONTRIBUTING.md lists them.
