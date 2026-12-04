@@ -43,13 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Analytics, needs it to operate, or runs on it, even behind the scenes.
   It also lists what is not one: internal use, affiliates and contractors
   included; deliverables made with it, when OrionBelt is not part of the
-  delivery and the recipients do not use OrionBelt themselves;
-  professional services for a client's own use; products that only connect
-  to a copy the customer runs; and infrastructure. The grant is phrased as
-  a limit on the grant of production use, and what needs a commercial
-  licence is production use in a Commercial Offering, so it no longer
-  restricts what the licence itself grants (copying, modifying,
-  redistributing, non-production use),
+  delivery, the recipients do not use OrionBelt themselves, and the
+  delivery is not made as part of an ongoing service, such as a
+  subscription or data feed, that runs OrionBelt (#256); professional
+  services for a client's own use; products that only connect to a copy
+  the customer runs; and infrastructure. The grant is phrased as a limit
+  on the grant of production use, and what needs a commercial licence is
+  production use in a Commercial Offering, so it no longer restricts what
+  the licence itself grants (copying, modifying, redistributing,
+  non-production use),
   as the BUSL's Covenants of Licensor require. The README says the same
   in three sentences. Versions already released keep the grant they were
   released with. (#254)
