@@ -36,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   identical; a pre-commit hook runs the same lint. reuse is locked in its
   own `license` dependency group, which `dev` includes.
 
+### Fixed
+- **The trademark notice says where OrionBelt is registered and who owns
+  it.** The README called OrionBelt "a registered trademark of RALFORION
+  d.o.o.", but the mark is registered in the European Union only (EUTM
+  019338987), and the register lists two owners. The notice now says both,
+  and it is the only place that shows the registration mark: the README
+  heading and the docs drop it. (#253)
+
 ## [2.6.1] - 2026-12-02
 
 ### Removed
