@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   released under Apache-2.0 and stay under it, as does the source of the
   `v1.0.0` GitHub release, whose tag points at the 0.7.0 commit. The README
   says so. Copyright years read 2025-2026 throughout. The Change Date
-  (2030-03-16) is unchanged; the Additional Use Grant changes in #254.
+  and the Additional Use Grant change in #255 and #254.
   The OBA vocabulary and SHACL shapes in
   `ontology/` are CC-BY-4.0, as `oba.ttl` already declared; the examples in
   `integrations/` are Apache-2.0; the logos are all rights reserved. Each has
@@ -55,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the BUSL's Covenants of Licensor require. The README says the same
   in three sentences. Versions already released keep the grant they were
   released with. (#254)
+- **Each version converts to the Apache License 2.0 four years after its
+  release.** The LICENSE's Change Date was a fixed 2030-03-16 for all
+  versions, so every release converted on that day, however late it was
+  made. It now reads "Four years from the date the Licensed Work version
+  is first publicly released", the longest the Business Source License
+  allows. Versions 1.0.0 to 2.6.1 keep the terms they were released under
+  and convert on 2030-03-16 at the latest; the README says so. (#255)
 
 ### Fixed
 - **The trademark notice says where OrionBelt is registered and who owns
