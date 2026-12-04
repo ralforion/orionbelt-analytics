@@ -285,7 +285,7 @@ and checks only the SHA and comment format.
 
 Copyright 2025-2026 [RALFORION d.o.o.](https://ralforion.com)
 
-OrionBelt Analytics is licensed under the [Business Source License 1.1](LICENSE) (BUSL-1.1), version 1.0.0 and later. You may use it for free, including in production and inside your company. Providing it to others as part of a commercial product or service, including running it behind the scenes, requires a commercial license from RALFORION. Deliverables you make with it, and services that help a client run it themselves, stay free. Every version converts to the Apache License 2.0 on 2030-03-16.
+OrionBelt Analytics is licensed under the [Business Source License 1.1](LICENSE) (BUSL-1.1), version 1.0.0 and later. You may use it for free, including in production and inside your company. Using it in production as part of a commercial product or service for others, including running it behind the scenes, requires a commercial license from RALFORION. Deliverables you make with it, and services that help a client run it themselves, stay free. Every version converts to the Apache License 2.0 on 2030-03-16.
 
 A few parts are licensed differently:
 
