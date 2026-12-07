@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-07
+
+### Upgrade notes
+- **2.7.0 is the first release under the new licence terms.** It carries the
+  Additional Use Grant that defines a Commercial Offering (#254, #256) and
+  converts to the Apache License 2.0 four years after its release (#255).
+  Versions 1.0.0 to 2.6.1 keep the terms they were released under. Nothing
+  changes in how the server runs; if you provide OrionBelt Analytics as part
+  of a product or service for others, read the grant before upgrading.
+
 ### Changed
 - **The README links the licensing FAQ and the trademark policy.** The FAQ
   on ralforion.com explains with examples what needs a commercial license;
@@ -93,6 +103,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   019338987), and the register lists two owners. The notice now says both,
   and it is the only place that shows the registration mark: the README
   heading and the docs drop it. (#253)
+
+### Security
+- **Dependency advisories cleared in the shipped tree**: `filelock` 4.2.4 →
+  4.3.0 fixes the advisories reported against 4.2.4, one of them rated high.
+  filelock arrives through `huggingface-hub`, which locks the embedding model
+  cache GraphRAG downloads into. The Docker image installs from `uv.lock`, so
+  the 2.6.1 image still carries 4.2.4. (#259)
+
+### Dependencies
+- `cryptography` 51.0.1, `sqlglot` 30.37.0, `pandas` 3.1.2,
+  `sqlalchemy-bigquery` 1.19.0. (#261, #262)
 
 ## [2.6.1] - 2026-12-02
 
