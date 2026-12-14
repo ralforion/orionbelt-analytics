@@ -21,19 +21,35 @@
 #
 set -euo pipefail
 
-# Advisories accepted as not reachable from this codebase. Each entry must
-# mirror a Dependabot dismissal and say why, so the list stays auditable rather
-# than becoming a place vulnerabilities go to be forgotten.
+# Advisories accepted as not reachable from this codebase, or as a deliberate
+# risk while no fix exists. Each entry must mirror a Dependabot dismissal (when
+# Dependabot raised one) and say why, so the list stays auditable rather than
+# becoming a place vulnerabilities go to be forgotten.
 #
 # chromadb 1.5.9 -- four unpatched CVEs in the server HTTP API. Not reachable:
 # src/graphrag/vector_store_chromadb.py uses the embedded PersistentClient and
 # never starts or calls the server. Dismissed as not_used on 2026-08-31
 # (alerts #17, #34, #35, #36). Drop these the moment chromadb ships a fix.
+#
+# orjson 3.12.0 -- four advisories with no fixed release (affected through
+# 3.13.0, the latest). orjson is required by chromadb, so it cannot be removed.
+# Accepted risk, not unreachable, since 2026-12-14:
+#   - dumps() heap overflows (4404, 4406): src/chart_utils.py forces plotly's
+#     JSON engine to the standard library, so chart data never reaches orjson.
+#   - loads() key collision / use-after-free (4403, 4405): still reachable via
+#     clickhouse-driver, which decodes ClickHouse JSON columns with orjson.
+#     4405 needs a released memoryview, which that path does not pass.
+# GitHub's GHSA entries are unreviewed, so Dependabot has raised no alert to
+# dismiss. Remove these as soon as orjson ships a fix and the lock moves to it.
 IGNORED=(
   PYSEC-2026-311   # CVE-2026-45829
   CVE-2026-45830
   CVE-2026-45831
   CVE-2026-45833
+  PYSEC-2026-4403  # orjson, CVE-2026-111182
+  PYSEC-2026-4404  # orjson, CVE-2026-111186
+  PYSEC-2026-4405  # orjson, CVE-2026-111189
+  PYSEC-2026-4406  # orjson, CVE-2026-120506
 )
 
 REQUIREMENTS="$(mktemp -t prod-requirements.XXXXXX)"

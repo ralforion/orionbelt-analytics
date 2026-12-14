@@ -196,6 +196,15 @@ def create_plotly_chart(
     import pandas as pd
     import plotly.express as px
     import plotly.graph_objects as go
+    import plotly.io as pio
+
+    # plotly's default "auto" engine serialises figures with orjson whenever it
+    # is installed, and chromadb installs it. orjson up to 3.13.0 has unpatched
+    # heap overflows in dumps() (CVE-2026-111186, CVE-2026-120506), and chart
+    # data is query output, so keep it on the standard library encoder. Every
+    # figure is built here, before to_json()/to_html() run. See
+    # scripts/audit-prod-deps.sh.
+    pio.json.config.default_engine = "json"
 
     # Create a completely clean DataFrame to avoid pandas index/column conflicts
     # (fixes "cannot insert X, already exists" errors when df.index.name matches a column)
