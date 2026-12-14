@@ -85,5 +85,46 @@ class TestCreatePlotlyChart(unittest.TestCase):
         self.assertIsNotNone(fig)
 
 
+class TestChartJsonEngine(unittest.TestCase):
+    """Figures must not be serialised by orjson (unpatched advisories)."""
+
+    def test_serialisation_never_calls_orjson(self):
+        import datetime
+        import json
+        from decimal import Decimal
+        from unittest import mock
+
+        import plotly.io as pio
+
+        original = pio.json.config.default_engine
+        self.addCleanup(setattr, pio.json.config, "default_engine", original)
+        pio.json.config.default_engine = "auto"
+
+        # Typical query output: Decimal measures and date dimensions.
+        df = pd.DataFrame(
+            {
+                "day": [datetime.date(2026, 1, d) for d in (1, 2, 3)],
+                "revenue": [Decimal("10.50"), Decimal("20.25"), Decimal("7.00")],
+            }
+        )
+        fig = create_plotly_chart(
+            df, "line", "day", "revenue", None, "Revenue", "grouped"
+        )
+
+        boom = AssertionError("orjson must not serialise chart data")
+        with (
+            mock.patch("orjson.dumps", side_effect=boom),
+            mock.patch("orjson.loads", side_effect=boom),
+        ):
+            encoded = fig.to_json()
+            html = fig.to_html(include_plotlyjs="cdn")
+
+        trace = json.loads(encoded)["data"][0]
+        self.assertEqual(trace["y"], [10.5, 20.25, 7.0])
+        self.assertEqual(trace["x"][0][:10], "2026-01-01")
+        self.assertIn("<html>", html)
+        self.assertEqual(pio.json.config.default_engine, "json")
+
+
 if __name__ == "__main__":
     unittest.main()
