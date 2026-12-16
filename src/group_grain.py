@@ -21,10 +21,14 @@ student.
 
 Worked out as functional dependencies: from the measured table's key and the
 grouping keys, a column equal to a known one is known (join and WHERE
-equalities, and a column equal to a constant), and a table whose whole
-declared primary key is known is known entirely. A measured table's rows are
-kept once per group when every table of the SELECT ends up known. Only what
-is certain counts:
+equalities, a column equal to a constant, and one equal to a scalar subquery
+that reads at most one outer column, which is then known), and a table whose
+whole declared primary key is known is known entirely. A measured table's
+rows are kept once per group when every table of the SELECT ends up known.
+An aggregate without GROUP BY makes one group of every row, so there the
+measured table's key alone has to fix the others: ``SUM(o.total)`` over
+``orders JOIN payments p`` with ``p.id = (SELECT MAX(p2.id) ... WHERE
+p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 
 - declared primary keys only: without one, a table may repeat anything;
 - equalities that hold for every row: conjuncts, not OR alternatives;
@@ -106,63 +110,135 @@ def kept_once(select: exp.Select, catalog: Catalog) -> set[str]:
     Returns:
         Lower-cased names of the tables whose every reference is kept once.
     """
+    grain = _grain(select, catalog)
+    if grain is None:
+        return set()
+    tables, edges = grain.tables, grain.edges
+    return grain.holding(lambda alias, known: _all_known(alias, tables, edges, known))
+
+
+def one_row_per_group(select: exp.Select, catalog: Catalog) -> set[str]:
+    """The tables of *select* of which each group holds at most one row.
+
+    Those whose whole declared key the grouping keys fix, or a constant:
+    ``SUM(DISTINCT o.total) ... GROUP BY o.id`` adds one order's total per
+    group, however often a join repeats it. An aggregate without GROUP BY
+    makes one group of every row, which only a constant narrows.
+
+    Args:
+        select: An aggregating SELECT.
+        catalog: Keys and columns of each table it reads.
+
+    Returns:
+        Lower-cased names of the tables whose every reference is one row.
+    """
+    # A table without a key never becomes one row, but it cannot make
+    # another table's row more than one either.
+    grain = _grain(select, catalog, require_key=False)
+    if grain is None:
+        return set()
+    tables, edges = grain.tables, grain.edges
+    return grain.holding(lambda alias, known: alias in _whole(tables, edges, known))
+
+
+@dataclass(frozen=True)
+class _Grain:
+    """What a SELECT's grouping and equalities say, for the rules above."""
+
+    tables: dict[str, tuple[str, Keyed]]
+    edges: list[tuple[Ref, Ref, str]]
+    pinned: set[Ref]
+    #: Per grouping key, what it may stand for (see :meth:`_Names.readings`).
+    keys: list[list[Ref | None]]
+    #: Tables a window function reads, which no grouping keeps once.
+    windowed: set[str]
+
+    def holding(self, test: Callable[[str, set[Ref]], bool]) -> set[str]:
+        """The tables whose every reference passes *test* under each reading.
+
+        *test* gets a reference's alias and the columns the grouping keys and
+        constants fix.
+        """
+        by_name: dict[str, list[str]] = {}
+        for alias, (name, _) in self.tables.items():
+            by_name.setdefault(name, []).append(alias)
+
+        def passing(grouped: set[Ref]) -> set[str]:
+            known = self.pinned | grouped
+            return {
+                name
+                for name, aliases in by_name.items()
+                if all(test(alias, known) for alias in aliases)
+            }
+
+        keys = self.keys
+        settled = {r for readings in keys if len(readings) == 1 for r in readings if r}
+        open_keys = [readings for readings in keys if len(readings) > 1]
+        if prod(len(readings) for readings in open_keys) > _MAX_READINGS:
+            open_keys = []  # too many to try: those keys fix nothing
+        found: set[str] | None = None
+        for choice in product(*open_keys):
+            this = passing(settled | {r for r in choice if r})
+            found = this if found is None else found & this
+        return (found or set()) - self.windowed
+
+
+def _grain(
+    select: exp.Select, catalog: Catalog, require_key: bool = True
+) -> _Grain | None:
+    """What *select*'s grouping says, or None where it settles nothing.
+
+    *require_key*: settle nothing when a table has no declared key.
+    """
     group = select.args.get("group")
     if group is None:
-        return set()
-    # Plain keys and a bare ALL only: ROLLUP, CUBE, GROUPING SETS and WITH
-    # TOTALS add rows over several groups -- and whatever sqlglot adds next.
-    if any(v for k, v in group.args.items() if k not in ("expressions", "all")):
-        return set()
-    every_output = bool(group.args.get("all"))
-    if every_output and group.expressions:
-        return set()  # GROUP BY ALL x: the set quantifier
-    if not every_output and (
-        not group.expressions
-        or any(isinstance(key, _GROUPING_SETS) for key in group.expressions)
-    ):
-        return set()
+        # No GROUP BY: an aggregate makes one group of every row, so a table
+        # is kept once when its own key fixes one row of every other table.
+        # A window aggregate groups nothing: it keeps every row.
+        if not any(
+            agg.find_ancestor(exp.Select, exp.Window) is select
+            for agg in select.find_all(exp.AggFunc)
+        ):
+            return None
+        every_output = False
+        group_keys: list[exp.Expr] = []
+    else:
+        # Plain keys and a bare ALL only: ROLLUP, CUBE, GROUPING SETS and WITH
+        # TOTALS add rows over several groups -- and whatever sqlglot adds next.
+        if any(v for k, v in group.args.items() if k not in ("expressions", "all")):
+            return None
+        every_output = bool(group.args.get("all"))
+        if every_output and group.expressions:
+            return None  # GROUP BY ALL x: the set quantifier
+        if not every_output and (
+            not group.expressions
+            or any(isinstance(key, _GROUPING_SETS) for key in group.expressions)
+        ):
+            return None
+        group_keys = list(group.expressions)
     if any(
         node.find_ancestor(exp.Select) is select
         for node in select.find_all(exp.Explode, exp.Unnest)
     ):
-        return set()  # arrayJoin, UNNEST: rows multiplied before grouping
-    tables = _tables(select, catalog)
+        return None  # arrayJoin, UNNEST: rows multiplied before grouping
+    tables = _tables(select, catalog, require_key)
     if tables is None:
-        return set()
+        return None
     names = _Names(select, tables)
-    edges, pinned = _equalities(names)
+    edges, pinned = _equalities(names, catalog)
     if edges is None:
-        return set()
+        return None
+    windowed = _windowed(names)
+    if windowed is None:
+        return None
     # What each key may stand for: one reading, or several when a name is
     # both a column and an alias.
     keys = (
         _output_readings(names)
         if every_output
-        else [_group_readings(key, names) for key in group.expressions]
+        else [_group_readings(key, names) for key in group_keys]
     )
-    by_name: dict[str, list[str]] = {}
-    for alias, (name, _) in tables.items():
-        by_name.setdefault(name, []).append(alias)
-
-    def kept_by(grouped: set[Ref]) -> set[str]:
-        known = pinned | grouped
-        return {
-            name
-            for name, aliases in by_name.items()
-            if all(_all_known(alias, tables, edges, known) for alias in aliases)
-        }
-
-    settled = {r for readings in keys if len(readings) == 1 for r in readings if r}
-    open_keys = [readings for readings in keys if len(readings) > 1]
-    if prod(len(readings) for readings in open_keys) > _MAX_READINGS:
-        open_keys = []  # too many to try: those keys fix nothing
-    kept: set[str] | None = None
-    for choice in product(*open_keys):
-        found = kept_by(settled | {r for r in choice if r})
-        kept = found if kept is None else kept & found
-    kept = kept or set()
-    windowed = _windowed(names)
-    return set() if windowed is None else kept - windowed
+    return _Grain(tables, edges, pinned, keys, windowed)
 
 
 def _output_readings(names: _Names) -> list[list[Ref | None]]:
@@ -217,9 +293,13 @@ def _windowed(names: _Names) -> set[str] | None:
 
 
 def _tables(
-    select: exp.Select, catalog: Catalog
+    select: exp.Select, catalog: Catalog, require_key: bool = True
 ) -> dict[str, tuple[str, Keyed]] | None:
-    """Each FROM and JOIN reference by alias; None if any is no keyed table."""
+    """Each FROM and JOIN reference by alias; None if any is no keyed table.
+
+    Without *require_key*, a table of the schema with no declared key is
+    taken too: its columns are known, and it is never one row.
+    """
     from_ = select.args.get("from_") or select.args.get("from")
     nodes = [from_.this] if from_ is not None else []
     nodes += [join.this for join in select.args.get("joins") or []]
@@ -237,7 +317,7 @@ def _tables(
             # Renamed columns: the key may now go by another column's name.
             return None
         keyed = catalog(node)
-        if keyed is None or not keyed.primary_key:
+        if keyed is None or (require_key and not keyed.primary_key):
             return None
         alias = (node.alias or node.name).lower()
         if alias in tables:
@@ -272,8 +352,52 @@ def _ref(column: exp.Expr, tables: dict[str, tuple[str, Keyed]]) -> Ref | None:
     return (owners[0], name) if len(owners) == 1 else None
 
 
+def _correlation(
+    subquery: exp.Subquery, names: _Names, catalog: Catalog
+) -> list[Ref] | None:
+    """The columns of *names*' SELECT that a scalar subquery reads.
+
+    A scalar subquery is one value for each value of the outer columns it
+    reads: ``(SELECT MAX(p2.id) FROM payments p2 WHERE p2.order_id = o.id)``
+    is one payment id per order. None when that cannot be told for certain:
+    a qualifier that names no table on either side, or a column written
+    without one that a table of the subquery is not known to have -- it may
+    be an outer column.
+    """
+    inner: set[str] = set()
+    inner_columns: set[str] = set()
+    every_inner_known = True
+    for node in subquery.find_all(exp.Table):
+        inner.update(n.lower() for n in (node.alias, node.name) if n)
+        keyed = catalog(node)
+        if keyed is None:
+            every_inner_known = False
+        else:
+            inner_columns.update(keyed.columns)
+    inner.update(a.name.lower() for a in subquery.find_all(exp.TableAlias) if a.name)
+    inner.update(c.alias.lower() for c in subquery.find_all(exp.CTE) if c.alias)
+    own_aliases = {a.alias.lower() for a in subquery.find_all(exp.Alias) if a.alias}
+    outer: list[Ref] = []
+    for column in subquery.find_all(exp.Column):
+        if isinstance(column.this, exp.Star):
+            continue
+        name = column.name.lower()
+        if column.table:
+            if column.table.lower() in inner:
+                continue
+            ref = _ref(column, names.tables)
+            if ref is None:
+                return None
+            outer.append(ref)
+        elif name in own_aliases or (every_inner_known and name in inner_columns):
+            continue
+        else:
+            return None
+    return list(dict.fromkeys(outer))
+
+
 def _equalities(
-    names: _Names,
+    names: _Names, catalog: Catalog
 ) -> tuple[list[tuple[Ref, Ref, str]] | None, set[Ref]]:
     """The equalities that carry what is known, and the columns a constant fixes.
 
@@ -281,6 +405,11 @@ def _equalities(
     (``USING``, ``NATURAL``): which table's column it compares is unclear.
     A name also read as an alias compares no certain column: ClickHouse
     reads ``WHERE student_id = 0`` beside ``0 AS student_id`` as ``0 = 0``.
+
+    A column equal to a scalar subquery is one value per value of the outer
+    column the subquery reads, and a constant when it reads none: the latest
+    payment of an order, ``p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
+    o.id)``, is one payment per order.
     """
     select = names.select
     edges: list[tuple[Ref, Ref, str]] = []
@@ -306,13 +435,33 @@ def _equalities(
                 elif b[0] == joined and a[0] != joined:
                     edges.append((b, a, _FORWARD))
             return
-        pin = (
-            a
-            if isinstance(right, exp.Literal)
-            else b if isinstance(left, exp.Literal) else None
-        )
-        if pin and (side == "" or (side == "LEFT" and pin[0] == joined)):
-            pinned.add(pin)
+        for ref, value in ((a, right), (b, left)):
+            if ref is None:
+                continue
+            if isinstance(value, exp.Literal):
+                sources: list[Ref] | None = []
+            elif isinstance(value, exp.Query) and isinstance(
+                value.parent, exp.Subquery
+            ):
+                # unnest() opens a subquery to the query inside it.
+                sources = _correlation(value.parent, names, catalog)
+            else:
+                continue
+            if sources is None or len(sources) > 1:
+                return
+            # What an outer join's condition says holds for the table it may
+            # fill with NULLs, from the others.
+            if side == "LEFT" and (
+                ref[0] != joined or any(s[0] == joined for s in sources)
+            ):
+                return
+            if side not in ("", "LEFT"):
+                return
+            if sources:
+                edges.append((sources[0], ref, _FORWARD))
+            else:
+                pinned.add(ref)
+            return
 
     for join in select.args.get("joins") or []:
         if join.args.get("using") or join.args.get("method"):
@@ -484,6 +633,16 @@ def _all_known(
     """Whether *measured*'s key and the grouping keys fix one row of every table."""
     known = set(grouped)
     known.update((measured, column) for column in tables[measured][1].primary_key)
+    return _whole(tables, edges, known) == set(tables)
+
+
+def _whole(
+    tables: dict[str, tuple[str, Keyed]],
+    edges: list[tuple[Ref, Ref, str]],
+    fixed: set[Ref],
+) -> set[str]:
+    """The references *fixed* columns fix to one row: their whole key is known."""
+    known = set(fixed)
     whole: set[str] = set()
     changed = True
     while changed:
@@ -496,10 +655,13 @@ def _all_known(
                 known.add(a)
                 changed = True
         for alias, (_, keyed) in tables.items():
-            if alias not in whole and all(
-                (alias, k) in known for k in keyed.primary_key
+            # No key, no proof: such a table may hold any row twice.
+            if (
+                alias not in whole
+                and keyed.primary_key
+                and all((alias, k) in known for k in keyed.primary_key)
             ):
                 whole.add(alias)
                 known.update((alias, column) for column in keyed.columns)
                 changed = True
-    return whole == set(tables)
+    return whole

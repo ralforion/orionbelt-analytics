@@ -271,9 +271,9 @@ SELECT status, region, SUM(amount) FROM orders GROUP BY region;
 
 ### Fan-trap detection (ERROR / WARNING)
 
-A **provable** fan-trap blocks execution: a query that aggregates a measure across a one-to-many join returns a silently inflated number, and a wrong answer is worse than no answer -- particularly for a caller that keys off `success` and never reads the prose in `warnings`. One finding below (rule 4) is reported without blocking, because the SQL does not say whether it is wrong; `blocking` on the verdict tells you which happened.
+A **provable** fan-trap blocks execution: a query that aggregates a measure across a one-to-many join returns a silently inflated number, and a wrong answer is worse than no answer -- particularly for a caller that keys off `success` and never reads the prose in `warnings`. Rules 4 and 5 below are reported without blocking, because the SQL does not say whether the query is wrong; `blocking` on the verdict tells you which happened.
 
-Four findings, strongest first. The first three block; the fourth is reported without blocking.
+Five findings, strongest first. The first three block; the last two are reported without blocking.
 
 **1. A measure multiplied by a fan-out join.** The ontology puts the joined table on the many side of the table a measure is taken from, so each measure row is repeated. **One join is enough** -- no second fact table required:
 
@@ -306,7 +306,7 @@ SELECT o.id, SUM(CASE WHEN oi.quantity > 1 THEN o.total ELSE 0 END)
 FROM orders o JOIN order_items oi ON oi.order_id = o.id GROUP BY o.id;
 ```
 
-Aggregates that duplication cannot change are left alone entirely -- `MIN`, `MAX` and `COUNT(DISTINCT ...)` read the same answer off repeated rows, so no join shape makes them wrong and none of the rules fires on a query that uses only those.
+Aggregates that duplication cannot change are left alone entirely -- `MIN`, `MAX` and `COUNT(DISTINCT ...)` read the same answer off repeated rows, so no join shape makes them wrong and none of the rules fires on a query that uses only those. `SUM` and `AVG` of `DISTINCT` values read the same answer too, but for another reason, and get a warning of their own (rule 5).
 
 **Grouped so that nothing repeats.** A fan-out repeats a measure's rows across the whole result, but a `GROUP BY` can put each repeat in a group of its own. Across a [bridge table](tools-reference.md#bridge-tables) that is the usual question:
 
@@ -325,7 +325,21 @@ GROUP BY s.id;
 SELECT s.full_name, SUM(c.credits) FROM ... GROUP BY s.full_name;
 ```
 
-A measured table's rows stay one per group when its key and the grouping keys together fix one row of every table the `SELECT` joins: a column equal to a known one is known (join and `WHERE` equalities, a column equal to a constant), and a table whose whole declared primary key is known is known entirely. Only what is certain counts -- declared primary keys, equalities every row satisfies (not one alternative of an `OR`), inner, outer and cross joins only (the rows an `ANTI` join keeps fail its condition; `SEMI`, `ASOF`, `POSITIONAL` and ClickHouse's `ANY` and `ARRAY` joins match rows otherwise), across an outer join only from the side it keeps to the side it may fill with NULLs, plain tables of the schema (not a CTE, a derived table or `UNNEST`), and plain grouping keys, by name, position or output alias. A bare `GROUP BY ALL` groups by every output holding no aggregate, so its plain columns are its keys, and a plain star stands for its table's columns (`s.*`, or every table's for `*`); an expression or a star with `EXCLUDE`, `REPLACE` or `RENAME` fixes nothing, which only makes the groups look coarser than they are. `ROLLUP`, `CUBE`, `GROUPING SETS` and ClickHouse's `WITH TOTALS` add rows over several groups, and `ALL` before them (`GROUP BY ALL ROLLUP (x)`) is no shorthand for the outputs, a `USING` or `NATURAL` join folds columns without saying whose, and a column alias list (`AS oi(qty, order_id, id)`) may give the key another column's name, so none of them is judged this way. A name may be read two ways: ClickHouse takes `student_id` for an alias -- of the same `SELECT` (`MAX(s.id) AS student_id`, also one defined in `WHERE`) or a scalar `WITH 0 AS student_id` of that query or one around it, since a `WITH` reaches the subqueries inside it but not the query a subquery sits in -- before a column of that name, other databases the column. So a key or output that is both has to keep the rows once under each reading -- `s.id AS student_id ... GROUP BY student_id` does, since the join makes the two the same student -- and an equality or a window over such a name proves nothing: beside `0 AS student_id`, ClickHouse reads `WHERE student_id = 0` as `0 = 0`. A row generator in the `SELECT` (ClickHouse's `arrayJoin`, `UNNEST`) multiplies its rows before they are grouped, so none of its tables is taken as kept once. A window aggregate sums across the groups (`SUM(o.total) OVER ()`), so a table it reads is never taken as kept once. Grouping at the many side's grain works the same way: `GROUP BY oi.id` sums each order once per item.
+A measured table's rows stay one per group when its key and the grouping keys together fix one row of every table the `SELECT` joins: a column equal to a known one is known (join and `WHERE` equalities, a column equal to a constant, and one equal to a scalar subquery that reads at most one outer column, once that column is known), and a table whose whole declared primary key is known is known entirely. An aggregate without `GROUP BY` makes one group of every row, so there the measured table's key alone has to fix the others -- one order line by its key, or the latest payment of each order, repeats no order:
+
+```sql
+-- OK: one payment per order, so each order is summed once
+SELECT o.customer_id, SUM(o.total)
+FROM orders o
+JOIN payments p ON p.order_id = o.id
+    AND p.id = (SELECT MAX(p2.id) FROM payments p2 WHERE p2.order_id = o.id)
+GROUP BY o.customer_id;
+
+-- OK: one line, so its order once
+SELECT SUM(o.total) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5;
+```
+
+A subquery that reads two outer columns, or a column without a qualifier that no table of the subquery is known to have, fixes nothing. Only what is certain counts -- declared primary keys, equalities every row satisfies (not one alternative of an `OR`), inner, outer and cross joins only (the rows an `ANTI` join keeps fail its condition; `SEMI`, `ASOF`, `POSITIONAL` and ClickHouse's `ANY` and `ARRAY` joins match rows otherwise), across an outer join only from the side it keeps to the side it may fill with NULLs, plain tables of the schema (not a CTE, a derived table or `UNNEST`), and plain grouping keys, by name, position or output alias. A bare `GROUP BY ALL` groups by every output holding no aggregate, so its plain columns are its keys, and a plain star stands for its table's columns (`s.*`, or every table's for `*`); an expression or a star with `EXCLUDE`, `REPLACE` or `RENAME` fixes nothing, which only makes the groups look coarser than they are. `ROLLUP`, `CUBE`, `GROUPING SETS` and ClickHouse's `WITH TOTALS` add rows over several groups, and `ALL` before them (`GROUP BY ALL ROLLUP (x)`) is no shorthand for the outputs, a `USING` or `NATURAL` join folds columns without saying whose, and a column alias list (`AS oi(qty, order_id, id)`) may give the key another column's name, so none of them is judged this way. A name may be read two ways: ClickHouse takes `student_id` for an alias -- of the same `SELECT` (`MAX(s.id) AS student_id`, also one defined in `WHERE`) or a scalar `WITH 0 AS student_id` of that query or one around it, since a `WITH` reaches the subqueries inside it but not the query a subquery sits in -- before a column of that name, other databases the column. So a key or output that is both has to keep the rows once under each reading -- `s.id AS student_id ... GROUP BY student_id` does, since the join makes the two the same student -- and an equality or a window over such a name proves nothing: beside `0 AS student_id`, ClickHouse reads `WHERE student_id = 0` as `0 = 0`. A row generator in the `SELECT` (ClickHouse's `arrayJoin`, `UNNEST`) multiplies its rows before they are grouped, so none of its tables is taken as kept once. A window aggregate sums across the groups (`SUM(o.total) OVER ()`), so a table it reads is never taken as kept once. Grouping at the many side's grain works the same way: `GROUP BY oi.id` sums each order once per item.
 
 `COUNT(*)` is a middle case. It names no table, so it never triggers this rule -- counting the joined rows is usually the intent. But it does count rows, so across *two* fan-out joins it returns the product of the two children and rules 2 and 3 below still apply.
 
@@ -357,6 +371,18 @@ FROM orders o JOIN order_items i ON i.order_id = o.id;
 This one is **reported without blocking**, because the SQL does not say which count was meant. The identical shape is a ubiquitous correct idiom in a star join -- `SUM(CASE WHEN u.segment = 'SMB' THEN 1 ELSE 0 END)` over `orders JOIN users` counts orders, which is exactly right, and reads as an inflated count of users only if that is what you wanted. Blocking it would reject ordinary analytics SQL, so OBQC states the ambiguity and leaves the call to you.
 
 Only conditions naming a single table qualify. One that also names the child counts at the child's grain, which no join corrupts, and an unconditional `COUNT(*)` names nothing at all. Unqualified condition columns resolve the same way value columns do -- against the tables in scope, and only when exactly one of them declares the name.
+
+**5. DISTINCT values added up across a fan-out (WARNING, never blocks).** `SUM(DISTINCT …)` and `AVG(DISTINCT …)` read the same answer however often a join repeats a row, which is why they get written across one. But `DISTINCT` drops equal values, not repeated rows:
+
+```sql
+-- WARNING: DISTINCT values of 'orders' added up across the join to 'order_items' ...
+-- A customer with two orders of the same total gets one of them.
+SELECT o.customer_id, SUM(DISTINCT o.total)
+FROM orders o JOIN order_items oi ON oi.order_id = o.id
+GROUP BY o.customer_id;
+```
+
+This one is **reported without blocking** too, because the distinct values can be the question. A table's key is left alone, since its values are its rows, and so is a table of which each group holds one row -- grouped by its key, or fixed by a constant -- where `DISTINCT` changes nothing. `COUNT(DISTINCT …)` counts values, which is what it says.
 
 Fan-out is judged per join, against the table that join's `ON` condition attaches to -- not by asking whether a table sits on the many side of some relationship elsewhere in the schema. Walking a chain of many-to-one lookups (`sales` -> `clients` -> `countries`) duplicates nothing and is not flagged, however many foreign keys those dimensions carry.
 
@@ -407,9 +433,9 @@ Every `execute_sql_query` response carries `obqc_fan_trap`, whatever the outcome
 
 `example` is there only when a sketch of the fix fits the query ([Sketches of the fix](#sketches-of-the-fix)).
 
-`kind` is one of `measure_across_fan_out`, `conditional_row_count`, `disjoint_facts`, or `multiple_fan_out_joins`.
+`kind` is one of `measure_across_fan_out`, `conditional_row_count`, `distinct_measure_across_fan_out`, `disjoint_facts`, or `multiple_fan_out_joins`.
 
-`blocking` says whether this verdict actually stopped the query, not what the caller asked for: it is `false` for a clean query, `false` when `allow_fan_out` was passed, `false` for a `conditional_row_count`, which reports without blocking even under the default policy, `false` for a finding that rests only on a guessed relationship, and `false` whenever `evaluated` is `false`, since a run that never checked blocked nothing. A clean query reports `detected: false` -- so "no fan-trap" is an answer to read rather than the absence of a sentence.
+`blocking` says whether this verdict actually stopped the query, not what the caller asked for: it is `false` for a clean query, `false` when `allow_fan_out` was passed, `false` for a `conditional_row_count` or a `distinct_measure_across_fan_out`, which report without blocking even under the default policy, `false` for a finding that rests only on a guessed relationship, and `false` whenever `evaluated` is `false`, since a run that never checked blocked nothing. A clean query reports `detected: false` -- so "no fan-trap" is an answer to read rather than the absence of a sentence.
 
 `evaluated` separates *checked and clean* from *never checked*, which are not the same answer. It is `false` when the rules never ran: no ontology loaded, an ontology without `oba:` annotations, or a request that failed before validation (no connection, bad limit, empty SQL, checklist not confirmed). **A caller must treat `evaluated: false` as "unknown", not as a clean bill of health** -- a query can run and return inflated numbers with `detected: false` when no ontology was loaded to check it against.
 
@@ -444,7 +470,7 @@ A blocked query has to be written again, and the finding knows the tables and th
   The last line is the other reading of the same SQL: `order_items JOIN returns` may mean "sales and returns" or "sales that were returned", and only the question says which. Offered only when the join states the key and nothing else, each leg reaches every group key through many-to-one joins the query wrote, and the legs between them reach every table the query reads outside `FROM` and `WHERE`: grouped by an item's product, an orders leg would have to join the items again and repeat the order. A join counts as a step to a group key only where it compares the key in full through `AND`; under `OR`, or as a comma join, a row may meet several.
 - **`semi_join`** -- the table that fans out is only joined to filter ("orders that contain a book"). Each row of the measured table is read once, and kept by `EXISTS` when a matching row exists. Offered only for an inner join, and only when nothing outside `FROM` and `WHERE` reads the fanning table -- no output, not even a `MAX` or `COUNT(DISTINCT ...)` of it, no `COUNT(*)`, nothing in `HAVING`, `ORDER BY` or a named `WINDOW` -- and the measured table reaches everything that is read through many-to-one joins, since the semi-join takes the fanning table out of the query. The `EXISTS` states the key where the join's `ON` is the key alone, and keeps the `ON` as written otherwise -- `oi.order_id = o.id OR oi.product_id = o.id` matches rows the key alone would drop. A comma join, whose key sits in `WHERE` among the filters, gets no sketch.
 
-Every other shape keeps the prose suggestion alone: grouped by a column of the fanning table, or through it, or through another table on the many side; an outer join to a table nothing sums, which filters nothing, so `EXISTS` would change the answer; grouping that cannot be read for certain (`GROUP BY ALL`, `ROLLUP`, a name no single table declares), and outputs that cannot (a star, a subquery's own columns); a bridge grouped by a non-key; a conditional row count.
+Every other shape keeps the prose suggestion alone: grouped by a column of the fanning table, or through it, or through another table on the many side; an outer join to a table nothing sums, which filters nothing, so `EXISTS` would change the answer; grouping that cannot be read for certain (`GROUP BY ALL`, `ROLLUP`, a name no single table declares), and outputs that cannot (a star, a subquery's own columns); a bridge grouped by a non-key; a conditional row count; DISTINCT values added up.
 
 A sketch is deliberately not a query. Its placeholders are not SQL, so one sent back unchanged fails to parse instead of running half filled in, and the model keeps the decisions the SQL does not settle: which rows to keep, which aggregates to take. Filled in, it passes the check that blocked the original -- `tests/test_fan_trap_examples.py` fills both shapes and validates them.
 

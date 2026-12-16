@@ -12,7 +12,7 @@ and fan-trap patterns without using LLM.
 import logging
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
@@ -34,7 +34,7 @@ from .fan_trap_examples import (
     semi_join,
     union_all_legs,
 )
-from .group_grain import Keyed, kept_once, output_at
+from .group_grain import Keyed, kept_once, one_row_per_group, output_at
 from .name_suggestions import (
     LIMIT,
     Match,
@@ -178,6 +178,7 @@ KIND_MEASURE_ACROSS_FAN_OUT = "measure_across_fan_out"
 KIND_DISJOINT_FACTS = "disjoint_facts"
 KIND_MULTIPLE_FAN_OUT_JOINS = "multiple_fan_out_joins"
 KIND_CONDITIONAL_ROW_COUNT = "conditional_row_count"
+KIND_DISTINCT_MEASURE = "distinct_measure_across_fan_out"
 
 #: Appended to a fan-trap suggestion whose finding carries a sketch.
 SKETCH_NOTE = (
@@ -190,7 +191,12 @@ FAN_TRAP_KINDS = (
     KIND_DISJOINT_FACTS,
     KIND_MULTIPLE_FAN_OUT_JOINS,
     KIND_CONDITIONAL_ROW_COUNT,
+    KIND_DISTINCT_MEASURE,
 )
+
+# Kinds that are reported without blocking, whatever the policy: the same SQL
+# is right for one question and wrong for another.
+WARNING_ONLY_KINDS = frozenset({KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE})
 
 # Comparison operators that can relate two tables. A join condition is not
 # always an equality: "ON a.starts < b.ends" is an ordinary theta join.
@@ -2164,6 +2170,13 @@ class OBQCValidator:
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
             counted_tables = self._counted_tables(select, alias_map)
+            # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
+            # row changes those, but equal values of two rows count once.
+            distinct_tables = (
+                self._distinct_measure_tables(select, alias_map, cte_refs)
+                if scope_aggregates and select.args.get("joins")
+                else set()
+            )
             # Tables whose rows this SELECT's GROUP BY keeps once per group:
             # a fan-out join cannot inflate what is taken from them.
             grain_kept = (
@@ -2205,6 +2218,7 @@ class OBQCValidator:
                     # Tables this SELECT sums or averages over, lower-cased.
                     "measure_tables": measure_tables,
                     "counted_tables": counted_tables,
+                    "distinct_measure_tables": distinct_tables,
                     "kept_once": grain_kept,
                     # LEFT, RIGHT, FULL, or "" for an inner join. "type" holds
                     # the join's kind, which sqlglot leaves empty for a LEFT
@@ -2464,7 +2478,20 @@ class OBQCValidator:
         """
         if self._schema_cache is None:
             return set()
-        tables = self._schema_cache.tables
+        return kept_once(select, self._grain_catalog(cte_refs))
+
+    def _one_row_per_group(self, select: exp.Select, cte_refs: set[int]) -> set[str]:
+        """Tables of *select* of which each group holds one row.
+
+        See :func:`src.group_grain.one_row_per_group`.
+        """
+        if self._schema_cache is None:
+            return set()
+        return one_row_per_group(select, self._grain_catalog(cte_refs))
+
+    def _grain_catalog(self, cte_refs: set[int]) -> Callable[[exp.Table], Keyed | None]:
+        """Keys and columns of a table reference, for :mod:`src.group_grain`."""
+        tables = self._schema_cache.tables if self._schema_cache else {}
 
         def catalog(node: exp.Table) -> Keyed | None:
             if self._is_cte_reference(node, cte_refs):
@@ -2477,7 +2504,7 @@ class OBQCValidator:
                 tuple(table.columns),
             )
 
-        return kept_once(select, catalog)
+        return catalog
 
     @staticmethod
     def _column_comparisons(
@@ -2789,6 +2816,55 @@ class OBQCValidator:
                     tables.add(owners[0])
 
         return tables
+
+    def _distinct_measure_tables(
+        self, select: exp.Select, alias_map: dict[str, str], cte_refs: set[int]
+    ) -> set[str]:
+        """Tables whose values a SUM or AVG of this SELECT adds up DISTINCT.
+
+        ``SUM(DISTINCT o.total)`` reads the same answer however often a join
+        repeats an order, which is why it gets written across one. But it
+        drops equal values, not repeated rows: two orders of the same total
+        count once. Left out are a table's key, whose values are its rows,
+        and a table of which each group holds one row anyway, where the two
+        agree (:func:`src.group_grain.one_row_per_group`). ``COUNT(DISTINCT
+        ...)`` counts values, which is what it says, and a window adds up
+        across the groups.
+
+        Args:
+            select: The SELECT to inspect.
+            alias_map: This scope's alias -> table name map.
+            cte_refs: ids of the table references that name a CTE.
+
+        Returns:
+            Lower-cased table names.
+        """
+        if self._schema_cache is None:
+            return set()
+        tables = self._schema_cache.tables
+        found: set[str] = set()
+        for agg in self._own_aggregates(select):
+            if not (
+                isinstance(agg, (exp.Sum, exp.Avg))
+                and isinstance(agg.this, exp.Distinct)
+                and agg.find_ancestor(exp.Window) is None
+            ):
+                continue
+            for column in self._value_columns(agg.this):
+                if column.table:
+                    resolved = alias_map.get(column.table.lower())
+                    owners = [resolved.lower()] if resolved else []
+                else:
+                    owners = self._tables_declaring(column.name, alias_map)
+                if len(owners) != 1:
+                    continue
+                table = tables.get(owners[0])
+                key = [k.lower() for k in table.primary_keys] if table else []
+                if key != [column.name.lower()]:
+                    found.add(owners[0])
+        if found:
+            found -= self._one_row_per_group(select, cte_refs)
+        return found
 
     def _group_tables(
         self, select: exp.Select, alias_map: dict[str, str]
@@ -5171,6 +5247,54 @@ class OBQCValidator:
 
         return list(findings.values())
 
+    def _flag_distinct_measures(self, result: OBQCResult) -> None:
+        """Rule: DISTINCT values added up across a fan-out join (WARNING).
+
+        ``SELECT o.customer_id, SUM(DISTINCT o.total) FROM orders o JOIN
+        order_items oi ON oi.order_id = o.id GROUP BY 1`` undoes the repeat of
+        each order by value: a customer with two orders of the same total gets
+        one of them. The same SQL is right where the distinct values are the
+        question, so it warns and never blocks.
+
+        Args:
+            result: Result carrying the extracted joins.
+        """
+        for finding in self._inflated_measures(
+            result, key="distinct_measure_tables", kind=KIND_DISTINCT_MEASURE
+        ):
+            finding.pop("_via", None)
+            result.fan_trap_risk = True
+            result.fan_trap_findings.append(finding)
+            measure, fanning = finding["measure_table"], finding["fan_out_table"]
+            inferred = (
+                f" This rests on {finding['relationship']}, inferred from column "
+                "names and not checked on the data."
+                if finding["assumed"]
+                else ""
+            )
+            result.issues.append(
+                OBQCIssue(
+                    issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
+                    severity=OBQCSeverity.WARNING,
+                    message=(
+                        f"DISTINCT values of '{measure}' added up across the join "
+                        f"to '{fanning}', which the ontology puts on the many side "
+                        f"of '{measure}'. DISTINCT drops equal values, not the "
+                        f"repeated {measure} rows: two {measure} rows with the "
+                        "same value count once." + inferred
+                    ),
+                    location="Query structure",
+                    suggestion=(
+                        f"Add up {measure} without DISTINCT, over one row per "
+                        f"{measure}: filter with EXISTS instead of joining "
+                        f"{fanning}, or aggregate {fanning} by its join key in a "
+                        "CTE first. If the distinct values are the question, the "
+                        "result is right."
+                    ),
+                    related_entities=sorted({measure, fanning}),
+                )
+            )
+
     #: Said of a fan-trap found once a CTE or derived table is written in.
     INLINED_NOTE = (
         " The join is inside a CTE or derived table, and the query reading it "
@@ -5240,7 +5364,7 @@ class OBQCValidator:
                 if (
                     not blocking
                     and not finding.get("assumed")
-                    and finding["kind"] != KIND_CONDITIONAL_ROW_COUNT
+                    and finding["kind"] not in WARNING_ONLY_KINDS
                 ):
                     result.fan_trap_overridden = True
             for note in fan_traps:
@@ -5375,14 +5499,15 @@ class OBQCValidator:
         # the same answer however many times its rows are repeated, so no join
         # shape makes it wrong -- and blocking it contradicted the rule that
         # those aggregates survive a fan-out.
+        if len(result.parsed_tables) < 2 or self._schema_cache is None:
+            return
+
+        # Before the scopes below are narrowed: a SELECT that adds up DISTINCT
+        # values only is no scope duplication corrupts, which is the point.
+        self._flag_distinct_measures(result)
+
         aggregating_joins = [j for j in result.parsed_joins if j.get("scope_sensitive")]
         if not aggregating_joins:
-            return
-
-        if len(result.parsed_tables) < 2:
-            return
-
-        if self._schema_cache is None:
             return
 
         self._note_assumed_keys(result)

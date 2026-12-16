@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **OBQC warns when DISTINCT values are added up across a fan-out.**
+  `SUM(DISTINCT o.total)` over a join that repeats orders undoes the repeat
+  by value, not by row: a customer with two orders of the same total gets
+  one of them. A new finding, `distinct_measure_across_fan_out`, reports it
+  without blocking, since the distinct values can be the question. A
+  table's key, and a table of which each group holds one row, are left
+  alone.
+- **The fan-trap benchmark has 46 cases, up from 38**: a total hidden in
+  `HAVING`, grouped by the order's own key, or inside a derived table; joins
+  narrowed to one row per key; a `DISTINCT` average; and two `COUNT(*)`
+  queries, one wrong and one right. With declared keys OBQC blocks 17 of the
+  21 wrong answers, warns on 2 and lets 2 through (both `COUNT(*)`), and
+  passes 24 of the 25 right ones.
+
+### Fixed
+- **OBQC no longer blocks a join narrowed to one row per key.** The latest
+  payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
+  o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no
+  order, but a total over the orders was blocked as a fan-trap. A column
+  equal to a scalar subquery that reads at most one outer column is now
+  fixed once that column is, and an aggregate without `GROUP BY` is judged
+  as one group.
+
 ## [2.7.0] - 2026-12-07
 
 ### Upgrade notes

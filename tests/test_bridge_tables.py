@@ -621,8 +621,6 @@ def test_a_grouping_key_may_be_a_position_or_an_output_name() -> None:
         "JOIN (SELECT * FROM courses) d ON d.id = sc.course_id GROUP BY s.id",
         "SELECT s.id, SUM(u.n) FROM students s JOIN unknown_t u ON u.id = s.id "
         "GROUP BY s.id",
-        # No grouping at all.
-        "SELECT SUM(c.credits) " + THROUGH,
         # Joins that match rows by other rules than every row's equality.
         "SELECT s.id, SUM(c.credits) " + THROUGH + "ANTI JOIN clubs k ON k.id = s.id "
         "GROUP BY s.id",
@@ -637,6 +635,111 @@ def test_a_grouping_key_may_be_a_position_or_an_output_name() -> None:
 )
 def test_what_is_not_certain_keeps_nothing(sql: str) -> None:
     assert _kept(sql) == set()
+
+
+def test_without_group_by_every_row_is_one_group() -> None:
+    """An aggregate with no GROUP BY: a table's own key has to fix the rest."""
+    # A bridge row is one student and one course: no join repeats it. A
+    # course is repeated once per student taking it.
+    assert _kept("SELECT SUM(c.credits) " + THROUGH) == {"student_courses"}
+    # One order line, by its key: its order is counted once.
+    assert "orders" in _kept(
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+    )
+    # Any other filter keeps several lines per order.
+    assert "orders" not in _kept(
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.qty = 5"
+    )
+    # No aggregate, no groups; nor a window aggregate, which keeps every row.
+    assert (
+        _kept(
+            "SELECT SUM(o.total) OVER () FROM orders o "
+            "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+        )
+        == set()
+    )
+    assert (
+        _kept(
+            "SELECT o.total FROM orders o JOIN order_items oi "
+            "ON oi.order_id = o.id WHERE oi.id = 5"
+        )
+        == set()
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "outer_join"),
+    [
+        # The latest line of each order, by a correlated subquery.
+        (
+            "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)",
+            True,
+        ),
+        # ... reading the line's own join column, written the other way round.
+        # An outer join's condition carries values from the side it keeps
+        # only, so there it is not judged.
+        (
+            "(SELECT MAX(i2.id) FROM order_items i2 "
+            "WHERE i2.order_id = oi.order_id) = oi.id",
+            False,
+        ),
+        # One line for the whole query.
+        ("oi.id = (SELECT MIN(id) FROM order_items)", True),
+    ],
+)
+def test_a_scalar_subquery_fixes_one_row_per_value_it_reads(
+    condition: str, outer_join: bool
+) -> None:
+    joins = [
+        f"JOIN order_items oi ON oi.order_id = o.id WHERE {condition}",
+        f"JOIN order_items oi ON oi.order_id = o.id AND {condition}",
+    ]
+    if outer_join:
+        joins.append(f"LEFT JOIN order_items oi ON oi.order_id = o.id AND {condition}")
+    for where in joins:
+        assert "orders" in _kept(f"SELECT SUM(o.total) FROM orders o {where}"), where
+        assert "orders" in _kept(
+            f"SELECT o.id, SUM(o.total) FROM orders o {where} GROUP BY o.id"
+        ), where
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        # Two outer columns: one value per pair, which the key does not fix.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE i2.order_id = o.id AND i2.qty = oi.qty)",
+        # A column without a qualifier that no table of the subquery has.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = total)",
+        # A table the catalog lacks: its columns are unknown.
+        "oi.id = (SELECT MAX(id) FROM unknown_t WHERE order_id = o.id)",
+        # A qualifier that names no table in sight.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = z.id)",
+        # Not an equality with one value.
+        "oi.id IN (SELECT MAX(i2.id) FROM order_items i2 GROUP BY i2.order_id)",
+        # A column that is no key.
+        "oi.qty = (SELECT MAX(i2.qty) FROM order_items i2 WHERE i2.order_id = o.id)",
+    ],
+)
+def test_a_subquery_that_is_not_one_value_per_key_fixes_nothing(
+    condition: str,
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o "
+        f"JOIN order_items oi ON oi.order_id = o.id WHERE {condition}"
+    )
+    assert "orders" not in _kept(sql)
+
+
+def test_an_outer_join_fixes_a_row_on_its_preserved_side_by_nothing() -> None:
+    # The condition is on orders, which the LEFT JOIN keeps whatever it says.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items oi "
+        "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
+    )
+    assert "orders" not in _kept(sql)
 
 
 def test_a_key_naming_no_table_of_the_select_fixes_nothing() -> None:
@@ -937,3 +1040,25 @@ async def test_through_the_tools(school_db: Path) -> None:
         total = await run("SELECT SUM(s.tuition) AS t " + through)
         assert total["success"] is False  # Ada's tuition would count twice
         assert any("GROUP BY" in issue for issue in total["obqc_issues"])
+
+
+def test_a_table_without_a_key_is_never_one_row_per_group() -> None:
+    from src.group_grain import one_row_per_group
+
+    def parse(sql: str) -> Any:
+        return sqlglot.parse_one(sql, dialect="duckdb")
+
+    # student_clubs has no key: grouped by its columns, a row may still repeat.
+    sql = (
+        "SELECT m.student_id, m.club_id, SUM(DISTINCT k.fee) FROM student_clubs m "
+        "JOIN clubs k ON k.id = m.club_id GROUP BY m.student_id, m.club_id"
+    )
+    assert one_row_per_group(parse(sql), _catalog) == {"clubs"}
+    # ... but it cannot make a grouped order more than one row.
+    sql = (
+        "SELECT s.id, SUM(DISTINCT s.tuition) FROM students s "
+        "JOIN student_clubs m ON m.student_id = s.id GROUP BY s.id"
+    )
+    assert one_row_per_group(parse(sql), _catalog) == {"students"}
+    # And kept_once still settles nothing where a table has no key.
+    assert _kept(sql) == set()

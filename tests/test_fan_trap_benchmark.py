@@ -117,7 +117,7 @@ def _ids(outcome: dict[str, Any], label: str, scenario: str, verdict: str) -> se
 def test_every_case_shows_on_the_data_what_it_claims(outcome: dict[str, Any]) -> None:
     assert [c["id"] for c in outcome["cases"] if c["label"] != c["expect"]] == []
     wrong = [c for c in outcome["cases"] if c["label"] == "wrong"]
-    assert len(wrong) == 16
+    assert len(wrong) == 21
     # Wrong by a margin, not by rounding.
     assert all(c["error"] is None or c["error"] >= 0.05 for c in wrong)
 
@@ -126,21 +126,21 @@ def test_a_check_of_names_lets_every_wrong_number_through(
     outcome: dict[str, Any],
 ) -> None:
     assert outcome["summary"]["names only"] == {
-        "wrong": {"blocked": 0, "warned": 0, "passed": 16},
-        "right": {"blocked": 0, "warned": 0, "passed": 22},
+        "wrong": {"blocked": 0, "warned": 0, "passed": 21},
+        "right": {"blocked": 0, "warned": 0, "passed": 25},
     }
 
 
 def test_the_numbers_the_documentation_quotes(outcome: dict[str, Any]) -> None:
     firm = {
-        "wrong": {"blocked": 14, "warned": 0, "passed": 2},
-        "right": {"blocked": 1, "warned": 0, "passed": 21},
+        "wrong": {"blocked": 17, "warned": 2, "passed": 2},
+        "right": {"blocked": 1, "warned": 0, "passed": 24},
     }
     assert outcome["summary"]["declared"] == firm
     assert outcome["summary"]["inferred + checked"] == firm
     assert outcome["summary"]["inferred"] == {
-        "wrong": {"blocked": 0, "warned": 14, "passed": 2},
-        "right": {"blocked": 0, "warned": 1, "passed": 21},
+        "wrong": {"blocked": 0, "warned": 19, "passed": 2},
+        "right": {"blocked": 0, "warned": 1, "passed": 24},
     }
     assert outcome["verdicts"] == {"confirmed": 9}
 
@@ -150,12 +150,35 @@ def test_the_misses_and_the_false_alarm_are_the_documented_ones(
 ) -> None:
     for scenario in ("declared", "inferred", "inferred + checked"):
         assert _ids(outcome, "wrong", scenario, "passed") == {
-            "sum-distinct-total-per-customer",
             "orders-with-books-count-star",
+            "paid-orders-count-star",
         }, scenario
     assert _ids(outcome, "right", "declared", "blocked") == {
         "order-value-and-shipping-per-customer"
     }
+
+
+def test_distinct_values_added_up_across_a_fan_out_are_warned(
+    outcome: dict[str, Any],
+) -> None:
+    """DISTINCT undoes the repeat by value: equal orders count once.
+
+    The same SQL is right where the distinct values are the question, so it
+    warns, even on a declared key.
+    """
+    for scenario in ("declared", "inferred + checked"):
+        assert _ids(outcome, "wrong", scenario, "warned") == {
+            "sum-distinct-total-per-customer",
+            "avg-distinct-order-per-customer",
+        }, scenario
+
+
+def test_a_join_narrowed_to_one_row_per_key_passes(outcome: dict[str, Any]) -> None:
+    """The latest payment of each order, or one line by its key: nothing repeats."""
+    by_id = {c["id"]: c for c in outcome["cases"]}
+    for case in ("order-value-per-customer-latest-payment", "order-value-of-one-line"):
+        for scenario in ("declared", "inferred", "inferred + checked"):
+            assert by_id[case]["outcome"][scenario] == "passed", (case, scenario)
 
 
 def test_returns_of_order_lines_are_judged_like_any_other_fact(
@@ -204,6 +227,9 @@ def test_the_sketch_of_the_fix_fits_the_shape_of_the_question(
         "orders-with-books-count-column": "semi_join",
         "tuition-of-enrolled-students": "semi_join",
         "total-per-customer-through-a-cte": "semi_join",
+        "customers-over-600-with-items": "semi_join",
+        "order-value-per-order-across-items": "semi_join",
+        "paid-orders-value-through-a-derived-table": "semi_join",
         "credits-per-student-name": None,
         "ordered-and-paid-legs-joined-back": None,
     }
