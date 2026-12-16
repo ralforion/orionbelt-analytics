@@ -198,6 +198,45 @@ FAN_TRAP_KINDS = (
 # is right for one question and wrong for another.
 WARNING_ONLY_KINDS = frozenset({KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE})
 
+# The XSD types of a column, by the kind of value src.group_grain compares.
+_XSD_KINDS = {
+    **dict.fromkeys(
+        (
+            "integer",
+            "int",
+            "long",
+            "short",
+            "byte",
+            "decimal",
+            "float",
+            "double",
+            "nonnegativeinteger",
+            "nonpositiveinteger",
+            "positiveinteger",
+            "negativeinteger",
+            "unsignedlong",
+            "unsignedint",
+            "unsignedshort",
+            "unsignedbyte",
+        ),
+        "number",
+    ),
+    **dict.fromkeys(("string", "normalizedstring", "token", "anyuri"), "text"),
+    "date": "date",
+    "datetime": "datetime",
+    "datetimestamp": "datetime",
+    "time": "time",
+    "boolean": "boolean",
+}
+
+
+def _value_kind(xsd_type: URIRef | None) -> str:
+    """The kind of value an XSD type holds, for src.group_grain; "" if unknown."""
+    if xsd_type is None:
+        return ""
+    return _XSD_KINDS.get(str(xsd_type).rsplit("#", 1)[-1].lower(), "")
+
+
 # Comparison operators that can relate two tables. A join condition is not
 # always an equality: "ON a.starts < b.ends" is an ordinary theta join.
 COMPARISON_TYPES = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
@@ -2502,6 +2541,7 @@ class OBQCValidator:
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
+                tuple(_value_kind(c.xsd_type) for c in table.columns.values()),
             )
 
         return catalog

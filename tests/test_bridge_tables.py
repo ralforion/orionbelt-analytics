@@ -538,6 +538,10 @@ def test_a_key_longer_than_the_pair_is_no_pair_key() -> None:
 # --- The rule on its own -------------------------------------------------------------
 
 
+def _kind(data_type: str) -> str:
+    return "text" if data_type.upper().startswith("VARCHAR") else "number"
+
+
 def _catalog(node: Any) -> Keyed | None:
     table = {t.name: t for t in SCHOOL}.get(node.name)
     if table is None:
@@ -545,6 +549,7 @@ def _catalog(node: Any) -> Keyed | None:
     return Keyed(
         tuple(k.lower() for k in table.primary_keys),
         tuple(c.name.lower() for c in table.columns),
+        tuple(_kind(c.data_type) for c in table.columns),
     )
 
 
@@ -1062,3 +1067,113 @@ def test_a_table_without_a_key_is_never_one_row_per_group() -> None:
     assert one_row_per_group(parse(sql), _catalog) == {"students"}
     # And kept_once still settles nothing where a table has no key.
     assert _kept(sql) == set()
+
+
+# --- Review of the scalar-subquery rule ------------------------------------------
+
+
+def test_an_aliased_table_is_named_by_its_alias_inside_the_subquery() -> None:
+    """``order_items`` inside ``FROM order_items i2`` is the outer table.
+
+    Taken for the inner one, the subquery looked as if it read one outer
+    column, and an order repeated once per quantity was taken as kept once.
+    """
+    sql = (
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items ON order_items.order_id = o.id "
+        "WHERE order_items.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE i2.order_id = o.id AND i2.qty = order_items.qty)"
+    )
+    assert "orders" not in _kept(sql)
+
+
+def test_an_inner_alias_shadows_the_outer_one() -> None:
+    # Inside the subquery "o" is its own order_items: one outer column read.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(o.id) "
+        "FROM order_items o WHERE o.order_id = oi.order_id)"
+    )
+    assert "orders" in _kept(sql)
+
+
+def test_an_outer_column_read_two_queries_down_counts() -> None:
+    # Two outer columns, one of them read from a nested subquery.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(i2.id) "
+        "FROM order_items i2 WHERE i2.order_id = o.id AND i2.qty = "
+        "(SELECT MAX(i3.qty) FROM order_items i3 WHERE i3.id = oi.qty))"
+    )
+    assert "orders" not in _kept(sql)
+
+
+TEXT_KEYS = {
+    "orders": Keyed(("id",), ("id", "total"), ("number", "number")),
+    # A key held as text: '1' and '01' are two keys, and equal to 1 both.
+    "order_items": Keyed(
+        ("id",), ("id", "order_id", "qty"), ("text", "number", "number")
+    ),
+}
+
+
+def _kept_text_keys(sql: str) -> set[str]:
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert isinstance(select, sqlglot.exp.Select)
+    return kept_once(select, lambda node: TEXT_KEYS.get(node.name))
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("'5'", True),
+        ("5", False),
+        ("(SELECT 1)", False),
+        ("(SELECT '1')", True),
+        ("(SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)", True),
+        ("(SELECT MAX(i2.qty) FROM order_items i2 WHERE i2.order_id = o.id)", False),
+    ],
+)
+def test_a_key_is_fixed_only_by_a_value_of_its_own_kind(value: str, kept: bool) -> None:
+    """A comparison that casts the key can match several keys to one value."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        f"ON oi.order_id = o.id WHERE oi.id = {value}"
+    )
+    assert ("orders" in _kept_text_keys(sql)) is kept
+
+
+def test_a_column_of_unknown_kind_is_fixed_by_nothing() -> None:
+    unknown = {
+        "orders": Keyed(("id",), ("id", "total")),
+        "order_items": Keyed(("id",), ("id", "order_id")),
+    }
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = 5"
+    )
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert "orders" not in kept_once(select, lambda node: unknown.get(node.name))
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)",
+        "oi.id = 5",
+    ],
+)
+def test_a_right_join_fixes_its_other_side_as_a_left_join_does(condition: str) -> None:
+    for sql in (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items oi "
+        f"ON oi.order_id = o.id AND {condition}",
+        "SELECT SUM(o.total) FROM order_items oi RIGHT JOIN orders o "
+        f"ON oi.order_id = o.id AND {condition}",
+    ):
+        assert "orders" in _kept(sql), sql
+    # On the side a RIGHT JOIN keeps, the condition narrows nothing.
+    sql = (
+        "SELECT SUM(o.total) FROM order_items oi RIGHT JOIN orders o "
+        "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
+    )
+    assert "orders" not in _kept(sql)

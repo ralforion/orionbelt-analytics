@@ -30,6 +30,15 @@ measured table's key alone has to fix the others: ``SUM(o.total)`` over
 ``orders JOIN payments p`` with ``p.id = (SELECT MAX(p2.id) ... WHERE
 p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 
+- a value of the column's own kind only (number, text, date, ...): any
+  other is cast, and a cast can make two keys one value -- '1' and '01'
+  are two text keys, and both equal 1. A join between columns of two
+  different kinds carries nothing either;
+- in a scalar subquery, names resolved as SQL resolves them, from the
+  innermost query out: a table answers to its alias when it has one, a
+  bare column to the nearest table that has it; a subquery reading two
+  outer columns, or one that cannot be placed, fixes nothing;
+
 - declared primary keys only: without one, a table may repeat anything;
 - equalities that hold for every row: conjuncts, not OR alternatives;
 - across an outer join, only from the side it keeps to the side it may fill
@@ -87,6 +96,18 @@ class Keyed:
     primary_key: tuple[str, ...]
     #: All of its columns, lower-cased.
     columns: tuple[str, ...]
+    #: The kind of value each column holds, in the order of *columns*:
+    #: "number", "text", "date", "datetime", "time" or "boolean"; "" where
+    #: it is not known. Only a value of a key's own kind fixes the key.
+    kinds: tuple[str, ...] = ()
+
+    def kind(self, column: str) -> str:
+        """The kind of value *column* holds; "" when not known."""
+        if column in self.columns:
+            at = self.columns.index(column)
+            if at < len(self.kinds):
+                return self.kinds[at]
+        return ""
 
 
 #: The table a reference reads; None when it is no table of the schema.
@@ -352,6 +373,54 @@ def _ref(column: exp.Expr, tables: dict[str, tuple[str, Keyed]]) -> Ref | None:
     return (owners[0], name) if len(owners) == 1 else None
 
 
+def _sources(select: exp.Select, catalog: Catalog) -> dict[str, Keyed | None]:
+    """What each FROM and JOIN item of *select* is called, and its table.
+
+    A table answers to its alias when it has one, and only then to it:
+    ``order_items`` inside ``FROM order_items i2`` is some other reference.
+    None for an item that is no table of the schema (a derived table, a
+    CTE, UNNEST), whose columns are not known; "" for one without a name.
+    """
+    from_ = select.args.get("from_") or select.args.get("from")
+    nodes = [from_.this] if from_ is not None else []
+    nodes += [join.this for join in select.args.get("joins") or []]
+    found: dict[str, Keyed | None] = {}
+    for node in nodes:
+        name = (getattr(node, "alias_or_name", "") or "").lower()
+        found[name] = catalog(node) if isinstance(node, exp.Table) else None
+    return found
+
+
+def _owner(column: exp.Column, top: exp.Select, catalog: Catalog) -> str | None:
+    """Whether *column* belongs to *top* or a query in it, or lies outside.
+
+    Resolved as SQL does, from the column's own query outward to *top*: a
+    qualifier names the nearest item of that name, a bare column the nearest
+    table that has it. "inner", "outer", or None when that is not certain --
+    a bare column beside an item whose columns are unknown, one no table in
+    sight has (perhaps an outer column, perhaps an output's alias), or one in
+    a CTE body, which does not see the FROM of the query around it.
+    """
+    name = column.name.lower()
+    node = column.find_ancestor(exp.Select)
+    while isinstance(node, exp.Select):
+        sources = _sources(node, catalog)
+        if column.table:
+            if column.table.lower() in sources:
+                return "inner"
+        else:
+            if any(keyed is None for keyed in sources.values()):
+                return None
+            if any(name in keyed.columns for keyed in sources.values() if keyed):
+                return "inner"
+        if node is top:
+            return "outer" if column.table else None
+        if isinstance(node.parent, exp.CTE):
+            return None
+        node = node.find_ancestor(exp.Select)
+    return None
+
+
 def _correlation(
     subquery: exp.Subquery, names: _Names, catalog: Catalog
 ) -> list[Ref] | None:
@@ -359,41 +428,58 @@ def _correlation(
 
     A scalar subquery is one value for each value of the outer columns it
     reads: ``(SELECT MAX(p2.id) FROM payments p2 WHERE p2.order_id = o.id)``
-    is one payment id per order. None when that cannot be told for certain:
-    a qualifier that names no table on either side, or a column written
-    without one that a table of the subquery is not known to have -- it may
-    be an outer column.
+    is one payment id per order. None when that cannot be told for certain
+    (see :func:`_owner`), or a column read from outside is no column of the
+    SELECT's own tables.
     """
-    inner: set[str] = set()
-    inner_columns: set[str] = set()
-    every_inner_known = True
-    for node in subquery.find_all(exp.Table):
-        inner.update(n.lower() for n in (node.alias, node.name) if n)
-        keyed = catalog(node)
-        if keyed is None:
-            every_inner_known = False
-        else:
-            inner_columns.update(keyed.columns)
-    inner.update(a.name.lower() for a in subquery.find_all(exp.TableAlias) if a.name)
-    inner.update(c.alias.lower() for c in subquery.find_all(exp.CTE) if c.alias)
-    own_aliases = {a.alias.lower() for a in subquery.find_all(exp.Alias) if a.alias}
+    top = subquery.this
+    if not isinstance(top, exp.Select):
+        return None
     outer: list[Ref] = []
     for column in subquery.find_all(exp.Column):
         if isinstance(column.this, exp.Star):
             continue
-        name = column.name.lower()
-        if column.table:
-            if column.table.lower() in inner:
-                continue
-            ref = _ref(column, names.tables)
-            if ref is None:
-                return None
-            outer.append(ref)
-        elif name in own_aliases or (every_inner_known and name in inner_columns):
+        owner = _owner(column, top, catalog)
+        if owner == "inner":
             continue
-        else:
+        ref = _ref(column, names.tables) if owner == "outer" else None
+        if ref is None:
             return None
+        outer.append(ref)
     return list(dict.fromkeys(outer))
+
+
+def _literal_kind(node: exp.Expr) -> str:
+    if isinstance(node, exp.Literal):
+        return "text" if node.is_string else "number"
+    return ""
+
+
+def _value_kind(subquery: exp.Subquery, catalog: Catalog) -> str:
+    """The kind of value a scalar subquery returns; "" when not known.
+
+    Known for a constant, a column of one of its own tables, and the MAX,
+    MIN or ANY_VALUE of one, which keep its kind.
+    """
+    top = subquery.this
+    if not isinstance(top, exp.Select) or len(top.expressions) != 1:
+        return ""
+    value = _unwrapped(top.expressions[0].unalias())
+    if isinstance(value, (exp.Max, exp.Min, exp.AnyValue)):
+        value = _unwrapped(value.this)
+    if isinstance(value, exp.Literal):
+        return _literal_kind(value)
+    if not isinstance(value, exp.Column) or isinstance(value.this, exp.Star):
+        return ""
+    name = value.name.lower()
+    sources = _sources(top, catalog)
+    if value.table:
+        keyed = sources.get(value.table.lower())
+        return keyed.kind(name) if keyed else ""
+    if any(keyed is None for keyed in sources.values()):
+        return ""
+    owners = [keyed for keyed in sources.values() if keyed and name in keyed.columns]
+    return owners[0].kind(name) if len(owners) == 1 else ""
 
 
 def _equalities(
@@ -410,10 +496,18 @@ def _equalities(
     column the subquery reads, and a constant when it reads none: the latest
     payment of an order, ``p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
     o.id)``, is one payment per order.
+
+    A value fixes a column only when it is of the column's own kind. Any
+    other is cast, and a cast can make two keys equal to one value: '1' and
+    '01' are two text keys and both equal 1. For the same reason a join
+    between columns of two different kinds carries nothing.
     """
     select = names.select
     edges: list[tuple[Ref, Ref, str]] = []
     pinned: set[Ref] = set()
+
+    def kind(ref: Ref) -> str:
+        return names.tables[ref[0]][1].kind(ref[1])
 
     def read(test: exp.Expr, joined: str | None, side: str) -> None:
         if not isinstance(test, exp.EQ):
@@ -421,6 +515,8 @@ def _equalities(
         left, right = test.this.unnest(), test.expression.unnest()
         a, b = names.certain(left), names.certain(right)
         if a and b:
+            if kind(a) and kind(b) and kind(a) != kind(b):
+                return
             if side == "":
                 edges.append((a, b, _BOTH))
             elif side == "LEFT":
@@ -440,22 +536,30 @@ def _equalities(
                 continue
             if isinstance(value, exp.Literal):
                 sources: list[Ref] | None = []
+                value_kind = _literal_kind(value)
             elif isinstance(value, exp.Query) and isinstance(
                 value.parent, exp.Subquery
             ):
                 # unnest() opens a subquery to the query inside it.
                 sources = _correlation(value.parent, names, catalog)
+                value_kind = _value_kind(value.parent, catalog)
             else:
                 continue
             if sources is None or len(sources) > 1:
                 return
-            # What an outer join's condition says holds for the table it may
-            # fill with NULLs, from the others.
-            if side == "LEFT" and (
-                ref[0] != joined or any(s[0] == joined for s in sources)
-            ):
+            if not kind(ref) or kind(ref) != value_kind:
                 return
-            if side not in ("", "LEFT"):
+            # What an outer join's condition says holds for the side it may
+            # fill with NULLs, from the side it keeps: after a LEFT JOIN the
+            # joined table, from the others; after a RIGHT JOIN the others,
+            # from the joined table.
+            if side == "LEFT":
+                holds = ref[0] == joined and all(s[0] != joined for s in sources)
+            elif side == "RIGHT":
+                holds = ref[0] != joined and all(s[0] == joined for s in sources)
+            else:
+                holds = side == ""
+            if not holds:
                 return
             if sources:
                 edges.append((sources[0], ref, _FORWARD))
