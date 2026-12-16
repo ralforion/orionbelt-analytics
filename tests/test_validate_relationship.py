@@ -102,6 +102,31 @@ class TestQueries:
         tables = {t.name for t in statements[0].find_all(exp.Table)}
         assert 'p"; DROP TABLE x; --' in tables
 
+    def test_the_match_is_counted_with_case_in_every_dialect(self):
+        """IF(...) is how some dialects write a condition, and Dremio rejects it."""
+        for db_type in ("postgresql", "mysql", "clickhouse", "dremio", "databricks"):
+            coverage, _ = build_check_queries(self.REF, db_type)
+            assert "CASE WHEN" in coverage and "IF(" not in coverage, db_type
+
+    def test_a_dremio_schema_is_a_path(self):
+        """space.folder is two names in Dremio, as its driver reads them."""
+        ref = RelationshipRef(
+            from_table="orders",
+            column="customer_id",
+            to_table="customers",
+            to_column="id",
+            from_schema="lake.sales",
+            to_schema="lake.sales",
+            property_uri="http://e/p",
+        )
+        coverage, uniqueness = build_check_queries(ref, "dremio")
+        assert '"lake"."sales"."orders"' in coverage
+        assert '"lake"."sales"."customers"' in coverage
+        assert '"lake"."sales"."customers"' in uniqueness
+        # Elsewhere a dot is part of the name.
+        postgres, _ = build_check_queries(ref, "postgresql")
+        assert '"lake.sales"."orders"' in postgres
+
     def test_the_match_is_counted_without_a_join(self):
         coverage, uniqueness = build_check_queries(self.REF, "clickhouse")
 

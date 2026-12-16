@@ -1,0 +1,690 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
+"""Live tests against real databases: opt-in, never part of a plain test run.
+
+Name the databases to test in ``OBA_LIVE``, comma-separated (``all`` for every
+one):
+
+    docker compose -f tests/live/compose.yml up -d --wait
+    OBA_LIVE=postgres,mysql,clickhouse,dremio uv run pytest tests/live
+
+PostgreSQL, MySQL, ClickHouse and Dremio run in the containers of
+``compose.yml``, on the ports below; ``OBA_LIVE_<NAME>_URL`` points a test at
+another server. Snowflake and Databricks have no container: their settings
+come from ``OBA_LIVE_SNOWFLAKE_*`` and ``OBA_LIVE_DATABRICKS_*`` (see
+``docs/development.md``), and a database named in ``OBA_LIVE`` without them
+fails rather than skips, so a missing setting is never read as a pass.
+
+The variables have a prefix of their own on purpose: the tests create and drop
+schemas, so they never pick up the connection a ``.env`` gives the server.
+
+Each run makes a schema of its own (``oba_live_<random>``), loads a small shop
+into it -- customers, products, orders and their lines -- and drops it again.
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+from collections.abc import Iterator
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import pytest
+
+# --- The shop ---------------------------------------------------------------------
+
+# (column, kind) with kind one of "int", "money", "text".
+Columns = list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class Table:
+    name: str
+    columns: Columns
+    #: Foreign keys as (column, referenced table); every key references "id".
+    references: tuple[tuple[str, str], ...]
+    rows: tuple[tuple[Any, ...], ...]
+
+
+SHOP: tuple[Table, ...] = (
+    Table(
+        "customers",
+        [("id", "int"), ("name", "text"), ("region", "text")],
+        (),
+        ((1, "Ada", "north"), (2, "Bo", "south"), (3, "Cy", "north")),
+    ),
+    Table(
+        "products",
+        [("id", "int"), ("name", "text"), ("category", "text")],
+        (),
+        ((1, "Pen", "office"), (2, "Mug", "kitchen"), (3, "Pad", "office")),
+    ),
+    Table(
+        "orders",
+        [("id", "int"), ("customer_id", "int"), ("total", "money")],
+        (("customer_id", "customers"),),
+        (
+            (1, 1, Decimal("100.00")),
+            (2, 1, Decimal("50.00")),
+            (3, 2, Decimal("80.00")),
+            (4, 3, Decimal("30.00")),
+        ),
+    ),
+    Table(
+        "order_items",
+        [
+            ("id", "int"),
+            ("order_id", "int"),
+            ("product_id", "int"),
+            ("quantity", "int"),
+            ("price", "money"),
+        ],
+        (("order_id", "orders"), ("product_id", "products")),
+        (
+            (1, 1, 1, 2, Decimal("10.00")),
+            (2, 1, 2, 1, Decimal("20.00")),
+            (3, 1, 3, 4, Decimal("5.00")),
+            (4, 2, 1, 1, Decimal("50.00")),
+            (5, 3, 2, 2, Decimal("40.00")),
+            (6, 3, 3, 1, Decimal("0.00")),
+            (7, 4, 1, 3, Decimal("10.00")),
+        ),
+    ),
+)
+
+#: Order value per customer: what the right query returns ...
+ORDER_VALUE = {1: Decimal("150.00"), 2: Decimal("80.00"), 3: Decimal("30.00")}
+#: ... and what summing order totals across their lines returns: each order
+#: counted once per line.
+ORDER_VALUE_ACROSS_LINES = {
+    1: Decimal("350.00"),
+    2: Decimal("160.00"),
+    3: Decimal("30.00"),
+}
+
+
+def literal(value: Any) -> str:
+    """*value* as a SQL literal; the shop's values only, never user input."""
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return str(value)
+
+
+# --- The databases ----------------------------------------------------------------
+
+
+class Backend:
+    """One database to test: how to load the shop, connect and name things."""
+
+    #: Its name in OBA_LIVE and in the server's connection type.
+    name = ""
+    #: The connection type OBA records, which picks its SQL dialect.
+    db_type = ""
+    #: Whether the database declares the shop's keys, so OBA reads them;
+    #: otherwise OBA infers them from names.
+    declares_keys = True
+    #: Column type per kind.
+    types: dict[str, str] = {}
+
+    def __init__(self) -> None:
+        self.schema = f"oba_live_{secrets.token_hex(3)}"
+
+    # Loading the shop. Each statement runs on a connection that may write,
+    # which OBA's own never does.
+    def create(self) -> None:
+        raise NotImplementedError
+
+    def drop(self) -> None:
+        raise NotImplementedError
+
+    def connect(self, manager: Any) -> bool:
+        raise NotImplementedError
+
+    #: The schema as OBA names it in get_tables and analyze_tables.
+    @property
+    def oba_schema(self) -> str:
+        return self.schema
+
+    def qualify(self, table: str) -> str:
+        """*table* as a query names it."""
+        return f"{self.schema}.{table}"
+
+    def create_table_sql(self, table: Table) -> list[str]:
+        """CREATE TABLE and INSERT for *table*, with its keys declared."""
+        columns = [f"{name} {self.types[kind]}" for name, kind in table.columns]
+        columns += self.key_clauses(table)
+        rows = ", ".join(
+            "(" + ", ".join(literal(v) for v in row) + ")" for row in table.rows
+        )
+        return [
+            f"CREATE TABLE {self.qualify(table.name)} ({', '.join(columns)})"
+            + self.table_suffix(table),
+            f"INSERT INTO {self.qualify(table.name)} VALUES {rows}",
+        ]
+
+    def key_clauses(self, table: Table) -> list[str]:
+        clauses = ["PRIMARY KEY (id)"]
+        clauses += [
+            f"FOREIGN KEY ({column}) REFERENCES {self.qualify(target)} (id)"
+            for column, target in table.references
+        ]
+        return clauses
+
+    def table_suffix(self, table: Table) -> str:
+        return ""
+
+
+def _url(name: str, default: str) -> Any:
+    return urlsplit(os.environ.get(f"OBA_LIVE_{name.upper()}_URL", default))
+
+
+def _required(prefix: str, *names: str) -> dict[str, str]:
+    """The ``OBA_LIVE_<PREFIX>_<NAME>`` settings; fails when one is missing."""
+    found = {n: os.environ.get(f"OBA_LIVE_{prefix}_{n}", "") for n in names}
+    missing = [f"OBA_LIVE_{prefix}_{n}" for n, v in found.items() if not v]
+    if missing:
+        pytest.fail(
+            f"{prefix.lower()} is in OBA_LIVE but {', '.join(missing)} "
+            "is not set (see docs/development.md, Live database tests)"
+        )
+    return found
+
+
+class _SQLAlchemyBackend(Backend):
+    """A database the shop is loaded into through SQLAlchemy."""
+
+    def admin_url(self) -> Any:
+        raise NotImplementedError
+
+    def run(self, statements: list[str]) -> None:
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(self.admin_url())
+        try:
+            with engine.begin() as conn:
+                for statement in statements:
+                    conn.execute(text(statement))
+        finally:
+            engine.dispose()
+
+
+class Postgres(_SQLAlchemyBackend):
+    name = "postgres"
+    db_type = "postgresql"
+    types = {"int": "INTEGER", "money": "NUMERIC(12, 2)", "text": "VARCHAR(50)"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.url = _url(
+            "postgres", "postgresql://oba:oba-live@localhost:55432/oba_live"
+        )
+
+    def admin_url(self) -> Any:
+        from sqlalchemy.engine import URL
+
+        u = self.url
+        return URL.create(
+            "postgresql+psycopg2",
+            username=unquote(u.username or ""),
+            password=unquote(u.password or ""),
+            host=u.hostname,
+            port=u.port,
+            database=u.path.lstrip("/"),
+        )
+
+    def create(self) -> None:
+        statements = [f"CREATE SCHEMA {self.schema}"]
+        for table in SHOP:
+            statements += self.create_table_sql(table)
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
+
+    def connect(self, manager: Any) -> bool:
+        u = self.url
+        return bool(
+            manager.connect_postgresql(
+                host=u.hostname,
+                port=u.port or 5432,
+                database=u.path.lstrip("/"),
+                username=unquote(u.username or ""),
+                password=unquote(u.password or ""),
+            )
+        )
+
+
+class MySQL(_SQLAlchemyBackend):
+    name = db_type = "mysql"
+    types = {"int": "INT", "money": "DECIMAL(12, 2)", "text": "VARCHAR(50)"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Read by OBA as a user granted SELECT only; loaded as an admin.
+        self.url = _url("mysql", "mysql://oba:oba-live@localhost:53306/")
+        self.admin = _url("mysql_admin", "mysql://root:oba-live-root@localhost:53306/")
+
+    def admin_url(self) -> Any:
+        from sqlalchemy.engine import URL
+
+        u = self.admin
+        return URL.create(
+            "mysql+pymysql",
+            username=unquote(u.username or ""),
+            password=unquote(u.password or ""),
+            host=u.hostname,
+            port=u.port,
+        )
+
+    def create(self) -> None:
+        statements = [f"CREATE DATABASE {self.schema}"]
+        for table in SHOP:
+            statements += self.create_table_sql(table)
+        reader = unquote(self.url.username or "")
+        statements.append(f"GRANT SELECT ON {self.schema}.* TO '{reader}'@'%'")
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
+
+    def connect(self, manager: Any) -> bool:
+        u = self.url
+        return bool(
+            manager.connect_mysql(
+                host=u.hostname,
+                port=u.port or 3306,
+                database=self.schema,
+                username=unquote(u.username or ""),
+                password=unquote(u.password or ""),
+            )
+        )
+
+
+class ClickHouse(_SQLAlchemyBackend):
+    name = db_type = "clickhouse"
+    # ClickHouse has no foreign keys: OBA infers them from names.
+    declares_keys = False
+    types = {"int": "Int32", "money": "Decimal(12, 2)", "text": "String"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.url = _url(
+            "clickhouse", "clickhouse://oba:oba-live@localhost:58123/oba_live"
+        )
+
+    def admin_url(self) -> Any:
+        from sqlalchemy.engine import URL
+
+        u = self.url
+        return URL.create(
+            "clickhouse+http",
+            username=unquote(u.username or ""),
+            password=unquote(u.password or ""),
+            host=u.hostname,
+            port=u.port,
+            database=u.path.lstrip("/") or "default",
+        )
+
+    def run(self, statements: list[str]) -> None:
+        # No transactions in ClickHouse: one statement at a time.
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(self.admin_url())
+        try:
+            with engine.connect() as conn:
+                for statement in statements:
+                    conn.execute(text(statement))
+        finally:
+            engine.dispose()
+
+    def key_clauses(self, table: Table) -> list[str]:
+        return []
+
+    def table_suffix(self, table: Table) -> str:
+        return " ENGINE = MergeTree ORDER BY id"
+
+    def create(self) -> None:
+        statements = [f"CREATE DATABASE {self.schema}"]
+        for table in SHOP:
+            statements += self.create_table_sql(table)
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
+
+    def connect(self, manager: Any) -> bool:
+        u = self.url
+        return bool(
+            manager.connect_clickhouse(
+                host=u.hostname,
+                port=u.port or 8123,
+                database=self.schema,
+                username=unquote(u.username or ""),
+                password=unquote(u.password or ""),
+            )
+        )
+
+
+class Dremio(Backend):
+    """Dremio OSS: the shop is written as Iceberg tables to a file source.
+
+    The tests add the source (``oba_live``, a folder of the container) when
+    it is missing; each run's schema is a folder in it. A file source is how
+    Dremio is usually fed, and its folders are what OBA lists as schemas --
+    ``$scratch`` is not among them, and CREATE TABLE AS writes Parquet there
+    that Dremio does not list as a table. Iceberg it does.
+
+    Dremio has no keys at all, so OBA infers them from names. OSS issues no
+    personal access tokens, but takes its own login token the same way, so
+    OBA connects by URL and token -- the route it prefers.
+    """
+
+    SOURCE = "oba_live"
+
+    name = db_type = "dremio"
+    declares_keys = False
+    types = {"int": "INTEGER", "money": "DECIMAL(12, 2)", "text": "VARCHAR"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        u = _url("dremio", "http://oba:oba-live-1@localhost:59047")
+        self.base = f"{u.scheme}://{u.hostname}:{u.port or 9047}"
+        self.user = unquote(u.username or "")
+        self.password = unquote(u.password or "")
+        self._token = ""
+
+    @property
+    def oba_schema(self) -> str:
+        return f"{self.SOURCE}.{self.schema}"
+
+    def qualify(self, table: str) -> str:
+        return f"{self.SOURCE}.{self.schema}.{table}"
+
+    def ensure_source(self) -> None:
+        """Add the file source the shop is written to, unless it is there."""
+        import httpx
+
+        headers = {"Authorization": f"Bearer {self.token()}"}
+        found = httpx.get(
+            f"{self.base}/api/v3/catalog/by-path/{self.SOURCE}",
+            headers=headers,
+            timeout=30,
+        )
+        if found.status_code == 200:
+            return
+        source = {
+            "entityType": "source",
+            "name": self.SOURCE,
+            "type": "NAS",
+            "config": {"path": "/tmp", "defaultCtasFormat": "ICEBERG"},
+        }
+        httpx.post(
+            f"{self.base}/api/v3/catalog", json=source, headers=headers, timeout=60
+        ).raise_for_status()
+
+    def token(self) -> str:
+        """A login token; creates the first user on a fresh server."""
+        import httpx
+
+        if self._token:
+            return self._token
+        login = {"userName": self.user, "password": self.password}
+        reply = httpx.post(f"{self.base}/apiv2/login", json=login, timeout=30)
+        if reply.status_code != 200:
+            # A fresh Dremio has no user: the first one is made this way.
+            first = {
+                "userName": self.user,
+                "firstName": "OBA",
+                "lastName": "Live",
+                "email": "oba-live@example.invalid",
+                "createdAt": 1,
+                "password": self.password,
+            }
+            made = httpx.put(
+                f"{self.base}/apiv2/bootstrap/firstuser",
+                json=first,
+                headers={"Authorization": "_dremionull"},
+                timeout=30,
+            )
+            made.raise_for_status()
+            reply = httpx.post(f"{self.base}/apiv2/login", json=login, timeout=30)
+        reply.raise_for_status()
+        self._token = str(reply.json()["token"])
+        return self._token
+
+    def run(self, statements: list[str]) -> None:
+        import time
+
+        import httpx
+
+        headers = {"Authorization": f"Bearer {self.token()}"}
+        for statement in statements:
+            job = httpx.post(
+                f"{self.base}/api/v3/sql",
+                json={"sql": statement},
+                headers=headers,
+                timeout=30,
+            )
+            job.raise_for_status()
+            job_id = job.json()["id"]
+            deadline = time.monotonic() + 120
+            while True:
+                state = httpx.get(
+                    f"{self.base}/api/v3/job/{job_id}", headers=headers, timeout=30
+                ).json()
+                if state["jobState"] == "COMPLETED":
+                    break
+                if state["jobState"] in ("FAILED", "CANCELED"):
+                    raise RuntimeError(f"{statement}: {state.get('errorMessage')}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(statement)
+                time.sleep(0.5)
+
+    def create(self) -> None:
+        self.ensure_source()
+        statements = []
+        for table in SHOP:
+            casts = ", ".join(
+                f"CAST({name} AS {self.types[kind]}) AS {name}"
+                for name, kind in table.columns
+            )
+            rows = ", ".join(
+                "(" + ", ".join(literal(v) for v in row) + ")" for row in table.rows
+            )
+            names = ", ".join(name for name, _ in table.columns)
+            statements.append(
+                f"CREATE TABLE {self.qualify(table.name)} AS SELECT {casts} "
+                f"FROM (VALUES {rows}) AS t({names})"
+            )
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP TABLE IF EXISTS {self.qualify(t.name)}" for t in SHOP])
+
+    def connect(self, manager: Any) -> bool:
+        return bool(manager.connect_dremio(uri=self.base, pat=self.token()))
+
+
+class Snowflake(Backend):
+    """Snowflake keeps declared keys without enforcing them; OBA reads them."""
+
+    name = db_type = "snowflake"
+    types = {"int": "INTEGER", "money": "NUMBER(12, 2)", "text": "VARCHAR(50)"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = _required(
+            "SNOWFLAKE", "ACCOUNT", "USER", "PASSWORD", "WAREHOUSE", "DATABASE"
+        )
+        self.role = os.environ.get("OBA_LIVE_SNOWFLAKE_ROLE") or None
+        # Unquoted names are stored upper-case, which is how OBA lists them.
+        self.schema = self.schema.upper()
+
+    def run(self, statements: list[str]) -> None:
+        import snowflake.connector
+
+        s = self.settings
+        conn = snowflake.connector.connect(
+            account=s["ACCOUNT"],
+            user=s["USER"],
+            password=s["PASSWORD"],
+            warehouse=s["WAREHOUSE"],
+            database=s["DATABASE"],
+            role=self.role,
+        )
+        try:
+            with conn.cursor() as cursor:
+                for statement in statements:
+                    cursor.execute(statement)
+        finally:
+            conn.close()
+
+    def create(self) -> None:
+        statements = [f"CREATE SCHEMA {self.schema}"]
+        for table in SHOP:
+            statements += self.create_table_sql(table)
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
+
+    def connect(self, manager: Any) -> bool:
+        s = self.settings
+        return bool(
+            manager.connect_snowflake(
+                account=s["ACCOUNT"],
+                username=s["USER"],
+                password=s["PASSWORD"],
+                warehouse=s["WAREHOUSE"],
+                database=s["DATABASE"],
+                schema=self.schema,
+                role=self.role,
+            )
+        )
+
+
+class Databricks(Backend):
+    """Unity Catalog keeps declared keys as information; hive_metastore none."""
+
+    name = db_type = "databricks"
+    types = {"int": "INT", "money": "DECIMAL(12, 2)", "text": "STRING"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = _required("DATABRICKS", "HOST", "HTTP_PATH", "TOKEN")
+        self.catalog = os.environ.get("OBA_LIVE_DATABRICKS_CATALOG") or "main"
+        self.declares_keys = self.catalog != "hive_metastore"
+
+    def qualify(self, table: str) -> str:
+        return f"{self.catalog}.{self.schema}.{table}"
+
+    def key_clauses(self, table: Table) -> list[str]:
+        if not self.declares_keys:
+            return []
+        clauses = [f"CONSTRAINT pk_{table.name} PRIMARY KEY (id)"]
+        clauses += [
+            f"CONSTRAINT fk_{table.name}_{column} FOREIGN KEY ({column}) "
+            f"REFERENCES {self.qualify(target)} (id)"
+            for column, target in table.references
+        ]
+        return clauses
+
+    def create_table_sql(self, table: Table) -> list[str]:
+        statements = super().create_table_sql(table)
+        # A primary key column must be NOT NULL.
+        return [statements[0].replace("id INT,", "id INT NOT NULL,", 1), statements[1]]
+
+    def run(self, statements: list[str]) -> None:
+        from databricks import sql as databricks_sql
+
+        s = self.settings
+        with (
+            databricks_sql.connect(
+                server_hostname=s["HOST"],
+                http_path=s["HTTP_PATH"],
+                access_token=s["TOKEN"],
+            ) as conn,
+            conn.cursor() as cursor,
+        ):
+            for statement in statements:
+                cursor.execute(statement)
+
+    def create(self) -> None:
+        statements = [f"CREATE SCHEMA {self.catalog}.{self.schema}"]
+        for table in SHOP:
+            statements += self.create_table_sql(table)
+        self.run(statements)
+
+    def drop(self) -> None:
+        self.run([f"DROP SCHEMA IF EXISTS {self.catalog}.{self.schema} CASCADE"])
+
+    def connect(self, manager: Any) -> bool:
+        s = self.settings
+        return bool(
+            manager.connect_databricks(
+                server_hostname=s["HOST"],
+                http_path=s["HTTP_PATH"],
+                access_token=s["TOKEN"],
+                catalog=self.catalog,
+                schema=self.schema,
+            )
+        )
+
+
+BACKENDS: dict[str, type[Backend]] = {
+    b.name: b for b in (Postgres, MySQL, ClickHouse, Dremio, Snowflake, Databricks)
+}
+
+
+def requested() -> set[str]:
+    """The databases OBA_LIVE names; an unknown name is an error."""
+    names = {n.strip().lower() for n in os.environ.get("OBA_LIVE", "").split(",")}
+    names.discard("")
+    if "all" in names:
+        return set(BACKENDS)
+    unknown = names - set(BACKENDS)
+    if unknown:
+        raise pytest.UsageError(
+            f"OBA_LIVE names {', '.join(sorted(unknown))}; "
+            f"known: {', '.join(sorted(BACKENDS))}"
+        )
+    return names
+
+
+@dataclass
+class Live:
+    """A database with the shop loaded, and OBA connected to it."""
+
+    backend: Backend
+    manager: Any
+
+    @property
+    def schema(self) -> str:
+        return self.backend.oba_schema
+
+    def q(self, table: str) -> str:
+        return self.backend.qualify(table)
+
+
+@pytest.fixture(scope="module", params=sorted(BACKENDS))
+def live(request: pytest.FixtureRequest) -> Iterator[Live]:
+    name = request.param
+    if name not in requested():
+        pytest.skip(f"{name} is not in OBA_LIVE")
+
+    from src.database_manager import DatabaseManager
+
+    backend = BACKENDS[name]()
+    backend.create()
+    manager = DatabaseManager()
+    try:
+        assert backend.connect(manager), f"OBA could not connect to {name}"
+        yield Live(backend, manager)
+    finally:
+        manager.disconnect()
+        backend.drop()
