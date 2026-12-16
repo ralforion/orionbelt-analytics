@@ -26,6 +26,7 @@ into it -- customers, products, orders and their lines -- and drops it again.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 from collections.abc import Iterator
@@ -281,15 +282,27 @@ class MySQL(_SQLAlchemyBackend):
             port=u.port,
         )
 
+    @property
+    def _grant_target(self) -> str:
+        """The schema in a GRANT: "_" is a wildcard there unless escaped."""
+        return "`" + self.schema.replace("_", "\\_") + "`.*"
+
+    @property
+    def _reader(self) -> str:
+        return "'" + unquote(self.url.username or "").replace("'", "''") + "'@'%'"
+
     def create(self) -> None:
         statements = [f"CREATE DATABASE {self.schema}"]
         for table in SHOP:
             statements += self.create_table_sql(table)
-        reader = unquote(self.url.username or "")
-        statements.append(f"GRANT SELECT ON {self.schema}.* TO '{reader}'@'%'")
+        statements.append(f"GRANT SELECT ON {self._grant_target} TO {self._reader}")
         self.run(statements)
 
     def drop(self) -> None:
+        # A grant outlives DROP DATABASE, so it is taken back first; there is
+        # none to take back when loading failed before it.
+        with contextlib.suppress(Exception):  # no grant: nothing to revoke
+            self.run([f"REVOKE SELECT ON {self._grant_target} FROM {self._reader}"])
         self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
 
     def connect(self, manager: Any) -> bool:
@@ -373,18 +386,19 @@ class ClickHouse(_SQLAlchemyBackend):
 class Dremio(Backend):
     """Dremio OSS: the shop is written as Iceberg tables to a file source.
 
-    The tests add the source (``oba_live``, a folder of the container) when
-    it is missing; each run's schema is a folder in it. A file source is how
-    Dremio is usually fed, and its folders are what OBA lists as schemas --
-    ``$scratch`` is not among them, and CREATE TABLE AS writes Parquet there
-    that Dremio does not list as a table. Iceberg it does.
+    Each run adds a file source of its own (``<schema>_src``) on a directory
+    kept for these tests -- ``/oba_live``, a tmpfs of the compose container,
+    or ``OBA_LIVE_DREMIO_PATH``, which must exist on the server -- writes the
+    shop into a folder of it, and removes the tables and the source again. A
+    file source is how Dremio is usually fed, and its folders are what OBA
+    lists as schemas -- ``$scratch`` is not among them, and CREATE TABLE AS
+    writes Parquet there that Dremio does not list as a table. Iceberg it
+    does.
 
     Dremio has no keys at all, so OBA infers them from names. OSS issues no
     personal access tokens, but takes its own login token the same way, so
     OBA connects by URL and token -- the route it prefers.
     """
-
-    SOURCE = "oba_live"
 
     name = db_type = "dremio"
     declares_keys = False
@@ -396,35 +410,56 @@ class Dremio(Backend):
         self.base = f"{u.scheme}://{u.hostname}:{u.port or 9047}"
         self.user = unquote(u.username or "")
         self.password = unquote(u.password or "")
+        self.path = os.environ.get("OBA_LIVE_DREMIO_PATH") or "/oba_live"
+        self.source = f"{self.schema}_src"
         self._token = ""
 
     @property
     def oba_schema(self) -> str:
-        return f"{self.SOURCE}.{self.schema}"
+        return f"{self.source}.{self.schema}"
 
     def qualify(self, table: str) -> str:
-        return f"{self.SOURCE}.{self.schema}.{table}"
+        return f"{self.source}.{self.schema}.{table}"
 
-    def ensure_source(self) -> None:
-        """Add the file source the shop is written to, unless it is there."""
+    def add_source(self) -> None:
+        """Add this run's file source."""
+        import httpx
+
+        source = {
+            "entityType": "source",
+            "name": self.source,
+            "type": "NAS",
+            "config": {"path": self.path, "defaultCtasFormat": "ICEBERG"},
+        }
+        reply = httpx.post(
+            f"{self.base}/api/v3/catalog",
+            json=source,
+            headers={"Authorization": f"Bearer {self.token()}"},
+            timeout=60,
+        )
+        if reply.status_code >= 400:
+            raise RuntimeError(
+                f"Dremio refused a file source on {self.path} "
+                f"(OBA_LIVE_DREMIO_PATH must exist on the server): {reply.text}"
+            )
+
+    def remove_source(self) -> None:
+        """Remove this run's file source, if it was added."""
         import httpx
 
         headers = {"Authorization": f"Bearer {self.token()}"}
         found = httpx.get(
-            f"{self.base}/api/v3/catalog/by-path/{self.SOURCE}",
+            f"{self.base}/api/v3/catalog/by-path/{self.source}",
             headers=headers,
             timeout=30,
         )
-        if found.status_code == 200:
+        if found.status_code == 404:
             return
-        source = {
-            "entityType": "source",
-            "name": self.SOURCE,
-            "type": "NAS",
-            "config": {"path": "/tmp", "defaultCtasFormat": "ICEBERG"},
-        }
-        httpx.post(
-            f"{self.base}/api/v3/catalog", json=source, headers=headers, timeout=60
+        found.raise_for_status()
+        httpx.delete(
+            f"{self.base}/api/v3/catalog/{found.json()['id']}",
+            headers=headers,
+            timeout=60,
         ).raise_for_status()
 
     def token(self) -> str:
@@ -486,7 +521,7 @@ class Dremio(Backend):
                 time.sleep(0.5)
 
     def create(self) -> None:
-        self.ensure_source()
+        self.add_source()
         statements = []
         for table in SHOP:
             casts = ", ".join(
@@ -504,7 +539,11 @@ class Dremio(Backend):
         self.run(statements)
 
     def drop(self) -> None:
-        self.run([f"DROP TABLE IF EXISTS {self.qualify(t.name)}" for t in SHOP])
+        # The tables first: removing a source leaves its files behind.
+        try:
+            self.run([f"DROP TABLE IF EXISTS {self.qualify(t.name)}" for t in SHOP])
+        finally:
+            self.remove_source()
 
     def connect(self, manager: Any) -> bool:
         return bool(manager.connect_dremio(uri=self.base, pat=self.token()))
@@ -680,11 +719,15 @@ def live(request: pytest.FixtureRequest) -> Iterator[Live]:
     from src.database_manager import DatabaseManager
 
     backend = BACKENDS[name]()
-    backend.create()
-    manager = DatabaseManager()
+    # Dropped whatever happens from here: a load that fails halfway leaves a
+    # schema behind otherwise. Every drop tolerates what was never created.
     try:
-        assert backend.connect(manager), f"OBA could not connect to {name}"
-        yield Live(backend, manager)
+        backend.create()
+        manager = DatabaseManager()
+        try:
+            assert backend.connect(manager), f"OBA could not connect to {name}"
+            yield Live(backend, manager)
+        finally:
+            manager.disconnect()
     finally:
-        manager.disconnect()
         backend.drop()

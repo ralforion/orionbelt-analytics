@@ -27,10 +27,11 @@ if [[ ${#databases[@]} -eq 0 ]]; then
     databases=(postgres mysql clickhouse dremio)
 fi
 
-"${compose[@]}" up -d --wait "${databases[@]}"
+# Before starting them: a container that never turns healthy is stopped too.
 if [[ -z "${KEEP:-}" ]]; then
     trap '"${compose[@]}" down' EXIT
 fi
+"${compose[@]}" up -d --wait "${databases[@]}"
 
 OBA_LIVE="$(IFS=,; echo "${databases[*]}")" \
     uv run pytest tests/live -p no:cacheprovider -o addopts="-ra -q" "$@"

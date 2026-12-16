@@ -10,7 +10,8 @@
 #     docker compose -f tests/live/compose.yml down
 #
 # or scripts/live-tests.sh, which does all three. The passwords are for these
-# throwaway containers only. Images are pinned by digest, as every Action is
+# throwaway containers only, and every port is published on 127.0.0.1 alone,
+# so nothing else on the network can reach them. Images are pinned by digest, as every Action is
 # in .github/workflows: a tag can be moved to other content, a digest cannot.
 name: oba-live
 
@@ -22,7 +23,7 @@ services:
       POSTGRES_PASSWORD: oba-live
       POSTGRES_DB: oba_live
     ports:
-      - "55432:5432"
+      - "127.0.0.1:55432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U oba -d oba_live"]
       interval: 2s
@@ -38,7 +39,7 @@ services:
       MYSQL_USER: oba
       MYSQL_PASSWORD: oba-live
     ports:
-      - "53306:3306"
+      - "127.0.0.1:53306:3306"
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -poba-live-root --silent"]
       interval: 2s
@@ -53,7 +54,7 @@ services:
       CLICKHOUSE_DB: oba_live
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
-      - "58123:8123"
+      - "127.0.0.1:58123:8123"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
       interval: 2s
@@ -65,7 +66,10 @@ services:
     # the live tests create it (oba / oba-live-1) on first use.
     image: dremio/dremio-oss@sha256:b030b5dbffe2c789de51543763551c6b1fb6737c1030172a3a2d3b83c031588a
     ports:
-      - "59047:9047"
+      - "127.0.0.1:59047:9047"
+    # The directory the tests' file sources write to, and nothing else.
+    tmpfs:
+      - /oba_live:mode=1777
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9047/apiv2/server_status || exit 1"]
       interval: 5s

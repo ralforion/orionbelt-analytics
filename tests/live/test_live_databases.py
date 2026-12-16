@@ -165,6 +165,8 @@ def test_a_bad_column_is_caught_before_it_runs(live: Live) -> None:
 def test_a_write_is_refused_and_changes_nothing(live: Live, statement: str) -> None:
     result = live.manager.execute_sql_query(statement.format(orders=live.q("orders")))
     assert not result.get("success")
+    # Refused by OBA's own check, not by the database after OBA let it through.
+    assert result.get("error_type") in ("security_error", "forbidden_operation"), result
     assert _per_customer(live.manager.execute_sql_query(_right(live))) == ORDER_VALUE
 
 
