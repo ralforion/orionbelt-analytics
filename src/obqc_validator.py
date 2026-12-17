@@ -2522,11 +2522,12 @@ class OBQCValidator:
                     join_info["on_tables"] = self._where_anchors(
                         select, join.this, alias_map
                     )
+                    if select.args.get("where") is not None:
+                        join_info["cte_anchors"] = self._relation_named_tables(
+                            select.args["where"], alias_map, references
+                        )
                     where = select.args.get("where")
                     if where is not None:
-                        join_info["cte_anchors"] = self._relation_named_tables(
-                            where, alias_map, references
-                        )
                         join_info["compared_tables"] = self._compared_tables(
                             where, select, references, join.this, through=True
                         )
