@@ -271,12 +271,10 @@ _SQL_KINDS = {
         ),
         "exact",
     ),
-    # 128- and 256-bit integers compare exactly only with their own type: a
-    # HUGEINT meets a UHUGEINT as a DOUBLE, which rounds two keys to one.
-    **dict.fromkeys(("hugeint", "int128"), "int128"),
-    **dict.fromkeys(("uhugeint", "uint128"), "uint128"),
-    "int256": "int256",
-    "uint256": "uint256",
+    # 128- and 256-bit integers have no kind, so they prove no key: DuckDB
+    # meets a HUGEINT and a UHUGEINT as a DOUBLE, which rounds two keys to
+    # one, and how each database compares them with other integers is not
+    # something to rely on.
     **dict.fromkeys(
         (
             "float",
@@ -2710,10 +2708,12 @@ class OBQCValidator:
         """What *connection*'s database says its 128-bit integer columns are.
 
         A HUGEINT and a UHUGEINT compare as DOUBLE on DuckDB, which merges two
-        keys, and an ontology built before discovery kept their names calls
-        both INTEGER. Their kinds are taken from *columns* -- by (schema,
-        table, column), as ``wide_integer_columns()`` returns them -- rather
-        than from the ontology. None when the database could not say: then no
+        keys, so a 128-bit integer proves no key -- and an ontology built
+        before discovery kept their names calls both INTEGER. A column whose
+        table and name are those of a 128-bit integer column in any schema of
+        *columns* (by (schema, table, column), as ``wide_integer_columns()``
+        returns them) proves no key, whatever the ontology calls it: which
+        table a reference reads is DuckDB's to resolve. None when the database could not say: then no
         column the ontology calls INTEGER proves a key on DuckDB, and the
         question stays open for the next query -- unless this connection has
         answered already (a lookup that ran beside it), whose answer stands.
@@ -2738,18 +2738,14 @@ class OBQCValidator:
         """Keys and columns of a table reference, for :mod:`src.group_grain`."""
         tables = self._schema_cache.tables if self._schema_cache else {}
         wide = self._wide_integers
+        # (table, column) of every 128-bit integer column, in any schema:
+        # which table a reference reads -- schema, catalog, search path --
+        # is DuckDB's to resolve, so a column of that name anywhere counts.
+        wide_names = {key[1:] for key in wide or {}}
 
-        def kind(schema: str, table: str, column: ColumnSchema) -> str:
-            """*column*'s kind; *schema* "" when it is not known."""
+        def kind(table: str, column: ColumnSchema) -> str:
             if dialect == "duckdb":
-                name = column.name.lower()
-                if schema:
-                    native = (wide or {}).get((schema, table, name))
-                    if native:
-                        return _sql_kind(native)
-                elif any(key[1:] == (table, name) for key in wide or {}):
-                    # A 128-bit column of that name in some schema, and which
-                    # one is meant is not known.
+                if (table, column.name.lower()) in wide_names:
                     return ""
                 # Unconfirmed: INTEGER may be how old reflection named a
                 # HUGEINT or a UHUGEINT.
@@ -2764,14 +2760,10 @@ class OBQCValidator:
             if table is None:
                 return None
             name = node.name.lower()
-            # The schema the query names, else the one the ontology declares.
-            schema = (
-                node.db or (table.schema_name if table.schema_declared else "")
-            ).lower()
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
-                tuple(kind(schema, name, c) for c in table.columns.values()),
+                tuple(kind(name, c) for c in table.columns.values()),
             )
 
         return catalog

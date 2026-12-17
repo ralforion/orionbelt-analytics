@@ -1291,10 +1291,10 @@ def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
         ("DateTime('Europe/Berlin')", ""),
         ("DATE", "date"),
         ("UUID", "uuid"),
-        # Wide integers compare exactly only with their own type.
-        ("HUGEINT", "int128"),
-        ("UHUGEINT", "uint128"),
-        ("Int256", "int256"),
+        # A 128- or 256-bit integer proves no key.
+        ("HUGEINT", ""),
+        ("UHUGEINT", ""),
+        ("Int256", ""),
         ("UBIGINT", "exact"),
         ("enum('a','b')", ""),
     ],
@@ -1879,3 +1879,54 @@ def test_a_lookup_that_outlives_its_connection_is_dropped() -> None:
     asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
     assert not validator.needs_wide_integers("second")
     assert Manager.asked == 2
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        # shop is the database: DuckDB reads shop.orders as catalog.table.
+        "shop.orders",
+        "shop.main.orders",
+        "orders",
+    ],
+)
+def test_a_128_bit_column_proves_nothing_however_the_table_is_named(
+    tmp_path: Path, orders: str
+) -> None:
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    items = orders.replace("orders", "order_items")
+    sql = (
+        f"SELECT SUM(o.total) FROM {orders} o JOIN {items} i "
+        "ON i.order_id = o.id WHERE i.id = o.last_item"
+    )
+    import duckdb
+
+    con = duckdb.connect(path)
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+    validator = _legacy_validator(path)
+    validator.note_wide_integers(
+        {
+            ("main", "orders", "last_item"): "UHUGEINT",
+            ("main", "order_items", "id"): "HUGEINT",
+            ("z_archive", "order_items", "id"): "UHUGEINT",
+        },
+        "c1",
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_an_unqualified_table_on_another_search_path_proves_nothing(
+    tmp_path: Path,
+) -> None:
+    """With the archive first on the search path, order_items is its table."""
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    validator = _legacy_validator(path)
+    validator.note_wide_integers({("z_archive", "order_items", "id"): "UHUGEINT"}, "c1")
+    sql = (
+        "SELECT SUM(o.total) FROM main.orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = 1"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid

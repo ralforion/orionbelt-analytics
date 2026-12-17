@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literal counted exact only where the dialect reads it so; a timestamp,
   which a time zone can merge with another, fixes nothing, and neither
   does text on DuckDB, whose collations can make two keys equal one value,
-  nor a mix of signed and unsigned 128-bit integers, which meet as doubles
+  nor a 128-bit integer (a `HUGEINT` and a `UHUGEINT` meet as doubles)
   -- and a join carries something only between columns known to hold the
   same kind. A grouping key counts only for a column of known kind, and a
   subquery only for an outer column of known kind that is not text. Names inside the subquery resolve scope by scope, a
