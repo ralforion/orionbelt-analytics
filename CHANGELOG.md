@@ -50,7 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never written into its reader, so `LEFT JOIN (SELECT * FROM order_items
   WHERE amount > 0) i` repeated each order once per line unseen. One that
   does no more than filter one table is now written in where it stands, the
-  join keeping its method and the filter going to its condition. A scalar
+  join keeping its method and the filter going to its condition -- in
+  `FROM` before a `RIGHT` or `FULL` join too, with renamed or computed
+  outputs read as what they stand for, and through nested relations. A scalar
   subquery's aggregate in a relation's filter no longer counts as the
   relation's own.
 - **OBQC no longer blocks a join narrowed to one row per key.** The latest

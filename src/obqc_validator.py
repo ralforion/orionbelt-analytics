@@ -2504,7 +2504,7 @@ class OBQCValidator:
                         on_clause, alias_map
                     )
                     join_info["cte_anchors"] = self._relation_named_tables(
-                        on_clause, alias_map, references
+                        on_clause, alias_map, self._scope_references(select, cte_refs)
                     )
                     join_info["on_comparisons"] = self._column_comparisons(
                         on_clause, alias_map
@@ -2524,7 +2524,9 @@ class OBQCValidator:
                     )
                     if select.args.get("where") is not None:
                         join_info["cte_anchors"] = self._relation_named_tables(
-                            select.args["where"], alias_map, references
+                            select.args["where"],
+                            alias_map,
+                            self._scope_references(select, cte_refs),
                         )
                     where = select.args.get("where")
                     if where is not None:

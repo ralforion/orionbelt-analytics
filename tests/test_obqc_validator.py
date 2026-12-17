@@ -2349,6 +2349,22 @@ class TestCommonTableExpressions(unittest.TestCase):
             "SELECT SUM(o.total) FROM order_items i "
             "RIGHT JOIN (SELECT * FROM public.orders WHERE total > 0) o "
             "ON o.id = i.order_id",
+            # The same LEFT JOIN written the other way round, from FROM.
+            f"WITH x AS ({lines} WHERE quantity > 0) "
+            "SELECT SUM(o.total) FROM x RIGHT JOIN orders o ON x.order_id = o.id",
+            f"WITH x AS ({lines} WHERE quantity > 0) "
+            "SELECT SUM(o.total) FROM orders o FULL JOIN x ON x.order_id = o.id",
+            # Outputs renamed, the join's key among them.
+            "WITH x AS (SELECT order_id AS oid, quantity AS qty "
+            "FROM public.order_items WHERE quantity > 0) "
+            "SELECT SUM(o.total) FROM orders o LEFT JOIN x ON x.oid = o.id",
+            "SELECT SUM(o.total) FROM order_items "
+            "ASOF JOIN (SELECT id AS oid, total FROM public.orders) o "
+            "ON o.oid = order_items.order_id AND o.oid <= order_items.order_id",
+            # A CTE filtering one that filters the table.
+            f"WITH a AS ({lines} WHERE quantity > 0), "
+            "b AS (SELECT * FROM a WHERE quantity < 100) "
+            "SELECT SUM(o.total) FROM orders o LEFT JOIN b ON b.order_id = o.id",
         ):
             with self.subTest(sql=sql):
                 result = self.validator.validate(sql, dialect="duckdb")

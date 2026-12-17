@@ -525,3 +525,32 @@ def test_a_subquery_in_a_filter_leaves_the_rows_as_they_are() -> None:
         )
     )
     assert not keeps_rows(sqlglot.parse_one("SELECT MAX(qty) FROM order_items"))
+
+
+def test_a_renamed_output_is_read_as_the_column_it_renames() -> None:
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN (SELECT order_id AS oid FROM order_items WHERE qty > 0) x "
+        "ON x.oid = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    (join,) = merged.args["joins"]
+    assert join.side == "LEFT"
+    assert (join.this.name, join.this.alias) == ("order_items", "x")
+    assert "x.order_id = o.id" in join.args["on"].sql()
+
+
+def test_a_relation_in_from_before_a_right_join_is_written_in() -> None:
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM (SELECT * FROM order_items WHERE qty > 0) x "
+        "RIGHT JOIN orders o ON x.order_id = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert merged.args["from_" if "from_" in merged.args else "from"].this.name == (
+        "order_items"
+    )
+    (join,) = merged.args["joins"]
+    assert join.side == "RIGHT"
+    assert "x.qty > 0" in join.args["on"].sql()
