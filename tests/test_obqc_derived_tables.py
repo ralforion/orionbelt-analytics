@@ -554,3 +554,32 @@ def test_a_relation_in_from_before_a_right_join_is_written_in() -> None:
     (join,) = merged.args["joins"]
     assert join.side == "RIGHT"
     assert "x.qty > 0" in join.args["on"].sql()
+
+
+@pytest.mark.parametrize(
+    ("relation", "written"),
+    [
+        # The correlated column is the relation's line, not the reader's o.
+        (
+            "SELECT * FROM order_items o WHERE o.id = "
+            "(SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.order_id)",
+            "WHERE x.order_id = i.order_id",
+        ),
+        # The subquery's own i keeps reading its own rows, renamed.
+        (
+            "SELECT * FROM order_items z WHERE z.id = "
+            "(SELECT MAX(i.id) FROM order_items i WHERE i.order_id = z.order_id)",
+            "FROM order_items AS i_1 WHERE i_1.order_id = i.order_id",
+        ),
+    ],
+)
+def test_a_correlated_column_still_reads_the_relations_table(
+    relation: str, written: str
+) -> None:
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(o.total) FROM orders o LEFT JOIN ({relation}) i "
+        "ON i.order_id = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert written in merged.sql("duckdb")

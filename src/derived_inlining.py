@@ -426,17 +426,81 @@ def _filtered_table(
     return table, (where.this if where is not None else None), outputs
 
 
-def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr:
-    """A copy of *node* whose own columns of *inner* read *alias* instead.
+def _relation_names(select: exp.Select) -> set[str]:
+    """The names *select*'s own relations go by, lower-cased."""
+    from_ = _arg(select, "from")
+    nodes = [from_.this] if from_ is not None else []
+    nodes += [join.this for join in select.args.get("joins") or []]
+    return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
 
-    Unqualified, they are the table's too. A subquery's columns are its own.
+
+def _free_alias(node: exp.Expr, target: str) -> None:
+    """Rename, in *node*, every subquery relation called *target*.
+
+    The relation's columns, once called *target* where the filter goes,
+    must not be read from a subquery's own relation of that name: ``(SELECT
+    MAX(i.id) FROM order_items i WHERE i.product_id = z.product_id)`` keeps
+    its ``i`` as ``i_1``, with every column it binds.
+    """
+    taken = {identifier.name.lower() for identifier in node.find_all(exp.Identifier)}
+    for scope in list(node.find_all(exp.Select)):
+        if target not in _relation_names(scope):
+            continue
+        number = 1
+        while f"{target}_{number}" in taken:
+            number += 1
+        fresh = f"{target}_{number}"
+        taken.add(fresh)
+        for column in list(scope.find_all(exp.Column)):
+            if column.table.lower() != target:
+                continue
+            owner = column.find_ancestor(exp.Select)
+            while owner is not None and target not in _relation_names(owner):
+                owner = owner.find_ancestor(exp.Select)
+            if owner is scope:
+                column.set("table", exp.to_identifier(fresh))
+        from_ = _arg(scope, "from")
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in scope.args.get("joins") or []]
+        for relation in relations:
+            if (relation.alias_or_name or "").lower() == target:
+                relation.set("alias", exp.TableAlias(this=exp.to_identifier(fresh)))
+
+
+def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
+    """A copy of *node* that reads the relation's table as *alias*, or None.
+
+    A column of *inner* is the table's wherever no SELECT between it and
+    *node* has a relation of that name -- a subquery's correlated
+    ``o.user_id`` too, which, left as it was, would read whatever the reader
+    calls ``o``. Unqualified at the top it is the table's as well, a SEMI or
+    ANTI join showing no columns of its own; in a subquery, the subquery's.
+    None when the copy could not say the same: a column that reads another
+    relation of the body, or one a subquery would read from a relation of
+    its own called *alias*.
     """
     node = node.copy()
-    for column in node.find_all(exp.Column):
-        if column.table.lower() in ("", inner) and (
-            column.find_ancestor(exp.Select) is None
-        ):
-            column.set("table", exp.to_identifier(alias))
+    target = alias.lower()
+    _free_alias(node, target)
+    for column in list(node.find_all(exp.Column)):
+        scopes = []
+        scope = column.find_ancestor(exp.Select)
+        while scope is not None:
+            scopes.append(_relation_names(scope))
+            scope = scope.find_ancestor(exp.Select)
+        qualifier = column.table.lower()
+        if not qualifier:
+            if scopes:
+                continue
+        elif qualifier != inner:
+            if any(qualifier in names for names in scopes):
+                continue
+            return None
+        elif any(inner in names for names in scopes):
+            continue
+        if any(target in names for names in scopes):
+            return None
+        column.set("table", exp.to_identifier(alias))
     return node
 
 
@@ -448,7 +512,8 @@ def _write_in(
     The table under the relation's name, and its filter over it. The
     SELECT's references to an output that renames or computes are written
     as what it stands for: ``x.amt`` as ``x.amount``. None, and nothing
-    changed, when *node* does more than filter a table.
+    changed, when *node* does more than filter a table, or when its filter
+    or outputs cannot be read in the SELECT (:func:`_requalified`).
     """
     if not isinstance(node, exp.Subquery) or not node.alias:
         return None
@@ -458,21 +523,27 @@ def _write_in(
     table, condition, outputs = found
     alias = node.alias
     inner = table.alias_or_name.lower()
+    stands: dict[str, exp.Expr] = {}
+    for name, value in outputs.items():
+        read = _requalified(value, inner, alias)
+        if read is None:
+            return None
+        stands[name] = read
+    filter_ = None
+    if condition is not None:
+        filter_ = _requalified(condition, inner, alias)
+        if filter_ is None:
+            return None
+    for column in list(select.find_all(exp.Column)):
+        if (
+            column.table.lower() == alias.lower()
+            and column.name.lower() in stands
+            and column.find_ancestor(exp.Select) is select
+        ):
+            value = stands[column.name.lower()].copy()
+            column.replace(value if isinstance(value, exp.Column) else exp.paren(value))
     written = table.copy()
     written.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
-    if outputs:
-        stands = {k: _requalified(v, inner, alias) for k, v in outputs.items()}
-        for column in list(select.find_all(exp.Column)):
-            if (
-                column.table.lower() == alias.lower()
-                and column.name.lower() in stands
-                and column.find_ancestor(exp.Select) is select
-            ):
-                value = stands[column.name.lower()].copy()
-                column.replace(
-                    value if isinstance(value, exp.Column) else exp.paren(value)
-                )
-    filter_ = _requalified(condition, inner, alias) if condition is not None else None
     return written, filter_
 
 

@@ -1195,6 +1195,28 @@ def test_a_filter_written_into_its_join_still_pins_one_row(
     assert not school.validate(filtered, dialect="duckdb").is_valid
 
 
+@pytest.mark.parametrize(
+    "inner",
+    [
+        # A line correlated to itself, under the name the reader gives orders.
+        "SELECT * FROM order_items o WHERE o.id = "
+        "(SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.id)",
+        # ... and with a subquery relation under the reader's name for lines.
+        "SELECT * FROM order_items z WHERE z.id = "
+        "(SELECT MAX(i.id) FROM order_items i WHERE i.order_id = z.id)",
+    ],
+)
+def test_a_correlated_filter_written_in_reads_its_own_table(
+    school: OBQCValidator, inner: str
+) -> None:
+    """Read as the reader's o.id, the filter looked like one line per order."""
+    sql = (
+        f"WITH order_items AS ({inner}) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
 
 BIG_KEYS = {
