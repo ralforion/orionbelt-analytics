@@ -1441,3 +1441,70 @@ def test_a_timestamp_proves_no_key_across_time_zones(tmp_path: Path) -> None:
         _duckdb_ontology(path).graph, "http://example.com/ontology/"
     )
     assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "i.id = 'a'",
+        "i.id = (SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.id "
+        "AND x.id = 'a')",
+        "i.id = o.last_code",
+    ],
+)
+def test_duckdb_text_proves_no_key(tmp_path: Path, condition: str) -> None:
+    """'a' and 'A' are two keys of a NOCASE column, and both equal 'a'.
+
+    DuckDB checks the key byte for byte and compares by the collation, and
+    its catalog says VARCHAR either way: on DuckDB text fixes no key.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_code VARCHAR)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR COLLATE NOCASE PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 'a')")
+    con.execute("INSERT INTO order_items VALUES ('a', 1), ('A', 1)")
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE {condition}"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_text_proves_a_key_where_the_index_compares_alike(tmp_path: Path) -> None:
+    """PostgreSQL and MySQL keep a key unique under the column's own equality."""
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.close()
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = 'a'"
+    )
+    assert validator.validate(sql, dialect="postgresql").is_valid
+    assert not validator.validate(sql, dialect="duckdb").is_valid

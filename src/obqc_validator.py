@@ -353,17 +353,27 @@ def _sql_kind(sql_type: str) -> str:
     return _SQL_KINDS.get(name.group(0), "") if name else ""
 
 
-def _value_kind(column: "ColumnSchema") -> str:
+#: Dialects whose text equality may match keys their unique index keeps
+#: apart. DuckDB checks a key byte for byte but compares by the column's
+#: collation: 'a' and 'A' are two keys of a VARCHAR COLLATE NOCASE column,
+#: and both equal 'a' -- and its catalog reports that column as VARCHAR.
+_TEXT_KEYS_MERGE = frozenset({"duckdb"})
+
+
+def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
     """The kind of value *column* holds, for src.group_grain; "" if unknown.
 
     The SQL type first; the XSD type only for a column whose SQL type the
-    ontology does not state.
+    ontology does not state. Text has no kind where its equality may merge
+    keys (:data:`_TEXT_KEYS_MERGE`).
     """
     if column.sql_type_declared and column.sql_data_type:
-        return _sql_kind(column.sql_data_type)
-    if column.xsd_type is None:
-        return ""
-    return _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
+        kind = _sql_kind(column.sql_data_type)
+    elif column.xsd_type is None:
+        kind = ""
+    else:
+        kind = _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
+    return "" if kind == "text" and dialect in _TEXT_KEYS_MERGE else kind
 
 
 # Comparison operators that can relate two tables. A join condition is not
@@ -2654,7 +2664,7 @@ class OBQCValidator:
         """
         if self._schema_cache is None:
             return set()
-        return kept_once(select, self._grain_catalog(cte_refs), dialect)
+        return kept_once(select, self._grain_catalog(cte_refs, dialect), dialect)
 
     def _one_row_per_group(
         self, select: exp.Select, cte_refs: set[int], dialect: str = ""
@@ -2665,9 +2675,13 @@ class OBQCValidator:
         """
         if self._schema_cache is None:
             return set()
-        return one_row_per_group(select, self._grain_catalog(cte_refs), dialect)
+        return one_row_per_group(
+            select, self._grain_catalog(cte_refs, dialect), dialect
+        )
 
-    def _grain_catalog(self, cte_refs: set[int]) -> Callable[[exp.Table], Keyed | None]:
+    def _grain_catalog(
+        self, cte_refs: set[int], dialect: str = ""
+    ) -> Callable[[exp.Table], Keyed | None]:
         """Keys and columns of a table reference, for :mod:`src.group_grain`."""
         tables = self._schema_cache.tables if self._schema_cache else {}
 
@@ -2680,7 +2694,7 @@ class OBQCValidator:
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
-                tuple(_value_kind(c) for c in table.columns.values()),
+                tuple(_value_kind(c, dialect) for c in table.columns.values()),
             )
 
         return catalog

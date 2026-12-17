@@ -34,8 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'1'` and `'01'` both equal `1`; a double rounds two `BIGINT` keys to
   one), read from the column's SQL type before its XSD type, and a decimal
   literal counted exact only where the dialect reads it so; a timestamp,
-  which a time zone can merge with another, fixes nothing -- and a join
-  carries something only between columns known to hold the same kind. Names inside the subquery resolve scope by scope, a
+  which a time zone can merge with another, fixes nothing, and neither
+  does text on DuckDB, whose collations can make two keys equal one value
+  -- and a join carries something only between columns known to hold the
+  same kind. Names inside the subquery resolve scope by scope, a
   renamed table's columns are not read by name, and a `RIGHT JOIN` is
   judged like the `LEFT JOIN` it mirrors.
 
