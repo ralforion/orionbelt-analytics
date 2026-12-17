@@ -230,26 +230,150 @@ _XSD_KINDS = {
 }
 
 
-# SQL types the ontology writes as another XSD type -- a UUID or bytes as
-# xsd:string, an interval as xsd:integer -- whose values compare only with
-# their own kind: two strings cast to one UUID are one key.
+# A column's SQL type, by the kind of value src.group_grain compares. Read
+# before its XSD type, which says what the column means rather than how the
+# database compares it: the ontology writes a DOUBLE named like a count
+# (last_item_number) as xsd:integer, and a UUID or bytes as xsd:string.
 _SQL_KINDS = {
-    "uuid": "uuid",
-    "uniqueidentifier": "uuid",
-    "blob": "binary",
-    "binary": "binary",
-    "varbinary": "binary",
-    "bytea": "binary",
-    "bytes": "binary",
+    **dict.fromkeys(
+        (
+            "int",
+            "integer",
+            "bigint",
+            "smallint",
+            "tinyint",
+            "mediumint",
+            "hugeint",
+            "uhugeint",
+            "ubigint",
+            "uinteger",
+            "usmallint",
+            "utinyint",
+            "int2",
+            "int4",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "int128",
+            "int256",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "uint128",
+            "uint256",
+            "serial",
+            "smallserial",
+            "bigserial",
+            "decimal",
+            "numeric",
+            "number",
+            "dec",
+            "decimal32",
+            "decimal64",
+            "decimal128",
+            "decimal256",
+            "bignumeric",
+            "bigdecimal",
+        ),
+        "exact",
+    ),
+    **dict.fromkeys(
+        (
+            "float",
+            "float4",
+            "float8",
+            "float16",
+            "float32",
+            "float64",
+            "double",
+            "real",
+            "binary_float",
+            "binary_double",
+            "bfloat16",
+        ),
+        "approx",
+    ),
+    **dict.fromkeys(
+        (
+            "char",
+            "character",
+            "varchar",
+            "varchar2",
+            "nchar",
+            "nvarchar",
+            "nvarchar2",
+            "bpchar",
+            "text",
+            "tinytext",
+            "mediumtext",
+            "longtext",
+            "string",
+            "clob",
+            "nclob",
+            "fixedstring",
+            "citext",
+        ),
+        "text",
+    ),
+    **dict.fromkeys(("uuid", "uniqueidentifier"), "uuid"),
+    **dict.fromkeys(
+        (
+            "blob",
+            "tinyblob",
+            "mediumblob",
+            "longblob",
+            "binary",
+            "varbinary",
+            "bytea",
+            "bytes",
+        ),
+        "binary",
+    ),
     "interval": "interval",
+    **dict.fromkeys(("date", "date32"), "date"),
+    **dict.fromkeys(
+        (
+            "datetime",
+            "datetime2",
+            "datetime64",
+            "smalldatetime",
+            "datetimeoffset",
+            "timestamp",
+            "timestamptz",
+            "timestamp_ntz",
+            "timestamp_ltz",
+            "timestamp_tz",
+        ),
+        "datetime",
+    ),
+    **dict.fromkeys(("time", "timetz"), "time"),
+    **dict.fromkeys(("bool", "boolean"), "boolean"),
 }
+
+#: Wrappers around a ClickHouse type that change nothing about comparing it.
+_SQL_TYPE_WRAPPER = re.compile(r"^(?:nullable|lowcardinality)\s*\((.*)\)$")
+
+
+def _sql_kind(sql_type: str) -> str:
+    """The kind of value a SQL type holds; "" when the type is not known."""
+    written = (sql_type or "").strip().lower()
+    while wrapped := _SQL_TYPE_WRAPPER.match(written):
+        written = wrapped.group(1).strip()
+    name = re.match(r"[a-z_][a-z0-9_]*", written)
+    return _SQL_KINDS.get(name.group(0), "") if name else ""
 
 
 def _value_kind(column: "ColumnSchema") -> str:
-    """The kind of value *column* holds, for src.group_grain; "" if unknown."""
-    sql_type = re.split(r"[^a-z]", (column.sql_data_type or "").lower(), maxsplit=1)
-    if sql_type[0] in _SQL_KINDS:
-        return _SQL_KINDS[sql_type[0]]
+    """The kind of value *column* holds, for src.group_grain; "" if unknown.
+
+    The SQL type first; the XSD type only for a column whose SQL type is not
+    known.
+    """
+    kind = _sql_kind(column.sql_data_type)
+    if kind or column.sql_data_type:
+        return kind
     if column.xsd_type is None:
         return ""
     return _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
@@ -1364,7 +1488,7 @@ class OBQCValidator:
         self._extract_ctes(parsed, result, cte_refs)
         self._extract_tables(parsed, result, cte_refs)
         self._extract_columns(parsed, result, dialect, cte_refs)
-        self._extract_joins(parsed, result, cte_refs)
+        self._extract_joins(parsed, result, cte_refs, sqlglot_dialect)
         self._extract_aggregations(parsed, result)
 
         # Run validation rules
@@ -2185,7 +2309,11 @@ class OBQCValidator:
         return False
 
     def _extract_joins(
-        self, parsed: exp.Expr, result: OBQCResult, cte_refs: set[int]
+        self,
+        parsed: exp.Expr,
+        result: OBQCResult,
+        cte_refs: set[int],
+        dialect: str = "",
     ) -> None:
         """Extract join information from parsed query."""
         # Alias maps are built per SELECT. Table aliases are scoped to the
@@ -2230,14 +2358,14 @@ class OBQCValidator:
             # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
             # row changes those, but equal values of two rows count once.
             distinct_tables = (
-                self._distinct_measure_tables(select, alias_map, cte_refs)
+                self._distinct_measure_tables(select, alias_map, cte_refs, dialect)
                 if scope_aggregates and select.args.get("joins")
                 else set()
             )
             # Tables whose rows this SELECT's GROUP BY keeps once per group:
             # a fan-out join cannot inflate what is taken from them.
             grain_kept = (
-                self._kept_once(select, cte_refs)
+                self._kept_once(select, cte_refs, dialect)
                 if scope_aggregates and select.args.get("joins")
                 else set()
             )
@@ -2527,7 +2655,9 @@ class OBQCValidator:
                 return tuple(columns)
         return ()
 
-    def _kept_once(self, select: exp.Select, cte_refs: set[int]) -> set[str]:
+    def _kept_once(
+        self, select: exp.Select, cte_refs: set[int], dialect: str = ""
+    ) -> set[str]:
         """Tables of *select* whose rows its GROUP BY keeps once per group.
 
         See :mod:`src.group_grain`: credits summed per student across a bridge
@@ -2535,16 +2665,18 @@ class OBQCValidator:
         """
         if self._schema_cache is None:
             return set()
-        return kept_once(select, self._grain_catalog(cte_refs))
+        return kept_once(select, self._grain_catalog(cte_refs), dialect)
 
-    def _one_row_per_group(self, select: exp.Select, cte_refs: set[int]) -> set[str]:
+    def _one_row_per_group(
+        self, select: exp.Select, cte_refs: set[int], dialect: str = ""
+    ) -> set[str]:
         """Tables of *select* of which each group holds one row.
 
         See :func:`src.group_grain.one_row_per_group`.
         """
         if self._schema_cache is None:
             return set()
-        return one_row_per_group(select, self._grain_catalog(cte_refs))
+        return one_row_per_group(select, self._grain_catalog(cte_refs), dialect)
 
     def _grain_catalog(self, cte_refs: set[int]) -> Callable[[exp.Table], Keyed | None]:
         """Keys and columns of a table reference, for :mod:`src.group_grain`."""
@@ -2876,7 +3008,11 @@ class OBQCValidator:
         return tables
 
     def _distinct_measure_tables(
-        self, select: exp.Select, alias_map: dict[str, str], cte_refs: set[int]
+        self,
+        select: exp.Select,
+        alias_map: dict[str, str],
+        cte_refs: set[int],
+        dialect: str = "",
     ) -> set[str]:
         """Tables whose values a SUM or AVG of this SELECT adds up DISTINCT.
 
@@ -2893,6 +3029,7 @@ class OBQCValidator:
             select: The SELECT to inspect.
             alias_map: This scope's alias -> table name map.
             cte_refs: ids of the table references that name a CTE.
+            dialect: The sqlglot dialect.
 
         Returns:
             Lower-cased table names.
@@ -2921,7 +3058,7 @@ class OBQCValidator:
                 if key != [column.name.lower()]:
                     found.add(owners[0])
         if found:
-            found -= self._one_row_per_group(select, cte_refs)
+            found -= self._one_row_per_group(select, cte_refs, dialect)
         return found
 
     def _group_tables(
@@ -5388,7 +5525,7 @@ class OBQCValidator:
             refs: set[int] = set()
             self._extract_ctes(variant, scratch, refs)
             self._extract_tables(variant, scratch, refs)
-            self._extract_joins(variant, scratch, refs)
+            self._extract_joins(variant, scratch, refs, dialect)
             self._detect_fan_trap(scratch, blocking=blocking, dialect=dialect)
             fan_traps = [
                 i

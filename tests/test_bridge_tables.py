@@ -1190,10 +1190,10 @@ BIG_KEYS = {
 }
 
 
-def _kept_big_keys(sql: str) -> set[str]:
-    select = sqlglot.parse_one(sql, dialect="duckdb")
+def _kept_big_keys(sql: str, dialect: str = "duckdb") -> set[str]:
+    select = sqlglot.parse_one(sql, dialect=dialect)
     assert isinstance(select, sqlglot.exp.Select)
-    return kept_once(select, lambda node: BIG_KEYS.get(node.name))
+    return kept_once(select, lambda node: BIG_KEYS.get(node.name), dialect)
 
 
 @pytest.mark.parametrize(
@@ -1244,3 +1244,99 @@ def test_a_join_carries_nothing_between_columns_of_unknown_kind() -> None:
         }
         found = kept_once(select, lambda node, c=catalog: c.get(node.name))
         assert ("orders" in found) is kept, order_id_kind
+
+
+@pytest.mark.parametrize(
+    ("value", "dialect", "kept"),
+    [
+        # 40 digits: DuckDB reads it as a double, which rounds two keys to one.
+        ("9007199254740992.000000000000000000000000", "duckdb", False),
+        ("9007199254740992.0", "duckdb", True),
+        ("5.0", "postgres", True),
+        # BigQuery and ClickHouse read a decimal point as a double.
+        ("5.0", "bigquery", False),
+        ("5.0", "clickhouse", False),
+        # Not known how Dremio (written as Trino) reads it.
+        ("5.0", "trino", False),
+        # An integer of 19 digits may be read otherwise somewhere.
+        ("9007199254740992000", "duckdb", False),
+        ("9007199254740992", "bigquery", True),
+    ],
+)
+def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
+    value: str, dialect: str, kept: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE i.id = {value}"
+    )
+    assert ("orders" in _kept_big_keys(sql, dialect)) is kept
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "kind"),
+    [
+        ("DOUBLE", "approx"),
+        ("double precision", "approx"),
+        ("Nullable(Float64)", "approx"),
+        ("LowCardinality(Nullable(String))", "text"),
+        ("NUMBER(12,2)", "exact"),
+        ("bigint unsigned", "exact"),
+        ("character varying(50)", "text"),
+        ("TIMESTAMP_NTZ(9)", "datetime"),
+        ("UUID", "uuid"),
+        ("enum('a','b')", ""),
+    ],
+)
+def test_a_column_kind_comes_from_its_sql_type(sql_type: str, kind: str) -> None:
+    from src.obqc_validator import _sql_kind
+
+    assert _sql_kind(sql_type) == kind
+
+
+def test_a_double_named_like_a_count_is_an_approximate_number(
+    tmp_path: Path,
+) -> None:
+    """The ontology writes ``last_item_number DOUBLE`` as xsd:integer.
+
+    Compared with BIGINT keys it rounds 9007199254740992 and ...993 to one
+    value: an order of 100 summed as 200. Read by its SQL type, the join
+    fixes no line, and the total is blocked.
+    """
+    import duckdb
+
+    from src.database_manager import DatabaseManager
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item_number DOUBLE)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id BIGINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id AND i.id = o.last_item_number"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        names = sorted(manager.get_tables("main"))
+        tables = manager.analyze_tables(names, "main")
+    finally:
+        manager.disconnect()
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([tables[n] for n in names]).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid

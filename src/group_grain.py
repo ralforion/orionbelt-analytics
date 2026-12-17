@@ -124,24 +124,27 @@ _BOTH, _FORWARD = "both", "forward"
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
 
 
-def kept_once(select: exp.Select, catalog: Catalog) -> set[str]:
+def kept_once(select: exp.Select, catalog: Catalog, dialect: str = "") -> set[str]:
     """The tables of *select* whose rows its GROUP BY keeps once per group.
 
     Args:
         select: An aggregating SELECT.
         catalog: Keys and columns of each table it reads.
+        dialect: The sqlglot dialect, which decides how a number is read.
 
     Returns:
         Lower-cased names of the tables whose every reference is kept once.
     """
-    grain = _grain(select, catalog)
+    grain = _grain(select, catalog, dialect=dialect)
     if grain is None:
         return set()
     tables, edges = grain.tables, grain.edges
     return grain.holding(lambda alias, known: _all_known(alias, tables, edges, known))
 
 
-def one_row_per_group(select: exp.Select, catalog: Catalog) -> set[str]:
+def one_row_per_group(
+    select: exp.Select, catalog: Catalog, dialect: str = ""
+) -> set[str]:
     """The tables of *select* of which each group holds at most one row.
 
     Those whose whole declared key the grouping keys fix, or a constant:
@@ -152,13 +155,14 @@ def one_row_per_group(select: exp.Select, catalog: Catalog) -> set[str]:
     Args:
         select: An aggregating SELECT.
         catalog: Keys and columns of each table it reads.
+        dialect: The sqlglot dialect, which decides how a number is read.
 
     Returns:
         Lower-cased names of the tables whose every reference is one row.
     """
     # A table without a key never becomes one row, but it cannot make
     # another table's row more than one either.
-    grain = _grain(select, catalog, require_key=False)
+    grain = _grain(select, catalog, require_key=False, dialect=dialect)
     if grain is None:
         return set()
     tables, edges = grain.tables, grain.edges
@@ -208,7 +212,7 @@ class _Grain:
 
 
 def _grain(
-    select: exp.Select, catalog: Catalog, require_key: bool = True
+    select: exp.Select, catalog: Catalog, require_key: bool = True, dialect: str = ""
 ) -> _Grain | None:
     """What *select*'s grouping says, or None where it settles nothing.
 
@@ -249,7 +253,7 @@ def _grain(
     if tables is None:
         return None
     names = _Names(select, tables)
-    edges, pinned = _equalities(names, catalog)
+    edges, pinned = _equalities(names, catalog, dialect)
     if edges is None:
         return None
     windowed = _windowed(names)
@@ -457,17 +461,44 @@ def _correlation(
     return list(dict.fromkeys(outer))
 
 
-def _literal_kind(node: exp.Expr) -> str:
-    """ "text", "exact" for a number written without an exponent, "approx"
-    for one written with it (``9007199254740992e0`` is a double); else ""."""
+#: Dialects that read a number written with a decimal point and no exponent
+#: as an exact decimal. BigQuery and ClickHouse read it as a double; Dremio's
+#: reading is not known here.
+_EXACT_DECIMAL_DIALECTS = frozenset(
+    {"postgres", "mysql", "snowflake", "duckdb", "databricks"}
+)
+
+#: Digits a number may have and be read exactly in each of those: DuckDB
+#: reads a decimal wider than 38 digits as a double, and none of them reads
+#: an integer of 18 digits as anything but an exact one.
+_EXACT_DIGITS = 18
+
+
+def _literal_kind(node: exp.Expr, dialect: str = "") -> str:
+    """The kind of value a literal is in *dialect*; "" when not certain.
+
+    "text" for a string. A number is "approx" with an exponent
+    (``9007199254740992e0`` is a double); "exact" for an integer of up to
+    18 digits, and for one with a decimal point in a dialect that reads it
+    as a decimal; not certain beyond that -- DuckDB reads
+    ``9007199254740992.000000000000000000000000`` as a double, BigQuery
+    any ``1.5``.
+    """
     if not isinstance(node, exp.Literal):
         return ""
     if node.is_string:
         return "text"
-    return "approx" if "e" in str(node.this).lower() else "exact"
+    written = str(node.this).lower()
+    if "e" in written:
+        return "approx"
+    if sum(ch.isdigit() for ch in written) > _EXACT_DIGITS:
+        return ""
+    if "." in written:
+        return "exact" if dialect in _EXACT_DECIMAL_DIALECTS else ""
+    return "exact"
 
 
-def _value_kind(subquery: exp.Subquery, catalog: Catalog) -> str:
+def _value_kind(subquery: exp.Subquery, catalog: Catalog, dialect: str = "") -> str:
     """The kind of value a scalar subquery returns; "" when not known.
 
     Known for a constant, a column of one of its own tables, and the MAX,
@@ -480,7 +511,7 @@ def _value_kind(subquery: exp.Subquery, catalog: Catalog) -> str:
     if isinstance(value, (exp.Max, exp.Min, exp.AnyValue)):
         value = _unwrapped(value.this)
     if isinstance(value, exp.Literal):
-        return _literal_kind(value)
+        return _literal_kind(value, dialect)
     if not isinstance(value, exp.Column) or isinstance(value.this, exp.Star):
         return ""
     name = value.name.lower()
@@ -495,7 +526,7 @@ def _value_kind(subquery: exp.Subquery, catalog: Catalog) -> str:
 
 
 def _equalities(
-    names: _Names, catalog: Catalog
+    names: _Names, catalog: Catalog, dialect: str = ""
 ) -> tuple[list[tuple[Ref, Ref, str]] | None, set[Ref]]:
     """The equalities that carry what is known, and the columns a constant fixes.
 
@@ -550,13 +581,13 @@ def _equalities(
                 continue
             if isinstance(value, exp.Literal):
                 sources: list[Ref] | None = []
-                value_kind = _literal_kind(value)
+                value_kind = _literal_kind(value, dialect)
             elif isinstance(value, exp.Query) and isinstance(
                 value.parent, exp.Subquery
             ):
                 # unnest() opens a subquery to the query inside it.
                 sources = _correlation(value.parent, names, catalog)
-                value_kind = _value_kind(value.parent, catalog)
+                value_kind = _value_kind(value.parent, catalog, dialect)
             else:
                 continue
             if sources is None or len(sources) > 1:
