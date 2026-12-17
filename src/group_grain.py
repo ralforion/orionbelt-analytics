@@ -100,8 +100,9 @@ class Keyed:
     columns: tuple[str, ...]
     #: The kind of value each column holds, in the order of *columns*:
     #: "exact" (integer, decimal), "approx" (float, double), "text", "date",
-    #: "datetime", "time" or "boolean"; "" where it is not known. Only a
-    #: value of a key's own kind fixes the key.
+    #: "boolean", "uuid", "binary" or "interval"; "" where it is not known,
+    #: and for a timestamp or time of day, which a time zone can merge. Only
+    #: a value of a key's own kind fixes the key.
     kinds: tuple[str, ...] = ()
 
     def kind(self, column: str) -> str:

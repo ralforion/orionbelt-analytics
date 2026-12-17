@@ -222,10 +222,8 @@ _XSD_KINDS = {
     ),
     **dict.fromkeys(("float", "double"), "approx"),
     **dict.fromkeys(("string", "normalizedstring", "token", "anyuri"), "text"),
+    # xsd:dateTime and xsd:time have no kind, as their SQL types have none.
     "date": "date",
-    "datetime": "datetime",
-    "datetimestamp": "datetime",
-    "time": "time",
     "boolean": "boolean",
 }
 
@@ -332,23 +330,13 @@ _SQL_KINDS = {
         "binary",
     ),
     "interval": "interval",
+    # A date compares as a date. A timestamp or time of day has no kind: one
+    # with a time zone and one without convert through the session's zone,
+    # where a daylight-saving change makes two local times one instant
+    # (02:30 and 03:30 on 29 March 2026 in Europe/Berlin), and which is
+    # which depends on the database -- TIMESTAMP has a zone in MySQL,
+    # BigQuery and Databricks and none in PostgreSQL and DuckDB.
     **dict.fromkeys(("date", "date32"), "date"),
-    **dict.fromkeys(
-        (
-            "datetime",
-            "datetime2",
-            "datetime64",
-            "smalldatetime",
-            "datetimeoffset",
-            "timestamp",
-            "timestamptz",
-            "timestamp_ntz",
-            "timestamp_ltz",
-            "timestamp_tz",
-        ),
-        "datetime",
-    ),
-    **dict.fromkeys(("time", "timetz"), "time"),
     **dict.fromkeys(("bool", "boolean"), "boolean"),
 }
 
@@ -368,12 +356,11 @@ def _sql_kind(sql_type: str) -> str:
 def _value_kind(column: "ColumnSchema") -> str:
     """The kind of value *column* holds, for src.group_grain; "" if unknown.
 
-    The SQL type first; the XSD type only for a column whose SQL type is not
-    known.
+    The SQL type first; the XSD type only for a column whose SQL type the
+    ontology does not state.
     """
-    kind = _sql_kind(column.sql_data_type)
-    if kind or column.sql_data_type:
-        return kind
+    if column.sql_type_declared and column.sql_data_type:
+        return _sql_kind(column.sql_data_type)
     if column.xsd_type is None:
         return ""
     return _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
@@ -659,6 +646,9 @@ class ColumnSchema:
     table_name: str
     sql_data_type: str
     xsd_type: URIRef | None = None
+    # Whether the ontology states the SQL type (oba:sqlDataType). Without it
+    # sql_data_type reads "VARCHAR", which is no fact about the column.
+    sql_type_declared: bool = True
     is_nullable: bool = True
     is_primary_key: bool = False
     is_foreign_key: bool = False
@@ -1196,13 +1186,12 @@ class OBQCValidator:
             if column_name and table_name:
                 table_key = table_name.lower()
                 if table_key in schema.tables:
+                    declared_type = self._get_literal(subject, self._oba_ns.sqlDataType)
                     col_schema = ColumnSchema(
                         name=column_name,
                         table_name=table_name,
-                        sql_data_type=self._get_literal(
-                            subject, self._oba_ns.sqlDataType
-                        )
-                        or "VARCHAR",
+                        sql_data_type=declared_type or "VARCHAR",
+                        sql_type_declared=bool(declared_type),
                         is_nullable=self._get_bool(
                             subject, self._oba_ns.isNullable, True
                         ),

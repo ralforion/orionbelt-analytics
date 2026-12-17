@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 import sqlglot
 from fastmcp import Client
+from rdflib import Literal
 
 import src.main as main_module
 import src.server_state as state_module
@@ -1283,7 +1284,11 @@ def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
         ("NUMBER(12,2)", "exact"),
         ("bigint unsigned", "exact"),
         ("character varying(50)", "text"),
-        ("TIMESTAMP_NTZ(9)", "datetime"),
+        # A timestamp has no kind: a time zone can merge two of them.
+        ("TIMESTAMP_NTZ(9)", ""),
+        ("TIMESTAMP WITH TIME ZONE", ""),
+        ("DateTime('Europe/Berlin')", ""),
+        ("DATE", "date"),
         ("UUID", "uuid"),
         ("enum('a','b')", ""),
     ],
@@ -1338,5 +1343,101 @@ def test_a_double_named_like_a_count_is_an_approximate_number(
     validator = OBQCValidator()
     validator.load_ontology(
         _ontology([tables[n] for n in names]).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+# --- Review round 4: undeclared SQL types, time zones ------------------------------
+
+
+def _duckdb_ontology(path: str) -> Any:
+    from src.database_manager import DatabaseManager
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        names = sorted(manager.get_tables("main"))
+        tables = manager.analyze_tables(names, "main")
+    finally:
+        manager.disconnect()
+    return _ontology([tables[n] for n in names])
+
+
+def test_a_column_without_a_stated_sql_type_takes_its_xsd_kind(
+    tmp_path: Path,
+) -> None:
+    """An ontology may leave oba:sqlDataType out; OBQC then reads VARCHAR.
+
+    That placeholder made the integer qty look like the text key it was
+    compared with, and '1' and '01' both matched: an order of 100 summed as
+    200. Without a stated SQL type, the XSD type (xsd:integer) gives the kind.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id), qty INTEGER)"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100)")
+    con.execute("INSERT INTO order_items VALUES ('1', 1, 1), ('01', 1, 1)")
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "WHERE i.id = (SELECT MAX(x.qty) FROM order_items x WHERE x.order_id = o.id)"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    generator = _duckdb_ontology(path)
+    graph, oba = generator.graph, generator.oba_ns
+    (qty,) = [
+        s
+        for s in graph.subjects(oba.columnName, Literal("qty"))
+        if str(graph.value(s, oba.tableName)) == "order_items"
+    ]
+    graph.remove((qty, oba.sqlDataType, None))
+    validator = OBQCValidator()
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_a_timestamp_proves_no_key_across_time_zones(tmp_path: Path) -> None:
+    """02:30 and 03:30 on 29 March 2026 in Berlin are one instant.
+
+    A key of local timestamps compared with one that has a time zone may
+    match two keys to one value; no timestamp fixes a key.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("SET TimeZone = 'Europe/Berlin'")
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "placed_at TIMESTAMPTZ)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (placed TIMESTAMP PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute(
+        "INSERT INTO orders VALUES (1, 100, TIMESTAMPTZ '2026-03-29 03:30:00+02')"
+    )
+    con.execute(
+        "INSERT INTO order_items VALUES "
+        "(TIMESTAMP '2026-03-29 02:30:00', 1), (TIMESTAMP '2026-03-29 03:30:00', 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id AND i.placed = o.placed_at"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
     )
     assert not validator.validate(sql, dialect="duckdb").is_valid
