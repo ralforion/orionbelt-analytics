@@ -1947,6 +1947,8 @@ SHOP = [
         fks=[_fk("user_id", "users"), _fk("shipping_address_id", "addresses")],
     ),
     ITEMS,
+    # Lines without a key of their own: "id" in a join to them is the order's.
+    _table("order_lines", ["order_id", "qty"], pk=[], fks=[_fk("order_id", "orders")]),
 ]
 
 
@@ -2012,3 +2014,30 @@ def test_a_cte_does_not_hide_the_table_it_is_named_after(shop: OBQCValidator) ->
     # The same query with the CTE renamed.
     renamed = cte.replace("WITH orders", "WITH big")
     assert _row_counts(shop, renamed + joins.format("big")) == ["order_items"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["l.order_id = o.id", "order_id = o.id", "o.id = order_id", "order_id = id"],
+)
+def test_an_unqualified_join_column_is_read_as_its_one_table(
+    shop: OBQCValidator, condition: str
+) -> None:
+    """``order_id`` is the lines' column, the only table in scope that has it.
+
+    Three lines of two orders were counted as three orders without a word
+    unless every column of the join was qualified.
+    """
+    alias = "" if condition == "order_id = id" else " o"
+    lines = "" if condition == "order_id = id" else " l"
+    sql = f"SELECT COUNT(*) FROM orders{alias} JOIN order_lines{lines} ON {condition}"
+    assert _row_counts(shop, sql) == ["order_lines"]
+
+
+def test_an_unqualified_key_makes_a_lookup(shop: OBQCValidator) -> None:
+    """Each line through its order to every address of the order's user."""
+    sql = (
+        "SELECT COUNT(*) FROM order_lines l JOIN orders o ON o.id = order_id "
+        "JOIN users u ON u.id = o.user_id JOIN addresses a ON a.user_id = u.id"
+    )
+    assert _row_counts(shop, sql) == ["addresses"]

@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from typing import Any, ClassVar
 
 import sqlglot
@@ -363,9 +364,13 @@ _TEXT_KEYS_MERGE = frozenset({"duckdb"})
 
 #: Join kinds that pair a row with every row matching it, as sqlglot names
 #: them. A SEMI or ANTI join keeps a row or drops it, and ClickHouse's ANY
-#: pairs it with one match at most (as do ASOF and POSITIONAL, which sqlglot
-#: records as the join's method); ClickHouse's ALL is the ordinary join.
+#: pairs it with one match at most; ClickHouse's ALL is the ordinary join.
 _PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL"})
+
+#: Join methods, as sqlglot records them, that pair a row with one row at
+#: most: ASOF with the nearest match, POSITIONAL with the row in the same
+#: place. NATURAL is an ordinary join on the columns of the same name.
+_BOUNDED_METHODS = frozenset({"ASOF", "POSITIONAL"})
 
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
@@ -2346,6 +2351,7 @@ class OBQCValidator:
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
             references = self._scope_references(select, cte_refs)
+            owner = partial(self._sole_owner, references=references)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2436,7 +2442,7 @@ class OBQCValidator:
                     # Whether the join pairs a row with every row it
                     # matches, so that it can repeat rows at all.
                     "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
-                    and not join.args.get("method"),
+                    and (join.args.get("method") or "").upper() not in _BOUNDED_METHODS,
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
@@ -2490,10 +2496,10 @@ class OBQCValidator:
                         on_clause, alias_map
                     )
                     join_info["on_comparisons"] = self._column_comparisons(
-                        on_clause, alias_map
+                        on_clause, alias_map, owner
                     )
                     join_info["compared_tables"] = self._compared_tables(
-                        on_clause, select, references, join.this
+                        on_clause, select, references, join.this, owner=owner
                     )
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
@@ -2508,12 +2514,12 @@ class OBQCValidator:
                     where = select.args.get("where")
                     if where is not None:
                         join_info["compared_tables"] = self._compared_tables(
-                            where, select, references, join.this, through=True
+                            where, select, references, join.this, True, owner
                         )
                         # Which keys the WHERE compares, for the COUNT(*)
                         # rule; the others judge a comma join by its tables.
                         join_info["where_comparisons"] = self._column_comparisons(
-                            where.this, alias_map
+                            where.this, alias_map, owner
                         )
 
                 result.parsed_joins.append(join_info)
@@ -2550,6 +2556,33 @@ class OBQCValidator:
                 references[derived.alias.lower()] = None
         return references
 
+    def _sole_owner(self, column: str, references: dict[str, str | None]) -> str | None:
+        """The name or alias an unqualified *column* is read through.
+
+        SQL reads ``order_id`` in ``JOIN order_items i ON order_id = o.id``
+        as the column of the one table in scope that has it, and refuses the
+        query if two have. The one table of the schema in scope declaring
+        it, then; None when none or several do. A CTE's or derived table's
+        columns are not known here: one holding the column too makes the
+        query ambiguous, so it fails before any count is wrong.
+
+        Args:
+            column: The column's name.
+            references: The SELECT's names and aliases, resolved
+                (:meth:`_scope_references`).
+        """
+        if self._schema_cache is None:
+            return None
+        key = column.lower()
+        owners = [
+            name
+            for name, table in references.items()
+            if table is not None
+            and (schema := self._schema_cache.tables.get(table.lower())) is not None
+            and key in schema.columns
+        ]
+        return owners[0] if len(owners) == 1 else None
+
     @staticmethod
     def _compared_tables(
         condition: exp.Expr,
@@ -2557,6 +2590,7 @@ class OBQCValidator:
         references: dict[str, str | None],
         joined: exp.Expr | None,
         through: bool = False,
+        owner: Callable[[str], str | None] | None = None,
     ) -> list[tuple[str, str]]:
         """Pairs of tables of the schema whose columns *condition* compares.
 
@@ -2573,6 +2607,8 @@ class OBQCValidator:
             references: This SELECT's names and aliases, resolved.
             joined: The table the join introduces.
             through: Only tests naming *joined*, as WHERE also holds others.
+            owner: The name or alias an unqualified column is read through
+                (:meth:`_sole_owner`); without it such a column names none.
 
         Returns:
             Each pair once, ``(other table, joined table)`` when the joined
@@ -2586,11 +2622,14 @@ class OBQCValidator:
         for test in condition.find_all(exp.Predicate):
             if test.find_ancestor(exp.Select) is not select:
                 continue
-            names = {
-                column.table.lower()
-                for column in test.find_all(exp.Column)
-                if column.table and column.find_ancestor(exp.Select) is select
-            }
+            names: set[str] = set()
+            for column in test.find_all(exp.Column):
+                if column.find_ancestor(exp.Select) is not select:
+                    continue
+                if column.table:
+                    names.add(column.table.lower())
+                elif owner is not None and (name := owner(column.name)):
+                    names.add(name)
             if through and key not in names:
                 continue
             tables = {
@@ -2792,7 +2831,9 @@ class OBQCValidator:
 
     @staticmethod
     def _column_comparisons(
-        condition: exp.Expr, alias_map: dict[str, str]
+        condition: exp.Expr,
+        alias_map: dict[str, str],
+        owner: Callable[[str], str | None] | None = None,
     ) -> _Comparisons:
         """Column-to-column equalities a join condition states.
 
@@ -2804,14 +2845,23 @@ class OBQCValidator:
         Args:
             condition: The ON condition.
             alias_map: The scope's alias -> table name map.
+            owner: The name or alias an unqualified column is read through
+                (:meth:`_sole_owner`); without it such a column compares
+                nothing.
 
         Returns:
             Each equality as a pair of lower-cased (table, column).
         """
         scope = condition.find_ancestor(exp.Select)
 
+        def qualifier(column: exp.Column) -> str:
+            if column.table:
+                return column.table
+            return (owner(column.name) if owner is not None else None) or ""
+
         def column_ref(column: exp.Column) -> tuple[str, str]:
-            table = alias_map.get(column.table.lower(), column.table)
+            name = qualifier(column)
+            table = alias_map.get(name.lower(), name)
             return table.lower(), column.name.lower()
 
         def holds_for_every_row(eq: exp.Expr) -> bool:
@@ -2837,7 +2887,7 @@ class OBQCValidator:
             left, right = eq.this.unnest(), eq.expression.unnest()
             if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
                 continue
-            if not (left.table and right.table):
+            if not (qualifier(left) and qualifier(right)):
                 continue
             comparisons.add(frozenset({column_ref(left), column_ref(right)}))
         return frozenset(comparisons)
