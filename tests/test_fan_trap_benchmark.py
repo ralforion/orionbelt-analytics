@@ -133,13 +133,13 @@ def test_a_check_of_names_lets_every_wrong_number_through(
 
 def test_the_numbers_the_documentation_quotes(outcome: dict[str, Any]) -> None:
     firm = {
-        "wrong": {"blocked": 17, "warned": 2, "passed": 2},
+        "wrong": {"blocked": 17, "warned": 4, "passed": 0},
         "right": {"blocked": 1, "warned": 0, "passed": 24},
     }
     assert outcome["summary"]["declared"] == firm
     assert outcome["summary"]["inferred + checked"] == firm
     assert outcome["summary"]["inferred"] == {
-        "wrong": {"blocked": 0, "warned": 19, "passed": 2},
+        "wrong": {"blocked": 0, "warned": 21, "passed": 0},
         "right": {"blocked": 0, "warned": 1, "passed": 24},
     }
     assert outcome["verdicts"] == {"confirmed": 9}
@@ -149,10 +149,7 @@ def test_the_misses_and_the_false_alarm_are_the_documented_ones(
     outcome: dict[str, Any],
 ) -> None:
     for scenario in ("declared", "inferred", "inferred + checked"):
-        assert _ids(outcome, "wrong", scenario, "passed") == {
-            "orders-with-books-count-star",
-            "paid-orders-count-star",
-        }, scenario
+        assert _ids(outcome, "wrong", scenario, "passed") == set(), scenario
     assert _ids(outcome, "right", "declared", "blocked") == {
         "order-value-and-shipping-per-customer"
     }
@@ -167,10 +164,46 @@ def test_distinct_values_added_up_across_a_fan_out_are_warned(
     warns, even on a declared key.
     """
     for scenario in ("declared", "inferred + checked"):
-        assert _ids(outcome, "wrong", scenario, "warned") == {
+        assert {
             "sum-distinct-total-per-customer",
             "avg-distinct-order-per-customer",
-        }, scenario
+        } <= _ids(outcome, "wrong", scenario, "warned"), scenario
+
+
+def test_a_count_of_rows_a_join_repeats_is_warned(outcome: dict[str, Any]) -> None:
+    """COUNT(*) of orders through their items or payments counts those.
+
+    Lines per category through COUNT(*) counts lines, which it is meant to.
+    """
+    by_id = {c["id"]: c for c in outcome["cases"]}
+    for scenario in ("declared", "inferred", "inferred + checked"):
+        for wrong in ("orders-with-books-count-star", "paid-orders-count-star"):
+            assert by_id[wrong]["outcome"][scenario] == "warned", (wrong, scenario)
+        assert by_id["items-per-category-count-star"]["outcome"][scenario] == "passed"
+
+
+@pytest.fixture(scope="module")
+def declared(bench: ModuleType, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """OBQC with the declared scenario's ontology, for queries of no case."""
+    tmp = tmp_path_factory.mktemp("declared")
+    with bench._defaults(tmp / "home"):
+        path = tmp / "shop.duckdb"
+        bench.create_database(path, bench.generate_data(), declared=True)
+        return bench.obqc(bench.ontology(path))
+
+
+def test_a_count_of_a_join_narrowed_to_one_row_per_key_passes(
+    bench: ModuleType, declared: Any
+) -> None:
+    """The latest line of each order: COUNT(*) counts each order once."""
+    sql = (
+        "SELECT COUNT(*) FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "AND i.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)"
+    )
+    assert bench.judge(declared, sql)[0] == bench.PASSED
+    # Without the subquery, each order is counted once per line.
+    plain = "SELECT COUNT(*) FROM orders o JOIN order_items i ON i.order_id = o.id"
+    assert bench.judge(declared, plain)[0] == bench.WARNED
 
 
 def test_a_join_narrowed_to_one_row_per_key_passes(outcome: dict[str, Any]) -> None:

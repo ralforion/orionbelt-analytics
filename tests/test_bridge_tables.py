@@ -1930,3 +1930,150 @@ def test_an_unqualified_table_on_another_search_path_proves_nothing(
         "ON i.order_id = o.id WHERE i.id = 1"
     )
     assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+# --- COUNT(*) across a fan-out -----------------------------------------------------
+
+USERS = _table("users", ["id"])
+ADDRESSES = _table("addresses", ["id", "user_id", "zip"], fks=[_fk("user_id", "users")])
+# An order belongs to a user and ships to one address -- a key to addresses
+# that a join by the user's addresses does not use.
+SHOP = [
+    USERS,
+    ADDRESSES,
+    _table(
+        "orders",
+        ["id", "user_id", "shipping_address_id", "zip", "total"],
+        fks=[_fk("user_id", "users"), _fk("shipping_address_id", "addresses")],
+    ),
+    ITEMS,
+    # Lines without a key of their own: "id" in a join to them is the order's.
+    _table(
+        "order_lines",
+        ["order_id", "qty", "ref"],
+        pk=[],
+        fks=[_fk("order_id", "orders")],
+    ),
+    # Related to nothing, with a column of the same name as the lines' ref.
+    _table("audits", ["id", "ref"]),
+]
+
+
+@pytest.fixture(scope="module")
+def shop() -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(SHOP).graph, "http://example.com/ontology/")
+    return validator
+
+
+def _row_counts(validator: OBQCValidator, sql: str) -> list[str]:
+    result = validator.validate(sql, dialect="duckdb")
+    return [
+        f["fan_out_table"]
+        for f in result.fan_trap_findings
+        if f["kind"] == "row_count_across_fan_out"
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id AND o.total > 0",
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id WHERE o.total > 0",
+        # Compared by another column than the key orders has to addresses.
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id AND a.zip = o.zip",
+        "SELECT COUNT(*) FROM orders o, users u, addresses a "
+        "WHERE u.id = o.user_id AND a.user_id = u.id AND o.total > 0",
+    ],
+)
+def test_a_key_the_join_does_not_compare_makes_no_lookup(
+    shop: OBQCValidator, sql: str
+) -> None:
+    """An order counted once per address of its user, whatever else is named.
+
+    The key orders has to addresses made the join to addresses look like a
+    lookup as soon as its condition named orders at all.
+    """
+    assert _row_counts(shop, sql) == ["addresses"]
+
+
+def test_the_key_the_join_compares_makes_a_lookup(shop: OBQCValidator) -> None:
+    for sql in (
+        "SELECT COUNT(*) FROM orders o "
+        "JOIN addresses a ON a.id = o.shipping_address_id AND o.total > 0",
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.id = o.shipping_address_id",
+    ):
+        assert _row_counts(shop, sql) == [], sql
+
+
+def test_a_cte_does_not_hide_the_table_it_is_named_after(shop: OBQCValidator) -> None:
+    """main.orders is counted across its lines, beside a CTE called orders."""
+    cte = "WITH orders AS (SELECT id FROM main.orders WHERE total > 0) "
+    joins = (
+        "SELECT COUNT(*) FROM main.orders o "
+        "JOIN order_items i ON i.order_id = o.id JOIN {} c ON c.id = o.id"
+    )
+    assert _row_counts(shop, cte + joins.format("orders")) == ["order_items"]
+    # The same query with the CTE renamed.
+    renamed = cte.replace("WITH orders", "WITH big")
+    assert _row_counts(shop, renamed + joins.format("big")) == ["order_items"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["l.order_id = o.id", "order_id = o.id", "o.id = order_id", "order_id = id"],
+)
+def test_an_unqualified_join_column_is_read_as_its_one_table(
+    shop: OBQCValidator, condition: str
+) -> None:
+    """``order_id`` is the lines' column, the only table in scope that has it.
+
+    Three lines of two orders were counted as three orders without a word
+    unless every column of the join was qualified.
+    """
+    alias = "" if condition == "order_id = id" else " o"
+    lines = "" if condition == "order_id = id" else " l"
+    sql = f"SELECT COUNT(*) FROM orders{alias} JOIN order_lines{lines} ON {condition}"
+    assert _row_counts(shop, sql) == ["order_lines"]
+
+
+def test_an_unqualified_key_makes_a_lookup(shop: OBQCValidator) -> None:
+    """Each line through its order to every address of the order's user."""
+    sql = (
+        "SELECT COUNT(*) FROM order_lines l JOIN orders o ON o.id = order_id "
+        "JOIN users u ON u.id = o.user_id JOIN addresses a ON a.user_id = u.id"
+    )
+    assert _row_counts(shop, sql) == ["addresses"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # users is joined later: the first ON reads orders.id alone.
+        "SELECT COUNT(*) FROM orders o JOIN order_lines l ON order_id = id "
+        "JOIN users u ON u.id = o.user_id",
+        # A SEMI join only tests for audits: its columns are not read after.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN audits x ON x.ref = o.id "
+        "JOIN order_lines l ON ref = o.id",
+    ],
+)
+def test_an_unqualified_column_is_read_among_the_relations_its_join_sees(
+    shop: OBQCValidator, sql: str
+) -> None:
+    assert _row_counts(shop, sql) == ["order_lines"]
+
+
+@pytest.mark.parametrize("condition", ["order_id = o.id", "x.order_id = o.id"])
+def test_an_alias_a_semi_join_used_can_be_taken_again(
+    shop: OBQCValidator, condition: str
+) -> None:
+    """After a SEMI join its alias is free: x is the order lines here."""
+    sql = (
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        f"JOIN order_items x ON {condition}"
+    )
+    assert _row_counts(shop, sql) == ["order_items"]
