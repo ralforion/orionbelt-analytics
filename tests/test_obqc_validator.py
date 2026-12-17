@@ -1657,15 +1657,60 @@ class TestSingleFanOutMeasure(unittest.TestCase):
 
         self.assertFalse(result.fan_trap_risk, [i.message for i in result.issues])
 
-    def test_count_star_is_not_attributed_to_any_table(self):
-        """Counting the joined rows is usually the intent, so it is left alone."""
+    def test_count_star_across_a_fan_out_is_warned_not_blocked(self):
+        """COUNT(*) from orders across their lines counts lines.
+
+        That is the intent as often as not -- lines per order -- so it warns
+        and says what is counted, and never blocks.
+        """
         result = self.validator.validate(
             "SELECT orders.id, COUNT(*) "
             "FROM orders JOIN order_items ON order_items.order_id = orders.id "
             "GROUP BY orders.id"
         )
 
-        self.assertFalse(result.fan_trap_risk, [i.message for i in result.issues])
+        self.assertTrue(result.is_valid)
+        self.assertEqual(
+            [f["kind"] for f in result.fan_trap_findings], ["row_count_across_fan_out"]
+        )
+        (issue,) = [
+            i for i in result.issues if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
+        ]
+        self.assertEqual(issue.severity, OBQCSeverity.WARNING)
+        self.assertIn("one per order_items row, not one per orders row", issue.message)
+        self.assertFalse(result.to_dict()["obqc_fan_trap"]["blocking"])
+
+    def test_count_star_at_its_own_grain_is_left_alone(self):
+        """From the lines to their order and its customer: lookups only."""
+        for sql in (
+            "SELECT orders.user_id, COUNT(*) FROM order_items "
+            "JOIN orders ON orders.id = order_items.order_id GROUP BY orders.user_id",
+            "SELECT COUNT(1) FROM order_items "
+            "JOIN orders ON orders.id = order_items.order_id",
+            # A window counts no group.
+            "SELECT orders.id, COUNT(*) OVER () "
+            "FROM orders JOIN order_items ON order_items.order_id = orders.id",
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(sql)
+                self.assertEqual([f["kind"] for f in result.fan_trap_findings], [], sql)
+
+    def test_count_star_is_repeated_through_a_lookup_too(self):
+        """Lines to their order, and the order to its shipments.
+
+        Each line is counted once per shipment of its order, though no join
+        from the lines themselves repeats anything.
+        """
+        result = self.validator.validate(
+            "SELECT COUNT(*) FROM order_items i "
+            "JOIN orders o ON o.id = i.order_id "
+            "JOIN shipments s ON s.order_id = o.id"
+        )
+
+        self.assertTrue(result.is_valid)
+        self.assertIn(
+            "row_count_across_fan_out", [f["kind"] for f in result.fan_trap_findings]
+        )
 
     def test_min_and_max_survive_duplication(self):
         result = self.validator.validate(
@@ -1805,7 +1850,6 @@ class TestSingleFanOutMeasure(unittest.TestCase):
             "COUNT(*) FILTER (WHERE i.quantity > 1)",
             # Naming both sides counts child rows too.
             "SUM(CASE WHEN o.total > 100 AND i.quantity > 1 THEN 1 ELSE 0 END)",
-            "COUNT(*)",
         ):
             with self.subTest(aggregate=aggregate):
                 result = self.validator.validate(

@@ -179,6 +179,7 @@ KIND_DISJOINT_FACTS = "disjoint_facts"
 KIND_MULTIPLE_FAN_OUT_JOINS = "multiple_fan_out_joins"
 KIND_CONDITIONAL_ROW_COUNT = "conditional_row_count"
 KIND_DISTINCT_MEASURE = "distinct_measure_across_fan_out"
+KIND_ROW_COUNT = "row_count_across_fan_out"
 
 #: Appended to a fan-trap suggestion whose finding carries a sketch.
 SKETCH_NOTE = (
@@ -192,11 +193,14 @@ FAN_TRAP_KINDS = (
     KIND_MULTIPLE_FAN_OUT_JOINS,
     KIND_CONDITIONAL_ROW_COUNT,
     KIND_DISTINCT_MEASURE,
+    KIND_ROW_COUNT,
 )
 
 # Kinds that are reported without blocking, whatever the policy: the same SQL
 # is right for one question and wrong for another.
-WARNING_ONLY_KINDS = frozenset({KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE})
+WARNING_ONLY_KINDS = frozenset(
+    {KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE, KIND_ROW_COUNT}
+)
 
 # The XSD types of a column, by the kind of value src.group_grain compares:
 # exact numbers apart from approximate ones, which round distinct keys alike.
@@ -2366,6 +2370,8 @@ class OBQCValidator:
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
             counted_tables = self._counted_tables(select, alias_map)
+            # The FROM table an unconditional COUNT(*) of this SELECT counts.
+            row_counted = self._row_counted_table(select, cte_refs)
             # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
             # row changes those, but equal values of two rows count once.
             distinct_tables = (
@@ -2415,6 +2421,7 @@ class OBQCValidator:
                     "measure_tables": measure_tables,
                     "counted_tables": counted_tables,
                     "distinct_measure_tables": distinct_tables,
+                    "row_counted": row_counted,
                     "kept_once": grain_kept,
                     # LEFT, RIGHT, FULL, or "" for an inner join. "type" holds
                     # the join's kind, which sqlglot leaves empty for a LEFT
@@ -3132,6 +3139,32 @@ class OBQCValidator:
         if found:
             found -= self._one_row_per_group(select, cte_refs, dialect)
         return found
+
+    def _row_counted_table(self, select: exp.Select, cte_refs: set[int]) -> str | None:
+        """The table a plain ``COUNT(*)`` of *select* is taken to count.
+
+        Its FROM table, when that is a table of the schema and the SELECT
+        counts its rows unconditionally -- ``COUNT(*)`` or ``COUNT(1)``, not
+        windowed, with no FILTER (a conditional count has its own rule).
+        None otherwise.
+        """
+        counts = False
+        for agg in self._own_aggregates(select):
+            if not isinstance(agg, exp.Count) or agg.find_ancestor(exp.Window):
+                continue
+            if isinstance(agg.parent, exp.Filter):
+                continue
+            if isinstance(agg.this, (exp.Star, exp.Literal)):
+                counts = True
+        if not counts:
+            return None
+        from_ = select.args.get("from_") or select.args.get("from")
+        node = from_.this if from_ is not None else None
+        if not isinstance(node, exp.Table) or not node.name:
+            return None
+        if self._is_cte_reference(node, cte_refs):
+            return None
+        return node.name.lower()
 
     def _group_tables(
         self, select: exp.Select, alias_map: dict[str, str]
@@ -5562,6 +5595,96 @@ class OBQCValidator:
                 )
             )
 
+    def _flag_row_counts(self, result: OBQCResult) -> None:
+        """Rule: COUNT(*) over a table whose rows a join repeats (WARNING).
+
+        ``SELECT o.customer_id, COUNT(*) FROM orders o JOIN order_items oi
+        ON oi.order_id = o.id ... GROUP BY 1`` counts order lines, not
+        orders. COUNT(*) counts its FROM table's rows only where every other
+        table is a lookup reached from it by many-to-one joins; a join on the
+        way that repeats rows -- orders to their lines, or order lines to
+        their order's payments -- makes it count the joined rows. That is the
+        intent as often as not (orders per customer), so it warns and never
+        blocks, and says what the count counts.
+
+        Args:
+            result: Result carrying the extracted joins.
+        """
+        by_scope: dict[Any, list[dict[str, Any]]] = {}
+        for join_info in result.parsed_joins:
+            if join_info.get("row_counted"):
+                by_scope.setdefault(join_info.get("scope_id"), []).append(join_info)
+        reported: set[tuple[str, str]] = set()
+        for joins in by_scope.values():
+            counted = joins[0]["row_counted"]
+            edges = [
+                (anchor.lower(), joined, join_info)
+                for join_info in joins
+                if (joined := (join_info.get("table") or "").lower())
+                for anchor in join_info.get("on_tables", [])
+                if anchor.lower() != joined
+            ]
+            # The tables at the counted table's grain: it, and its lookups.
+            grain = {counted}
+            changed = True
+            while changed:
+                changed = False
+                for a, b, join_info in edges:
+                    for here, there in ((a, b), (b, a)):
+                        if here not in grain or there in grain:
+                            continue
+                        comparisons = join_info.get("on_comparisons", frozenset())
+                        repeats = self._fan_out_relationship(there, here, comparisons)
+                        related = self._join_relationships(here, there, comparisons)
+                        if repeats is None and related:
+                            grain.add(there)
+                            changed = True
+            for a, b, join_info in edges:
+                for here, there in ((a, b), (b, a)):
+                    if here not in grain or there in grain:
+                        continue
+                    comparisons = join_info.get("on_comparisons", frozenset())
+                    rel = self._fan_out_relationship(there, here, comparisons)
+                    if rel is None or (counted, there) in reported:
+                        continue
+                    reported.add((counted, there))
+                    finding = {
+                        "kind": KIND_ROW_COUNT,
+                        "measure_table": counted,
+                        "fan_out_table": there,
+                        "tables": sorted({counted, there}),
+                        "relationship": self._describe(rel),
+                        "assumed": rel.assumed,
+                    }
+                    result.fan_trap_risk = True
+                    result.fan_trap_findings.append(finding)
+                    inferred = (
+                        f" This rests on {finding['relationship']}, inferred from "
+                        "column names and not checked on the data."
+                        if rel.assumed
+                        else ""
+                    )
+                    result.issues.append(
+                        OBQCIssue(
+                            issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
+                            severity=OBQCSeverity.WARNING,
+                            message=(
+                                f"COUNT(*) over '{counted}' counts the rows the join "
+                                f"to '{there}' makes, which the ontology puts on the "
+                                f"many side of '{here}': one per {there} row, not "
+                                f"one per {counted} row. Correct if {there} rows are "
+                                "what you mean to count, inflated if not." + inferred
+                            ),
+                            location="Query structure",
+                            suggestion=(
+                                f"To count {counted} rows, use COUNT(DISTINCT "
+                                f"{counted}.<key>), or filter with EXISTS instead of "
+                                f"joining {there}."
+                            ),
+                            related_entities=sorted({counted, there}),
+                        )
+                    )
+
     #: Said of a fan-trap found once a CTE or derived table is written in.
     INLINED_NOTE = (
         " The join is inside a CTE or derived table, and the query reading it "
@@ -5943,6 +6066,8 @@ class OBQCValidator:
                     related_entities=sorted({counted, fanning}),
                 )
             )
+
+        self._flag_row_counts(result)
 
         # Each scope is judged on its own evidence: a SELECT blocks when at
         # least two of its fan-outs are not mere guesses. The one reported is

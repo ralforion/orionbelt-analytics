@@ -1026,7 +1026,9 @@ async def execute_sql_query(
     END) over a join that repeats what it counts) is reported as a warning,
     because the same shape is a correct star-join idiom, and so is a
     `distinct_measure_across_fan_out` (SUM or AVG of DISTINCT values across
-    such a join: DISTINCT drops equal values, not repeated rows). A finding may carry
+    such a join: DISTINCT drops equal values, not repeated rows), and a
+    `row_count_across_fan_out` (COUNT(*) over the rows such a join repeats,
+    which counts the joined rows). A finding may carry
     `example`: a sketch of the query to write instead -- one leg per fact
     combined by UNION ALL, or an EXISTS semi-join -- with the query's tables
     and join columns and `<...>` placeholders. Adapt it to the question; it

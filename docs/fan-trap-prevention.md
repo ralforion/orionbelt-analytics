@@ -92,7 +92,7 @@ for measure_table, other in ((anchor, join_table), (join_table, anchor)):
 
 Both ends of every join are checked, so `FROM order_items JOIN orders` summing `orders.total` is caught exactly like `FROM orders JOIN order_items`, and the comma form (`FROM orders o, order_items i WHERE i.order_id = o.id`) is judged the same as the `ON` spelling.
 
-Only the columns producing an aggregate's value count as measures, so `SUM(CASE WHEN orders.total > 100 THEN order_items.quantity ELSE 0 END)` measures `order_items` and merely filters on `orders`. A measure taken from the many side is left alone, as are aggregates duplication cannot change: `MIN`, `MAX` and `COUNT(DISTINCT ...)` are exempt from all five rules. `SUM` and `AVG` of `DISTINCT` values are warned about instead: `DISTINCT` drops equal values, not repeated rows. `COUNT(*)` never triggers the measure rule, since it names no table, but it still counts rows -- across two fan-out joins that is the product of the two children, so the weaker rules below still apply to it.
+Only the columns producing an aggregate's value count as measures, so `SUM(CASE WHEN orders.total > 100 THEN order_items.quantity ELSE 0 END)` measures `order_items` and merely filters on `orders`. A measure taken from the many side is left alone, as are aggregates duplication cannot change: `MIN`, `MAX` and `COUNT(DISTINCT ...)` are exempt from all six rules. `SUM` and `AVG` of `DISTINCT` values are warned about instead: `DISTINCT` drops equal values, not repeated rows. `COUNT(*)` never triggers the measure rule, since it names no table, but it still counts rows: across a join that repeats its `FROM` table's rows it counts the joined rows, which is warned about, and across two fan-out joins it is the product of the two children, so the weaker rules below apply to it too.
 
 Two weaker findings follow: sibling facts the ontology declares `owl:disjointWith`, and the older heuristic of two or more one-to-many joins in one aggregating `SELECT`.
 
@@ -347,9 +347,9 @@ Even with automatic detection, verify your results:
 | Check | Wrong answers blocked | warned | let through | Right answers let through | warned | blocked |
 |---|---|---|---|---|---|---|
 | Names only (no ontology) | 0 | 0 | 21 | 25 | 0 | 0 |
-| OBQC, keys declared by the database | 17 | 2 | 2 | 24 | 0 | 1 |
-| OBQC, keys inferred from names | 0 | 19 | 2 | 24 | 1 | 0 |
-| OBQC, inferred keys checked on the data | 17 | 2 | 2 | 24 | 0 | 1 |
+| OBQC, keys declared by the database | 17 | 4 | 0 | 24 | 0 | 1 |
+| OBQC, keys inferred from names | 0 | 21 | 0 | 24 | 1 | 0 |
+| OBQC, inferred keys checked on the data | 17 | 4 | 0 | 24 | 0 | 1 |
 
 - **Names only** is what a SQL check without an ontology can do: every table and column exists, so every wrong total passes.
 - **Inferred** keys are only guesses, so a fan-trap resting on one is a warning the model sees, not a refusal. Checked on the data (`validate_relationship`, or `AUTO_VALIDATE_RELATIONSHIPS=true`), all nine are confirmed and count like declared keys.
@@ -358,12 +358,12 @@ Even with automatic detection, verify your results:
 - **Hidden in `HAVING`, grouped by the order's own key, or inside a derived table**, an order total repeated per item or payment is blocked like any other.
 - **A join narrowed to one row per key** -- the latest payment of each order by a correlated `MAX`, or one order line by its key -- repeats nothing, and passes.
 - **`SUM` and `AVG` of `DISTINCT` totals** across order items are warned about (9% and 14% off): `DISTINCT` drops a second order of the same value. The same SQL is right when the distinct values are the question, so it warns rather than blocks.
+- **`COUNT(*)` of orders per customer** through their items, or through their payments (200% off each), counts items or payments, and is warned about: counting joined rows is as often what `COUNT(*)` is for, so it warns rather than blocks and says what it counts. Lines per product category through `COUNT(*)` count lines, as meant, and pass; `COUNT(o.id)` in the same query is blocked.
 - **Sketches of the fix**: 15 of the 17 blocked wrong answers carry one ([OBQC](obqc.md#sketches-of-the-fix)), 5 with one leg per fact and 10 with a semi-join. The other two have no shape that keeps their question: credits listed by a student's name across a bridge, which gets the bridge advice alone, and the leg that joins payments back to the items. The benchmark records each case's sketch shape; it does not fill them in, since that takes a model.
 
-What OBQC misses, and the one right answer it refuses:
+No wrong answer passes without a word. The one right answer OBQC refuses:
 
-- `COUNT(*)` of orders per customer through their items, or through their payments (200% off each): it counts items or payments. OBQC leaves `COUNT(*)` alone, since counting joined rows is usually what it is for -- lines per product category through `COUNT(*)` is right; `COUNT(o.id)` in the same query is blocked.
-- Order value and shipping cost per customer, through shipments: blocked, though right on this data, which has one shipment per order. The schema allows several, and the first order shipped in two parcels would double its value. OBQC judges the keys, not today's rows.
+- Order value and shipping cost per customer, through shipments: blocked, though right on this data, which has one shipment per order. The schema allows several, and the first order shipped in two parcels would double its value. OBQC judges the keys, not today's rows, and returns the composite-fact-layer sketch -- one leg per fact, combined with `UNION ALL` -- which stays right however many parcels an order gets.
 
 ```bash
 uv run python scripts/bench_fan_traps.py               # summary and every case

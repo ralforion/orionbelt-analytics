@@ -15,12 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without blocking, since the distinct values can be the question. A
   table's key, and a table of which each group holds one row, are left
   alone.
+- **OBQC warns when `COUNT(*)` counts rows a join repeats.** `COUNT(*)` of
+  orders per customer through their items counts items. A new finding,
+  `row_count_across_fan_out`, says which rows are counted whenever a join
+  repeats the `FROM` table's rows, directly or past a lookup; it never
+  blocks, since counting the joined rows is as often the point (orders per
+  customer through `customers JOIN orders`). `COUNT(*)` from a table to its
+  lookups is left alone.
 - **The fan-trap benchmark has 46 cases, up from 38**: a total hidden in
   `HAVING`, grouped by the order's own key, or inside a derived table; joins
   narrowed to one row per key; a `DISTINCT` average; and two `COUNT(*)`
   queries, one wrong and one right. With declared keys OBQC blocks 17 of the
-  21 wrong answers, warns on 2 and lets 2 through (both `COUNT(*)`), and
-  passes 24 of the 25 right ones.
+  21 wrong answers and warns on the other 4 (two `DISTINCT` totals, two
+  `COUNT(*)`), and passes 24 of the 25 right ones.
 - **Live database tests.** `tests/live/` runs the server's path through a
   real database -- connect, list, read keys, sample, run, refuse a write,
   build the ontology, and have OBQC stop a fan-trap -- for the databases
