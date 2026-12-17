@@ -22,6 +22,7 @@ import pytest
 import sqlglot
 from fastmcp import Client
 from rdflib import Literal
+from rdflib.namespace import RDFS
 
 import src.main as main_module
 import src.server_state as state_module
@@ -1594,3 +1595,42 @@ def test_signed_and_unsigned_128_bit_keys_meet_as_doubles(
     validator = OBQCValidator()
     validator.load_ontology(generator.graph, "http://example.com/ontology/")
     assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_duckdb_discovery_renames_only_the_128_bit_integers(tmp_path: Path) -> None:
+    """Other DuckDB names read to the ontology's type rules as other things.
+
+    STRUCT and MAP as composite columns whose extracted numbers could not be
+    summed, arrays as additive numbers, UTINYINT as xsd:byte, too narrow
+    for 255. Those keep the names reflection gives them.
+    """
+    import duckdb
+    from rdflib.namespace import XSD
+
+    path = str(tmp_path / "readings.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE readings (id INTEGER PRIMARY KEY, quantity STRUCT(n INTEGER), "
+        "metrics MAP(VARCHAR, INTEGER), counts INTEGER[], pair DOUBLE[2], "
+        "small UTINYINT, big HUGEINT)"
+    )
+    con.close()
+    generator = _duckdb_ontology(path)
+    graph, oba = generator.graph, generator.oba_ns
+
+    def column(name: str) -> Any:
+        (subject,) = graph.subjects(oba.columnName, Literal(name))
+        return subject
+
+    assert str(graph.value(column("big"), oba.sqlDataType)) == "HUGEINT"
+    for array in ("counts", "pair"):
+        assert str(graph.value(column(array), oba.measureType)) != "additive", array
+    assert graph.value(column("small"), RDFS.range) != XSD.byte
+
+    validator = OBQCValidator()
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    for sql in (
+        "SELECT SUM(struct_extract(quantity, 'n')) FROM readings",
+        "SELECT SUM(metrics['units']) FROM readings",
+    ):
+        assert validator.validate(sql, dialect="duckdb").is_valid, sql

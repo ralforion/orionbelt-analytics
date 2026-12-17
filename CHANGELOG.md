@@ -54,10 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schema such as `space.folder` as one name. They now count with `CASE WHEN`
   in every dialect, and split a Dremio schema into its path as the Dremio
   driver does. Found by the new live tests.
-- **DuckDB columns carry DuckDB's own type names.** Schema discovery
-  reported `HUGEINT`, `UHUGEINT` and `UBIGINT` columns as `INTEGER`, the
-  type duckdb_engine falls back to; they now read as DuckDB names them,
-  from `duckdb_columns()`, in `discover_schema`, the ontology and OBQC.
+- **DuckDB `HUGEINT` and `UHUGEINT` columns keep their names.** Schema
+  discovery reported them as `INTEGER`, the type duckdb_engine falls back
+  to, though they do not compare like one: DuckDB meets a `HUGEINT` and a
+  `UHUGEINT` as a `DOUBLE`. They now read as DuckDB names them, from
+  `duckdb_columns()`, in `discover_schema`, the ontology and OBQC.
 - **Databricks lists the tables of a Unity Catalog schema.** The listing
   asked `information_schema.tables` for `BASE TABLE`, a type Unity Catalog
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so

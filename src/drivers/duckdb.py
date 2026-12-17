@@ -468,14 +468,20 @@ class DuckDBDriver(DatabaseDriver):
             return {}
         return {str(row[0]): [str(c) for c in row[1] or []] for row in rows}
 
-    def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
-        """Each column's type in *schema*, by (table, column), as DuckDB names it.
+    #: Types duckdb_engine reflects as INTEGER that do not compare like one: a
+    #: HUGEINT and a UHUGEINT meet as DOUBLE, which merges distinct keys, so
+    #: OBQC must tell them apart. Only these are renamed: every other type
+    #: keeps its reflected name, which the ontology's type rules expect
+    #: (DuckDB's own names for STRUCT, MAP, arrays and the small unsigned
+    #: integers would read to them as other things).
+    _NATIVE_ONLY = frozenset({"HUGEINT", "UHUGEINT"})
 
-        duckdb_engine reflects a type it has no SQLAlchemy class for as
-        INTEGER -- HUGEINT, UHUGEINT and UBIGINT among them -- though they do
-        not compare alike: a HUGEINT and a UHUGEINT meet as DOUBLE, which
-        merges distinct keys. The current database's only, as reflection
-        reads. Empty when the catalog cannot be read.
+    def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
+        """The columns of *schema* of a type in :attr:`_NATIVE_ONLY`, by
+        (table, column), with DuckDB's name for it.
+
+        The current database's only, as reflection reads. Empty when the
+        catalog cannot be read.
         """
         if self.engine is None:
             return {}
@@ -493,13 +499,19 @@ class DuckDBDriver(DatabaseDriver):
         except SQLAlchemyError as e:
             logger.debug(f"DuckDB column types of {schema} unavailable: {e}")
             return {}
-        return {(str(row[0]), str(row[1])): str(row[2]) for row in rows}
+        return {
+            (str(row[0]), str(row[1])): str(row[2])
+            for row in rows
+            if str(row[2]).upper() in self._NATIVE_ONLY
+        }
 
     def _with_native_types(
         self, tables: dict[str, TableInfo], schema: str
     ) -> dict[str, TableInfo]:
-        """*tables*, each column typed as DuckDB names its type."""
+        """*tables*, with HUGEINT and UHUGEINT columns named as DuckDB names them."""
         native = self._native_types(schema)
+        if not native:
+            return tables
         for info in tables.values():
             info.columns = [
                 replace(c, data_type=native.get((info.name, c.name), c.data_type))
