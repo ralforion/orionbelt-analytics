@@ -384,17 +384,19 @@ GROUP BY o.customer_id;
 
 This one is **reported without blocking** too, because the distinct values can be the question. A table's key is left alone, since its values are its rows, and so is a table of which each group holds one row -- grouped by its key, or fixed by a constant -- where `DISTINCT` changes nothing. `COUNT(DISTINCT …)` counts values, which is what it says.
 
-**6. `COUNT(*)` over rows a join repeats (WARNING, never blocks).** A plain `COUNT(*)` (or `COUNT(1)`) counts its `FROM` table's rows only where every other table is a lookup reached from it by many-to-one joins. A join on the way that repeats rows makes it count the joined rows instead:
+**6. `COUNT(*)` over rows a join repeats (WARNING, never blocks).** A plain `COUNT(*)` (or `COUNT(1)`) counts its `FROM` table's rows only where every other table is a lookup reached from it by many-to-one joins. A join on the way that repeats rows makes it count the joined rows instead, each `FROM` row once per matching row:
 
 ```sql
--- WARNING: COUNT(*) over 'orders' counts the rows the join to 'order_items' makes ...
--- one per order_items row, not one per orders row.
+-- WARNING: COUNT(*) counts the rows the joins make, not orders rows: the join to
+-- 'order_items' ... repeats each orders row once per matching order_items row.
 SELECT o.customer_id, COUNT(*)
 FROM orders o JOIN order_items oi ON oi.order_id = o.id
 GROUP BY o.customer_id;
 ```
 
-The repeat may sit further along: from order lines to their order is a lookup, but from the order on to its shipments repeats each line once per shipment. This one is **reported without blocking** as well, because counting the joined rows is as often the point -- orders per customer is exactly `customers JOIN orders` with `COUNT(*)` -- and the warning says which rows are counted. `COUNT(*)` from a table to its lookups (order lines per product category) is not reported, nor a windowed `COUNT(*) OVER (...)`; a conditional count is rule 4. A table that joins itself is not followed.
+The repeat may sit further along: from order lines to their order is a lookup, but from the order on to its shipments repeats each line once per shipment of its order -- two lines and three shipments make six rows. The warning says how often a row is counted: across a `LEFT JOIN` an order with no line is counted once all the same, across a `RIGHT JOIN` each line with no order adds a row, and a second join that repeats rows multiplies the first, so each order is counted once per combination of its lines and shipments. This one is **reported without blocking** as well, because counting the joined rows is as often the point -- orders per customer is exactly `customers JOIN orders` with `COUNT(*)`.
+
+Not reported: `COUNT(*)` from a table to its lookups (order lines per product category); a table the grouping keeps once, such as a join pinned to one row per key (the latest line of each order, as under rule 1); a join that repeats no row -- `SEMI` and `ANTI` keep a row or drop it, `ASOF`, `POSITIONAL` and ClickHouse's `ANY` match one row at most; and `COUNT(*) OVER (...)`, which counts no group. A grouped `COUNT(*)` that a window reads -- `RANK() OVER (ORDER BY COUNT(*) DESC)` -- counts the group's rows and is judged like any other. A conditional count is rule 4. A CTE is not taken for the table it is named after, and a CTE or derived table is not followed: `COUNT(*)` is taken to count the `FROM` table the query wrote, and writing a relation in, as the other rules do (above), may move another table there. A table that joins itself is not followed either.
 
 Fan-out is judged per join, against the table that join's `ON` condition attaches to -- not by asking whether a table sits on the many side of some relationship elsewhere in the schema. Walking a chain of many-to-one lookups (`sales` -> `clients` -> `countries`) duplicates nothing and is not flagged, however many foreign keys those dimensions carry.
 

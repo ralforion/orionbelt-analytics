@@ -1677,7 +1677,10 @@ class TestSingleFanOutMeasure(unittest.TestCase):
             i for i in result.issues if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
         ]
         self.assertEqual(issue.severity, OBQCSeverity.WARNING)
-        self.assertIn("one per order_items row, not one per orders row", issue.message)
+        self.assertIn(
+            "repeats each orders row once per matching order_items row.", issue.message
+        )
+        self.assertIn("filter with EXISTS", issue.suggestion)
         self.assertFalse(result.to_dict()["obqc_fan_trap"]["blocking"])
 
     def test_count_star_at_its_own_grain_is_left_alone(self):
@@ -1711,6 +1714,140 @@ class TestSingleFanOutMeasure(unittest.TestCase):
         self.assertIn(
             "row_count_across_fan_out", [f["kind"] for f in result.fan_trap_findings]
         )
+        # Two lines and three shipments of their order make six rows: each
+        # line three times, not one row per shipment.
+        (message,) = self._row_count_messages(result)
+        self.assertIn(
+            "repeats each order_items row once per shipments row of its orders row",
+            message,
+        )
+
+    def _row_count_messages(self, result):
+        kinds = [f["kind"] for f in result.fan_trap_findings]
+        return [
+            issue.message
+            for issue, kind in zip(
+                [
+                    i
+                    for i in result.issues
+                    if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
+                    and i.severity != OBQCSeverity.INFO
+                ],
+                kinds,
+                strict=True,
+            )
+            if kind == "row_count_across_fan_out"
+        ]
+
+    def test_count_star_says_what_an_outer_join_adds(self):
+        """An order with no line is counted once; a line with no order adds one."""
+        left = self.validator.validate(
+            "SELECT orders.user_id, COUNT(*) FROM orders "
+            "LEFT JOIN order_items ON order_items.order_id = orders.id "
+            "GROUP BY orders.user_id"
+        )
+        (message,) = self._row_count_messages(left)
+        self.assertIn(
+            "once per matching order_items row, or once if none matches.", message
+        )
+        # EXISTS would drop the orders the LEFT JOIN keeps.
+        (issue,) = [
+            i for i in left.issues if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
+        ]
+        self.assertNotIn("EXISTS", issue.suggestion)
+
+        right = self.validator.validate(
+            "SELECT COUNT(*) FROM orders "
+            "RIGHT JOIN order_items ON order_items.order_id = orders.id"
+        )
+        (message,) = self._row_count_messages(right)
+        self.assertIn(
+            "once per matching order_items row, and adds a row for each "
+            "order_items row that matches none.",
+            message,
+        )
+
+    def test_count_star_across_two_fan_outs_counts_combinations(self):
+        result = self.validator.validate(
+            "SELECT COUNT(*) FROM orders o "
+            "JOIN order_items i ON i.order_id = o.id "
+            "JOIN shipments s ON s.order_id = o.id"
+        )
+        messages = self._row_count_messages(result)
+        self.assertEqual(len(messages), 2, messages)
+        for message in messages:
+            self.assertIn("each orders row is counted once per combination", message)
+
+    def test_count_star_across_a_join_that_repeats_nothing_is_left_alone(self):
+        """SEMI and ANTI keep or drop a row; ASOF and ANY match one at most."""
+        for sql, dialect in (
+            (
+                "SELECT orders.user_id, COUNT(*) FROM orders "
+                "SEMI JOIN order_items ON order_items.order_id = orders.id "
+                "GROUP BY orders.user_id",
+                "duckdb",
+            ),
+            (
+                "SELECT orders.user_id, COUNT(*) FROM orders "
+                "ANTI JOIN order_items ON order_items.order_id = orders.id "
+                "GROUP BY orders.user_id",
+                "duckdb",
+            ),
+            (
+                "SELECT COUNT(*) FROM orders ASOF JOIN order_items "
+                "ON order_items.order_id = orders.id "
+                "AND order_items.quantity >= orders.total",
+                "duckdb",
+            ),
+            (
+                "SELECT COUNT(*) FROM orders ANY LEFT JOIN order_items "
+                "ON order_items.order_id = orders.id",
+                "clickhouse",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(sql, dialect=dialect)
+                self.assertEqual(self._row_count_messages(result), [], sql)
+
+    def test_a_grouped_count_star_a_window_reads_still_counts_rows(self):
+        """Only COUNT(*) OVER (...) itself counts no group."""
+        for counted in (
+            "RANK() OVER (ORDER BY COUNT(*) DESC)",
+            "SUM(COUNT(*)) OVER ()",
+        ):
+            with self.subTest(counted=counted):
+                result = self.validator.validate(
+                    f"SELECT orders.user_id, {counted} FROM orders "
+                    "JOIN order_items ON order_items.order_id = orders.id "
+                    "GROUP BY orders.user_id"
+                )
+                self.assertEqual(len(self._row_count_messages(result)), 1, counted)
+
+    def test_count_star_does_not_take_a_cte_for_the_table_it_is_named_after(self):
+        """One row per order, though the CTE is called order_items."""
+        result = self.validator.validate(
+            "WITH order_items AS (SELECT DISTINCT order_id FROM main.order_items) "
+            "SELECT orders.user_id, COUNT(*) FROM orders "
+            "JOIN order_items oi ON oi.order_id = orders.id GROUP BY orders.user_id"
+        )
+        self.assertEqual(self._row_count_messages(result), [])
+
+    def test_count_star_is_judged_in_the_from_the_query_wrote(self):
+        """Written in, the relation becomes the FROM table.
+
+        "FROM order_items JOIN (SELECT * FROM orders)" counts lines through
+        their order; with the relation written in it reads "FROM orders JOIN
+        order_items", which counts orders across their lines.
+        """
+        for relation in (
+            "WITH x AS (SELECT * FROM orders) SELECT COUNT(*) "
+            "FROM order_items i JOIN x o ON o.id = i.order_id",
+            "SELECT COUNT(*) FROM order_items i "
+            "JOIN (SELECT * FROM orders) o ON o.id = i.order_id",
+        ):
+            with self.subTest(sql=relation):
+                result = self.validator.validate(relation, dialect="duckdb")
+                self.assertEqual(self._row_count_messages(result), [])
 
     def test_min_and_max_survive_duplication(self):
         result = self.validator.validate(

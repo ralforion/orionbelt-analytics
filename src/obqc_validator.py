@@ -361,6 +361,12 @@ def _sql_kind(sql_type: str) -> str:
 #: and both equal 'a' -- and its catalog reports that column as VARCHAR.
 _TEXT_KEYS_MERGE = frozenset({"duckdb"})
 
+#: Join kinds that pair a row with every row matching it, as sqlglot names
+#: them. A SEMI or ANTI join keeps a row or drops it, and ClickHouse's ANY
+#: pairs it with one match at most (as do ASOF and POSITIONAL, which sqlglot
+#: records as the join's method); ClickHouse's ALL is the ordinary join.
+_PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL"})
+
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
     """The kind of value *column* holds, for src.group_grain; "" if unknown.
@@ -2427,6 +2433,10 @@ class OBQCValidator:
                     # the join's kind, which sqlglot leaves empty for a LEFT
                     # JOIN, so it reads INNER there.
                     "side": (join.side or "").upper(),
+                    # Whether the join pairs a row with every row it
+                    # matches, so that it can repeat rows at all.
+                    "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
+                    and not join.args.get("method"),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
@@ -3144,15 +3154,17 @@ class OBQCValidator:
         """The table a plain ``COUNT(*)`` of *select* is taken to count.
 
         Its FROM table, when that is a table of the schema and the SELECT
-        counts its rows unconditionally -- ``COUNT(*)`` or ``COUNT(1)``, not
-        windowed, with no FILTER (a conditional count has its own rule).
-        None otherwise.
+        counts its rows unconditionally -- ``COUNT(*)`` or ``COUNT(1)`` with
+        no FILTER (a conditional count has its own rule). ``COUNT(*) OVER
+        (...)`` counts no group; a grouped ``COUNT(*)`` that a window reads
+        (``RANK() OVER (ORDER BY COUNT(*))``, ``SUM(COUNT(*)) OVER ()``)
+        counts the group's rows all the same. None otherwise.
         """
         counts = False
         for agg in self._own_aggregates(select):
-            if not isinstance(agg, exp.Count) or agg.find_ancestor(exp.Window):
+            if not isinstance(agg, exp.Count) or isinstance(agg.parent, exp.Filter):
                 continue
-            if isinstance(agg.parent, exp.Filter):
+            if isinstance(agg.parent, exp.Window) and agg.parent.this is agg:
                 continue
             if isinstance(agg.this, (exp.Star, exp.Literal)):
                 counts = True
@@ -5607,6 +5619,11 @@ class OBQCValidator:
         intent as often as not (orders per customer), so it warns and never
         blocks, and says what the count counts.
 
+        Not judged: a table the grain analysis proves kept once (a join
+        pinned to one row per key), a join that cannot repeat a row (SEMI,
+        ANTI, ASOF, POSITIONAL, ClickHouse's ANY), and a CTE, whatever its
+        name -- a CTE written into its reader is judged there.
+
         Args:
             result: Result carrying the extracted joins.
         """
@@ -5614,15 +5631,24 @@ class OBQCValidator:
         for join_info in result.parsed_joins:
             if join_info.get("row_counted"):
                 by_scope.setdefault(join_info.get("scope_id"), []).append(join_info)
-        reported: set[tuple[str, str]] = set()
         for joins in by_scope.values():
             counted = joins[0]["row_counted"]
+            if counted in (joins[0].get("kept_once") or ()):
+                continue
+            # A CTE named like a table of the schema is not that table.
+            ctes = {
+                (join_info.get("table") or "").lower()
+                for join_info in joins
+                if join_info.get("table_is_cte")
+            }
             edges = [
                 (anchor.lower(), joined, join_info)
                 for join_info in joins
-                if (joined := (join_info.get("table") or "").lower())
+                if join_info.get("pairing")
+                and (joined := (join_info.get("table") or "").lower())
+                and joined not in ctes
                 for anchor in join_info.get("on_tables", [])
-                if anchor.lower() != joined
+                if anchor.lower() != joined and anchor.lower() not in ctes
             ]
             # The tables at the counted table's grain: it, and its lookups.
             grain = {counted}
@@ -5639,51 +5665,115 @@ class OBQCValidator:
                         if repeats is None and related:
                             grain.add(there)
                             changed = True
+            # The joins that repeat its rows, one per table that does.
+            repeating: dict[str, tuple[str, dict[str, Any], RelationshipInfo]] = {}
             for a, b, join_info in edges:
                 for here, there in ((a, b), (b, a)):
-                    if here not in grain or there in grain:
+                    if here not in grain or there in grain or there in repeating:
                         continue
                     comparisons = join_info.get("on_comparisons", frozenset())
                     rel = self._fan_out_relationship(there, here, comparisons)
-                    if rel is None or (counted, there) in reported:
-                        continue
-                    reported.add((counted, there))
-                    finding = {
-                        "kind": KIND_ROW_COUNT,
-                        "measure_table": counted,
-                        "fan_out_table": there,
-                        "tables": sorted({counted, there}),
-                        "relationship": self._describe(rel),
-                        "assumed": rel.assumed,
-                    }
-                    result.fan_trap_risk = True
-                    result.fan_trap_findings.append(finding)
-                    inferred = (
-                        f" This rests on {finding['relationship']}, inferred from "
-                        "column names and not checked on the data."
-                        if rel.assumed
-                        else ""
-                    )
-                    result.issues.append(
-                        OBQCIssue(
-                            issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
-                            severity=OBQCSeverity.WARNING,
-                            message=(
-                                f"COUNT(*) over '{counted}' counts the rows the join "
-                                f"to '{there}' makes, which the ontology puts on the "
-                                f"many side of '{here}': one per {there} row, not "
-                                f"one per {counted} row. Correct if {there} rows are "
-                                "what you mean to count, inflated if not." + inferred
-                            ),
-                            location="Query structure",
-                            suggestion=(
-                                f"To count {counted} rows, use COUNT(DISTINCT "
-                                f"{counted}.<key>), or filter with EXISTS instead of "
-                                f"joining {there}."
-                            ),
-                            related_entities=sorted({counted, there}),
-                        )
-                    )
+                    if rel is not None:
+                        repeating[there] = (here, join_info, rel)
+            for there, (here, join_info, rel) in repeating.items():
+                others = [t for t in repeating if t != there]
+                self._warn_row_count(
+                    result, counted, here, there, join_info, rel, others
+                )
+
+    def _warn_row_count(
+        self,
+        result: OBQCResult,
+        counted: str,
+        here: str,
+        there: str,
+        join_info: dict[str, Any],
+        rel: RelationshipInfo,
+        others: list[str],
+    ) -> None:
+        """Report that COUNT(*) over *counted* counts the rows a join repeats.
+
+        Says how many times a row is counted: once per matching row of the
+        table the join repeats it by, once where none matches if the join
+        keeps it all the same, and each row of that table matching none on
+        top if the join keeps those -- and that a second repeating join
+        multiplies the two.
+
+        Args:
+            result: Result the finding and the warning go to.
+            counted: The table COUNT(*) is taken to count, lower-cased.
+            here: The table at its grain the join attaches to.
+            there: The table whose rows repeat it.
+            join_info: The join between the two.
+            rel: The relationship that puts *there* on the many side.
+            others: The other tables of the query that repeat its rows.
+        """
+        finding = {
+            "kind": KIND_ROW_COUNT,
+            "measure_table": counted,
+            "fan_out_table": there,
+            "tables": sorted({counted, there}),
+            "relationship": self._describe(rel),
+            "assumed": rel.assumed,
+        }
+        result.fan_trap_risk = True
+        result.fan_trap_findings.append(finding)
+        joined = (join_info.get("table") or "").lower()
+        side = join_info.get("side") or ""
+        # Which side an outer join keeps when it finds no match: the one
+        # before it for LEFT, the joined table for RIGHT, both for FULL.
+        kept_alone = side == "FULL" or side == ("LEFT" if there == joined else "RIGHT")
+        adds_alone = side == "FULL" or side == ("RIGHT" if there == joined else "LEFT")
+        per = (
+            f"matching {there} row"
+            if here == counted
+            else f"{there} row of its {here} row"
+        )
+        times = f"once per {per}" + (", or once if none matches" if kept_alone else "")
+        added = (
+            f", and adds a row for each {there} row that matches none"
+            if adds_alone
+            else ""
+        )
+        again = (
+            f" The join{'s' if len(others) > 1 else ''} to "
+            f"{', '.join(repr(t) for t in sorted(others))} repeat"
+            f"{'' if len(others) > 1 else 's'} it again, so each {counted} row is "
+            "counted once per combination of matching rows."
+            if others
+            else ""
+        )
+        inferred = (
+            f" This rests on {finding['relationship']}, inferred from column names "
+            "and not checked on the data."
+            if rel.assumed
+            else ""
+        )
+        # EXISTS keeps the rows an inner join keeps; an outer join keeps more.
+        exists = (
+            f", or filter with EXISTS instead of joining {there}"
+            if not added and not kept_alone
+            else ""
+        )
+        result.issues.append(
+            OBQCIssue(
+                issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
+                severity=OBQCSeverity.WARNING,
+                message=(
+                    f"COUNT(*) counts the rows the joins make, not {counted} rows: "
+                    f"the join to '{there}', which the ontology puts on the many "
+                    f"side of '{here}', repeats each {counted} row {times}{added}."
+                    f"{again} Correct if those rows are what you mean to count, "
+                    "inflated if not." + inferred
+                ),
+                location="Query structure",
+                suggestion=(
+                    f"To count {counted} rows, use COUNT(DISTINCT {counted}.<key>)"
+                    f"{exists}."
+                ),
+                related_entities=sorted({counted, there}),
+            )
+        )
 
     #: Said of a fan-trap found once a CTE or derived table is written in.
     INLINED_NOTE = (
@@ -5734,6 +5824,12 @@ class OBQCValidator:
             for finding, issue in zip(
                 scratch.fan_trap_findings, findings_issues, strict=True
             ):
+                if finding["kind"] == KIND_ROW_COUNT:
+                    # COUNT(*) is taken to count its FROM table, and writing a
+                    # relation in may put another table there: "FROM
+                    # order_items i JOIN (SELECT * FROM orders) o" reads
+                    # "FROM orders JOIN order_items i" once written in.
+                    continue
                 key = self._finding_key(finding)
                 before = reported.get(key)
                 if before is not None and not (

@@ -17,11 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alone.
 - **OBQC warns when `COUNT(*)` counts rows a join repeats.** `COUNT(*)` of
   orders per customer through their items counts items. A new finding,
-  `row_count_across_fan_out`, says which rows are counted whenever a join
-  repeats the `FROM` table's rows, directly or past a lookup; it never
+  `row_count_across_fan_out`, says how often each row is counted whenever a
+  join repeats the `FROM` table's rows, directly or past a lookup; it never
   blocks, since counting the joined rows is as often the point (orders per
   customer through `customers JOIN orders`). `COUNT(*)` from a table to its
-  lookups is left alone.
+  lookups is left alone, and so are a join pinned to one row per key, `SEMI`,
+  `ANTI`, `ASOF` and ClickHouse `ANY` joins, and CTEs.
 - **The fan-trap benchmark has 46 cases, up from 38**: a total hidden in
   `HAVING`, grouped by the order's own key, or inside a derived table; joins
   narrowed to one row per key; a `DISTINCT` average; and two `COUNT(*)`

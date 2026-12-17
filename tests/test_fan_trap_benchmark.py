@@ -182,6 +182,30 @@ def test_a_count_of_rows_a_join_repeats_is_warned(outcome: dict[str, Any]) -> No
         assert by_id["items-per-category-count-star"]["outcome"][scenario] == "passed"
 
 
+@pytest.fixture(scope="module")
+def declared(bench: ModuleType, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """OBQC with the declared scenario's ontology, for queries of no case."""
+    tmp = tmp_path_factory.mktemp("declared")
+    with bench._defaults(tmp / "home"):
+        path = tmp / "shop.duckdb"
+        bench.create_database(path, bench.generate_data(), declared=True)
+        return bench.obqc(bench.ontology(path))
+
+
+def test_a_count_of_a_join_narrowed_to_one_row_per_key_passes(
+    bench: ModuleType, declared: Any
+) -> None:
+    """The latest line of each order: COUNT(*) counts each order once."""
+    sql = (
+        "SELECT COUNT(*) FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "AND i.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)"
+    )
+    assert bench.judge(declared, sql)[0] == bench.PASSED
+    # Without the subquery, each order is counted once per line.
+    plain = "SELECT COUNT(*) FROM orders o JOIN order_items i ON i.order_id = o.id"
+    assert bench.judge(declared, plain)[0] == bench.WARNED
+
+
 def test_a_join_narrowed_to_one_row_per_key_passes(outcome: dict[str, Any]) -> None:
     """The latest payment of each order, or one line by its key: nothing repeats."""
     by_id = {c["id"]: c for c in outcome["cases"]}
