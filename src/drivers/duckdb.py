@@ -7,6 +7,7 @@
 import logging
 import os
 import threading
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import MetaData, create_engine, event, inspect, text
@@ -467,6 +468,45 @@ class DuckDBDriver(DatabaseDriver):
             return {}
         return {str(row[0]): [str(c) for c in row[1] or []] for row in rows}
 
+    def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
+        """Each column's type in *schema*, by (table, column), as DuckDB names it.
+
+        duckdb_engine reflects a type it has no SQLAlchemy class for as
+        INTEGER -- HUGEINT, UHUGEINT and UBIGINT among them -- though they do
+        not compare alike: a HUGEINT and a UHUGEINT meet as DOUBLE, which
+        merges distinct keys. The current database's only, as reflection
+        reads. Empty when the catalog cannot be read.
+        """
+        if self.engine is None:
+            return {}
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    text("""
+                        SELECT table_name, column_name, data_type
+                        FROM duckdb_columns()
+                        WHERE schema_name = :schema_name
+                          AND database_name = current_database()
+                    """),
+                    {"schema_name": schema},
+                ).fetchall()
+        except SQLAlchemyError as e:
+            logger.debug(f"DuckDB column types of {schema} unavailable: {e}")
+            return {}
+        return {(str(row[0]), str(row[1])): str(row[2]) for row in rows}
+
+    def _with_native_types(
+        self, tables: dict[str, TableInfo], schema: str
+    ) -> dict[str, TableInfo]:
+        """*tables*, each column typed as DuckDB names its type."""
+        native = self._native_types(schema)
+        for info in tables.values():
+            info.columns = [
+                replace(c, data_type=native.get((info.name, c.name), c.data_type))
+                for c in info.columns
+            ]
+        return tables
+
     def _with_primary_keys(
         self, tables: dict[str, TableInfo], schema: str
     ) -> dict[str, TableInfo]:
@@ -508,7 +548,9 @@ class DuckDBDriver(DatabaseDriver):
                 f"Schema-wide reflection failed ({e}); reflecting one table at a time"
             )
             return super().analyze_tables(table_names, schema_name)
-        return self._with_primary_keys(analyzed, schema)
+        return self._with_native_types(
+            self._with_primary_keys(analyzed, schema), schema
+        )
 
     def analyze_table(
         self, table_name: str, schema_name: str | None = None
@@ -578,7 +620,8 @@ class DuckDBDriver(DatabaseDriver):
                     row_count=None,
                     sample_data=None,
                 )
-            return self._with_primary_keys({table_name: table_info}, schema)[table_name]
+            keyed = self._with_primary_keys({table_name: table_info}, schema)
+            return self._with_native_types(keyed, schema)[table_name]
 
         except SQLAlchemyError as e:
             logger.error(f"Failed to analyze DuckDB table {table_name}: {e}")

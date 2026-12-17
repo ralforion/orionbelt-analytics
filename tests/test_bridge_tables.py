@@ -1290,6 +1290,11 @@ def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
         ("DateTime('Europe/Berlin')", ""),
         ("DATE", "date"),
         ("UUID", "uuid"),
+        # Wide integers compare exactly only with their own type.
+        ("HUGEINT", "int128"),
+        ("UHUGEINT", "uint128"),
+        ("Int256", "int256"),
+        ("UBIGINT", "exact"),
         ("enum('a','b')", ""),
     ],
 )
@@ -1507,4 +1512,85 @@ def test_text_proves_a_key_where_the_index_compares_alike(tmp_path: Path) -> Non
         "ON i.order_id = o.id WHERE i.id = 'a'"
     )
     assert validator.validate(sql, dialect="postgresql").is_valid
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_a_collated_grouping_key_fixes_nothing(tmp_path: Path) -> None:
+    """GROUP BY a NOCASE column puts 'a' and 'A' in one group.
+
+    The subquery tells them apart by encode(): one line per code, two per
+    group, and the order counted twice. Neither the grouping key nor the
+    outer text the subquery reads fixes a line.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id INTEGER PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id), code VARCHAR COLLATE NOCASE)"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100)")
+    con.execute("INSERT INTO order_items VALUES (1, 1, 'a'), (2, 1, 'A')")
+    sql = (
+        "SELECT i.code, SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE encode(i2.code) = encode(i.code)) GROUP BY i.code"
+    )
+    assert [row[1] for row in con.execute(sql).fetchall()] == [200]
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    for dialect in ("duckdb", "postgresql"):
+        assert not validator.validate(sql, dialect=dialect).is_valid, dialect
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "i.id = o.last_item",
+        "i.id = (SELECT MAX(x.last_item) FROM orders x WHERE x.id = o.id)",
+    ],
+)
+def test_signed_and_unsigned_128_bit_keys_meet_as_doubles(
+    tmp_path: Path, condition: str
+) -> None:
+    """A HUGEINT and a UHUGEINT compare as DOUBLE: two keys, one value.
+
+    Discovery used to report both as INTEGER; it reads DuckDB's own names.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item UHUGEINT)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id HUGEINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE {condition}"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    generator = _duckdb_ontology(path)
+    types = {
+        str(t) for t in generator.graph.objects(None, generator.oba_ns.sqlDataType)
+    }
+    assert {"HUGEINT", "UHUGEINT"} <= types
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
     assert not validator.validate(sql, dialect="duckdb").is_valid

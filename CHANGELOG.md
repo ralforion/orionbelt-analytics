@@ -42,9 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one), read from the column's SQL type before its XSD type, and a decimal
   literal counted exact only where the dialect reads it so; a timestamp,
   which a time zone can merge with another, fixes nothing, and neither
-  does text on DuckDB, whose collations can make two keys equal one value
+  does text on DuckDB, whose collations can make two keys equal one value,
+  nor a mix of signed and unsigned 128-bit integers, which meet as doubles
   -- and a join carries something only between columns known to hold the
-  same kind. Names inside the subquery resolve scope by scope, a
+  same kind. A grouping key counts only for a column of known kind, and a
+  subquery only for an outer column of known kind that is not text. Names inside the subquery resolve scope by scope, a
   renamed table's columns are not read by name, and a `RIGHT JOIN` is
   judged like the `LEFT JOIN` it mirrors.
 - **`validate_relationship` works on Dremio.** Its check queries counted
@@ -52,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schema such as `space.folder` as one name. They now count with `CASE WHEN`
   in every dialect, and split a Dremio schema into its path as the Dremio
   driver does. Found by the new live tests.
+- **DuckDB columns carry DuckDB's own type names.** Schema discovery
+  reported `HUGEINT`, `UHUGEINT` and `UBIGINT` columns as `INTEGER`, the
+  type duckdb_engine falls back to; they now read as DuckDB names them,
+  from `duckdb_columns()`, in `discover_schema`, the ontology and OBQC.
 - **Databricks lists the tables of a Unity Catalog schema.** The listing
   asked `information_schema.tables` for `BASE TABLE`, a type Unity Catalog
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so

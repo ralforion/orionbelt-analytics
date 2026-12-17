@@ -241,8 +241,6 @@ _SQL_KINDS = {
             "smallint",
             "tinyint",
             "mediumint",
-            "hugeint",
-            "uhugeint",
             "ubigint",
             "uinteger",
             "usmallint",
@@ -253,14 +251,10 @@ _SQL_KINDS = {
             "int16",
             "int32",
             "int64",
-            "int128",
-            "int256",
             "uint8",
             "uint16",
             "uint32",
             "uint64",
-            "uint128",
-            "uint256",
             "serial",
             "smallserial",
             "bigserial",
@@ -277,6 +271,12 @@ _SQL_KINDS = {
         ),
         "exact",
     ),
+    # 128- and 256-bit integers compare exactly only with their own type: a
+    # HUGEINT meets a UHUGEINT as a DOUBLE, which rounds two keys to one.
+    **dict.fromkeys(("hugeint", "int128"), "int128"),
+    **dict.fromkeys(("uhugeint", "uint128"), "uint128"),
+    "int256": "int256",
+    "uint256": "uint256",
     **dict.fromkeys(
         (
             "float",

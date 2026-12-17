@@ -39,7 +39,11 @@ p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 - in a scalar subquery, names resolved as SQL resolves them, from the
   innermost query out: a table answers to its alias when it has one, a
   bare column to the nearest table that has it; a subquery reading two
-  outer columns, or one that cannot be placed, fixes nothing;
+  outer columns, or one that cannot be placed, fixes nothing, and neither
+  does one reading an outer column of text or of no known kind -- a
+  collation can make two texts equal that encode() tells apart;
+- a grouping key only of a column of known kind: grouping by DuckDB's text
+  may put 'a' and 'A' in one group;
 
 - declared primary keys only: without one, a table may repeat anything;
 - equalities that hold for every row: conjuncts, not OR alternatives;
@@ -267,6 +271,13 @@ def _grain(
         if every_output
         else [_group_readings(key, names) for key in group_keys]
     )
+    # A key fixes its column only where grouping keeps distinct values apart:
+    # a column of no known kind -- DuckDB's text, whose collation may put 'a'
+    # and 'A' in one group -- fixes nothing.
+    keys = [
+        [r if r is None or tables[r[0]][1].kind(r[1]) else None for r in readings]
+        for readings in keys
+    ]
     return _Grain(tables, edges, pinned, keys, windowed)
 
 
@@ -594,6 +605,11 @@ def _equalities(
             if sources is None or len(sources) > 1:
                 return
             if not kind(ref) or kind(ref) != value_kind:
+                return
+            # The outer column a subquery reads fixes its value only if equal
+            # values of it are one value: text may be equal under a collation
+            # and still differ to a function such as encode().
+            if any(not kind(s) or kind(s) == "text" for s in sources):
                 return
             # What an outer join's condition says holds for the side it may
             # fill with NULLs, from the side it keeps: after a LEFT JOIN the
