@@ -1954,6 +1954,21 @@ class TestSingleFanOutMeasure(unittest.TestCase):
         self.assertTrue(result.is_valid, [i.message for i in result.issues])
         self.assertEqual(result.fan_trap_findings, [])
 
+    def test_an_alias_a_semi_join_gave_a_derived_table_is_free_after_it(self):
+        """The o of the last join is the orders table, not the SEMI one's rows."""
+        result = self.validator.validate(
+            "SELECT SUM(o.total) FROM users u "
+            "SEMI JOIN (SELECT DISTINCT user_id FROM orders) o ON o.user_id = u.id "
+            "JOIN orders o ON o.user_id = u.id "
+            "LEFT JOIN order_items i ON i.order_id = o.id",
+            dialect="duckdb",
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertIn(
+            "order_items", [f["fan_out_table"] for f in result.fan_trap_findings]
+        )
+
     def test_a_semi_join_leaves_the_other_joins_judged(self):
         result = self.validator.validate(
             "SELECT SUM(orders.total) FROM orders "

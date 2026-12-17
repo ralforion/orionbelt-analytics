@@ -2521,7 +2521,7 @@ class OBQCValidator:
                         on_clause, alias_map
                     )
                     join_info["cte_anchors"] = self._relation_named_tables(
-                        on_clause, alias_map, self._scope_references(select, cte_refs)
+                        on_clause, alias_map, visible
                     )
                     join_info["on_comparisons"] = self._column_comparisons(
                         on_clause, seen_as, owner
@@ -2539,16 +2539,13 @@ class OBQCValidator:
                     join_info["on_tables"] = self._where_anchors(
                         select, join.this, alias_map
                     )
-                    if select.args.get("where") is not None:
-                        join_info["cte_anchors"] = self._relation_named_tables(
-                            select.args["where"],
-                            alias_map,
-                            self._scope_references(select, cte_refs),
-                        )
                     where = select.args.get("where")
                     if where is not None:
                         # WHERE sees every relation of the SELECT.
                         visible = self._visible_references(select, None, cte_refs)
+                        join_info["cte_anchors"] = self._relation_named_tables(
+                            where, alias_map, visible
+                        )
                         owner = partial(self._sole_owner, references=visible)
                         seen_as = {
                             **alias_map,
@@ -2564,38 +2561,6 @@ class OBQCValidator:
                         )
 
                 result.parsed_joins.append(join_info)
-
-    def _scope_references(
-        self, select: exp.Select, cte_refs: set[int]
-    ) -> dict[str, str | None]:
-        """What each table name and alias of one SELECT reads.
-
-        The table of the schema it names, or None for a CTE or a derived
-        table: rows the query makes itself, named like a table or not. ``WITH
-        old_rooms AS (SELECT * FROM new_rooms)`` reads new rooms.
-
-        Args:
-            select: The SELECT whose FROM and JOINs to read.
-            cte_refs: The ids :meth:`_extract_ctes` collected for this query.
-
-        Returns:
-            Lower-cased name or alias -> table name, or None.
-        """
-        references: dict[str, str | None] = {}
-        for table in select.find_all(exp.Table):
-            if not table.name or table.find_ancestor(exp.Select) is not select:
-                continue
-            read = None if self._is_cte_reference(table, cte_refs) else table.name
-            # An aliased table is named by its alias alone (DuckDB, PostgreSQL
-            # and MySQL reject its bare name as a qualifier), so dw.old_rooms r
-            # leaves old_rooms to a CTE of that name. Two readings under one
-            # name leave a column's table unclear: neither.
-            name = (table.alias or table.name).lower()
-            references[name] = read if references.get(name, read) == read else None
-        for derived in select.find_all(exp.Subquery):
-            if derived.alias and derived.find_ancestor(exp.Select) is select:
-                references[derived.alias.lower()] = None
-        return references
 
     def _visible_references(
         self,
@@ -2613,8 +2578,8 @@ class OBQCValidator:
         may be taken again (``SEMI JOIN users x ... JOIN order_items x``).
         With *position* None, what ``WHERE`` reads: every relation but
         those. Each name reads a table of the schema, or None for a CTE or
-        derived table, as in :meth:`_scope_references`; two readings of one
-        name among them, neither.
+        derived table -- rows the query makes, named like a table or not.
+        Two readings of one name among them give neither.
 
         Args:
             select: The SELECT owning the joins.
@@ -2658,7 +2623,7 @@ class OBQCValidator:
         Args:
             column: The column's name.
             references: The SELECT's names and aliases, resolved
-                (:meth:`_scope_references`).
+                (:meth:`_visible_references`).
         """
         if self._schema_cache is None:
             return None
@@ -2687,7 +2652,7 @@ class OBQCValidator:
         or OR alike: ``r.building_id = b.id OR r.backup_building_id = b.id``
         pairs rooms with buildings both ways. A filter naming one table (``AND
         o.floor > 0``) pairs nothing, and a CTE's or a derived table's columns
-        are no table's (:meth:`_scope_references`).
+        are no table's (:meth:`_visible_references`).
 
         Args:
             condition: An ON condition, or the WHERE a comma join is stated in.
@@ -5059,7 +5024,7 @@ class OBQCValidator:
             condition: An ON condition, or the WHERE of a comma join.
             alias_map: The owning scope's alias -> table name map.
             references: The scope's names and aliases, resolved
-                (:meth:`_scope_references`).
+                (:meth:`_visible_references`).
 
         Returns:
             Lower-cased names.

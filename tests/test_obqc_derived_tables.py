@@ -600,6 +600,19 @@ def test_a_correlated_column_still_reads_the_relations_table(
             "WHERE x.qty = r.qty)) i",
             "WHERE x.qty = i.qty",
         ),
+        # Inside a LATERAL relation or an UNNEST, r is the one before it.
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x JOIN LATERAL (SELECT r.qty AS qty) r "
+            "ON x.qty = r.qty)) i",
+            "JOIN LATERAL (SELECT i.qty AS qty) AS r ON x.qty = r.qty",
+        ),
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x JOIN UNNEST([r.qty]) AS r(qty) "
+            "ON x.qty = r.qty)) i",
+            "JOIN UNNEST([i.qty]) AS r(qty) ON x.qty = r.qty",
+        ),
         # The relation's own column list names its outputs by position.
         (
             "(SELECT order_id, id FROM order_items WHERE qty > 0) AS i(oid, line)",

@@ -1227,6 +1227,12 @@ def test_a_correlated_filter_written_in_reads_its_own_table(
         "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
         "FROM order_items x SEMI JOIN orders r ON r.id = x.order_id "
         "WHERE x.qty = r.qty)",
+        # A LATERAL relation and an UNNEST read the r before them, the line.
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x JOIN LATERAL (SELECT r.qty AS qty) r "
+        "ON x.qty = r.qty)",
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x JOIN UNNEST([r.qty]) AS r(qty) ON x.qty = r.qty)",
     ],
 )
 def test_a_filter_written_in_keeps_what_its_names_read(

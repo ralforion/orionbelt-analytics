@@ -429,32 +429,44 @@ def _filtered_table(
 def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
     """The names *select*'s relations go by where *at* stands, lower-cased.
 
-    In a join's ``ON``, ``FROM`` and the joins up to that one; anywhere
-    else, all of them. A relation a SEMI or ANTI join tests for is seen in
-    that join's ``ON`` only: DuckDB reads ``r.user_id`` in the ``WHERE``
-    after ``SEMI JOIN orders r`` as an enclosing query's ``r``. With *at*
-    None, every relation *select* declares.
+    In a join's ``ON``, ``FROM`` and the joins up to that one; inside a
+    joined relation itself -- a LATERAL subquery or an UNNEST, which may
+    read the relations before it -- ``FROM`` and the joins before it, not
+    the relation being defined nor any after it; inside the ``FROM``
+    relation, none; anywhere else, all of them. A relation a SEMI or ANTI
+    join tests for is seen in that join's ``ON`` only: DuckDB reads
+    ``r.user_id`` in the ``WHERE`` after ``SEMI JOIN orders r`` as an
+    enclosing query's ``r``. With *at* None, every relation *select*
+    declares.
     """
     joins = select.args.get("joins") or []
     from_ = _arg(select, "from")
     nodes = [from_.this] if from_ is not None else []
     if at is None:
         nodes += [join.this for join in joins]
+        return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
+    position = None
+    inside = None
+    child, parent = at, at.parent
+    while parent is not None and parent is not select:
+        if isinstance(parent, exp.Join):
+            index = next((i for i, j in enumerate(joins) if j is parent), None)
+            if index is not None and child is parent.args.get("on"):
+                position = index
+            elif index is not None and child is parent.this:
+                inside = index
+        elif parent is from_ and from_ is not None and child is from_.this:
+            return set()
+        child, parent = parent, parent.parent
+    if inside is not None:
+        last, position = inside - 1, inside
     else:
-        position = None
-        child, parent = at, at.parent
-        while parent is not None and parent is not select:
-            if isinstance(parent, exp.Join) and child is parent.args.get("on"):
-                index = next((i for i, j in enumerate(joins) if j is parent), None)
-                if index is not None:
-                    position = index
-            child, parent = parent, parent.parent
         last = len(joins) - 1 if position is None else position
-        for index, join in enumerate(joins[: last + 1]):
-            tested = (join.kind or "").upper() in _TESTS
-            if tested and (position is None or index < position):
-                continue
-            nodes.append(join.this)
+    for index, join in enumerate(joins[: last + 1]):
+        tested = (join.kind or "").upper() in _TESTS
+        if tested and (position is None or index < position):
+            continue
+        nodes.append(join.this)
     return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
 
 
