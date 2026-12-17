@@ -265,6 +265,48 @@ def test_an_unnest_that_yields_one_row_repeats_nothing(
     assert bench.judge(declared, sql)[0] == verdict
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        # Expanded level by level, or by a query: more than one row each.
+        "UNNEST([[1, 2]], recursive := true) AS tag",
+        "UNNEST([[1, 2]], max_depth := 2) AS tag",
+        "UNNEST(ARRAY(SELECT id FROM customers WHERE id < 3)) AS tag",
+    ],
+)
+def test_an_unnest_that_may_yield_several_rows_repeats_them(
+    bench: ModuleType, declared: Any, output: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT order_id, {output} FROM main.order_items "
+        "WHERE id = 1) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "compared", "verdict"),
+    [
+        # The one row's id is the line's price, not its key.
+        ("UNNEST([price]) AS id", "i.id = 10", "blocked"),
+        # ... and here the key, under another name.
+        ("UNNEST([id]) AS line", "i.line = 10", "passed"),
+        # A struct's field is a column DuckDB spreads it into.
+        ("UNNEST({'val': price})", "i.val = 10", "blocked"),
+    ],
+)
+def test_an_unnest_of_one_row_is_read_as_what_it_yields(
+    bench: ModuleType, declared: Any, output: str, compared: str, verdict: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT order_id, {output} FROM main.order_items "
+        "WHERE price > 0) SELECT SUM(o.total) FROM orders o "
+        f"LEFT JOIN order_items i ON i.order_id = o.id AND {compared}"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
 def test_no_sketch_is_promised_where_the_rewrite_dropped_it(
     bench: ModuleType, declared: Any
 ) -> None:

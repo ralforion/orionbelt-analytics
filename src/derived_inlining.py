@@ -166,14 +166,78 @@ def inlined(
         return []
 
 
+def _spread(tree: exp.Expr, dialect: str) -> exp.Expr:
+    """*tree* with every output that generates one row written as what it is.
+
+    An UNNEST of a list of one element (no list or query in it) is that
+    element, one row: ``UNNEST([amount]) AS item_id`` is ``amount AS
+    item_id``. DuckDB's UNNEST of a struct spreads its fields over columns:
+    ``UNNEST({'val': amount})`` is ``amount AS val``. With a named argument
+    (``recursive := true``, ``max_depth := 2``), an alias on a struct, or
+    anything else, the generator stays, and counts as repeating rows.
+    """
+    for select in tree.find_all(exp.Select):
+        spread: list[exp.Expr] = []
+        changed = False
+        for projection in select.expressions:
+            outputs = _one_row_outputs(projection, dialect)
+            if outputs is None:
+                spread.append(projection)
+            else:
+                spread += outputs
+                changed = True
+        if changed:
+            select.set("expressions", spread)
+    return tree
+
+
+def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | None:
+    """What *projection* is, if it generates one row (:func:`_spread`)."""
+    alias = projection.alias if isinstance(projection, exp.Alias) else ""
+    value = projection.this if isinstance(projection, exp.Alias) else projection
+    if isinstance(value, exp.Explode) and type(value) is exp.Explode:
+        argument, named = value.this, value.expressions
+    elif isinstance(value, exp.Unnest) and len(value.expressions) == 1:
+        argument, named = value.expressions[0], []
+    else:
+        return None
+    if named or argument is None or argument.find(exp.Query) is not None:
+        return None
+    if isinstance(argument, exp.Array) and len(argument.expressions) == 1:
+        (element,) = argument.expressions
+        if isinstance(element, exp.Array):
+            return None
+        return [exp.alias_(element.copy(), alias or "unnest")]
+    if (
+        dialect == "duckdb"
+        and isinstance(argument, exp.Struct)
+        and not alias
+        and argument.expressions
+        and all(
+            isinstance(field, exp.PropertyEQ) and isinstance(field.this, exp.Identifier)
+            for field in argument.expressions
+        )
+    ):
+        return [
+            exp.alias_(field.expression.copy(), field.this.name)
+            for field in argument.expressions
+        ]
+    return None
+
+
 def _qualified(
     parsed: exp.Expr, dialect: str, schema: Schema | None
 ) -> exp.Expr | None:
-    """*parsed* with every column qualified by its relation, or None."""
+    """*parsed* with every column qualified by its relation, or None.
+
+    The outputs that generate one row are written out first (:func:`_spread`),
+    so a reader's column of a struct's field resolves.
+    """
+    spread = _spread(parsed.copy(), dialect)
     for attempt in (schema, None) if schema else (None,):
         try:
             qualified: exp.Expr = qualify(
-                parsed.copy(),
+                spread.copy(),
                 dialect=dialect,
                 schema=dict(attempt) if attempt else None,
                 validate_qualify_columns=False,
@@ -366,29 +430,15 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     return [query] if isinstance(query, exp.Select) else []
 
 
-def _one_row(generator: exp.Expr) -> bool:
-    """Whether *generator* yields one row at most for each row it reads.
-
-    DuckDB's UNNEST of a struct spreads it over columns, and a list of one
-    element is one row.
-    """
-    if isinstance(generator, exp.Unnest):
-        value = generator.expressions[0] if generator.expressions else None
-    else:
-        value = generator.this
-    if isinstance(value, exp.Struct):
-        return True
-    return isinstance(value, exp.Array) and len(value.expressions) <= 1
-
-
 def _generates_rows(query: exp.Select) -> bool:
     """Whether an output of *query* turns each of its rows into several.
 
-    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice;
-    ``UNNEST({'val': amount})`` and ``UNNEST([1])`` return it once.
+    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice. The
+    forms that return it once are written out before this is asked
+    (:func:`_spread`), so any generator left counts.
     """
     return any(
-        node.find_ancestor(exp.Select) is query and not _one_row(node)
+        node.find_ancestor(exp.Select) is query
         for projection in query.expressions
         for node in projection.find_all(*ROW_GENERATORS)
     )
@@ -486,10 +536,12 @@ def _filtered_table(
         ):
             starred = True
             continue
-        if next(value.find_all(*ROW_GENERATORS), None) is not None:
-            # Its outputs, a struct's fields included, are read as no column.
+        generator = next(value.find_all(*ROW_GENERATORS), None)
+        output = projection.alias_or_name.lower() if projection.alias else ""
+        if generator is not None and not output:
+            # Unnamed, its output is read under no name of the table's.
             continue
-        output = projection.alias_or_name.lower()
+        output = output or projection.alias_or_name.lower()
         if not output:
             return None
         if output in seen:
@@ -497,6 +549,8 @@ def _filtered_table(
         seen.add(output)
         if starred or (isinstance(value, exp.Column) and value.name.lower() == output):
             continue
+        # A generator's output too stands for the generator: read under its
+        # name, a column of the table (UNNEST(x) AS item_id) would be a key.
         outputs[output] = value
     where = query.args.get("where")
     condition = where.this if where is not None else None
