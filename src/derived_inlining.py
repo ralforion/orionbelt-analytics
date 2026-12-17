@@ -57,12 +57,26 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
 
-from .group_grain import ROW_GENERATORS
-
 logger = logging.getLogger(__name__)
 
 #: Most queries built from one: one per choice of UNION ALL branches.
 MAX_VARIANTS = 32
+
+#: Functions that turn one row into several where a SELECT that keeps its
+#: rows selects them: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's
+#: explode (sqlglot's Explode and its kin), PostgreSQL's generate_series,
+#: Spark's inline. Over an aggregate they run after it, so OBQC's grouping
+#: rules read only Explode and Unnest there, as before.
+ROW_GENERATORS: tuple[type[exp.Expr], ...] = (
+    exp.Explode,
+    exp.Unnest,
+    exp.ExplodingGenerateSeries,
+    exp.Inline,
+)
+
+#: The alias of the UNNEST a rewrite joins where it wrote in a relation that
+#: repeats its table's rows (:func:`_copies_in_place`).
+REPEATS = "_oba_repeats"
 
 #: {schema: {table: {column: type}}}, as sqlglot's MappingSchema reads it.
 Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
@@ -586,7 +600,7 @@ def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
 
 def _write_in(
     select: exp.Select, node: exp.Expr
-) -> tuple[exp.Table, exp.Expr | None] | None:
+) -> tuple[exp.Table, exp.Expr | None, bool] | None:
     """*node*, a relation that only filters a table, as that table.
 
     The table under the relation's name, and its filter over it -- none for
@@ -643,7 +657,31 @@ def _write_in(
     # The table's own column list, if it has one, still names its columns.
     written = table.copy()
     _call(written, alias)
-    return written, filter_
+    return written, filter_, repeats
+
+
+def _mark_repeats(select: exp.Select, repeated: bool) -> None:
+    """Join *select* to an UNNEST of two rows, if a relation repeated rows.
+
+    Written in as its table, a relation that repeats the table's rows would
+    look like the table, and a key compared in the reader (``ON ... AND
+    i.item_id = 1``) like one row per key. Beside an UNNEST the SELECT
+    proves no table kept once; the relationships still judge the joins.
+    """
+    if not repeated:
+        return
+    rows = exp.Unnest(
+        expressions=[
+            exp.Array(expressions=[exp.Literal.number(1), exp.Literal.number(2)])
+        ],
+        alias=exp.TableAlias(this=exp.to_identifier(REPEATS)),
+    )
+    select.append("joins", exp.Join(this=rows, kind="CROSS"))
+
+
+def marks_repeats(tree: exp.Expr) -> bool:
+    """Whether a rewrite marked a relation of *tree* as repeating rows."""
+    return any(node.alias_or_name == REPEATS for node in tree.find_all(exp.Unnest))
 
 
 def _repeats(node: exp.Expr) -> bool:
@@ -684,7 +722,8 @@ def _copies_in_place(select: exp.Select) -> None:
     FULL). A join by USING or NATURAL stays as written, naming columns by
     the relation's outputs. A relation that repeats its table's rows by an
     output (:func:`_generates_rows`) is written in this way across any join,
-    an inner one too, without its filter.
+    an inner one too, without its filter, and the SELECT is marked as
+    repeating rows (:func:`_mark_repeats`).
     """
     joins = select.args.get("joins") or []
     if any(
@@ -692,13 +731,15 @@ def _copies_in_place(select: exp.Select) -> None:
     ):
         return
     outer = not all(_plain(join) for join in joins)
+    repeated = False
     for join in joins:
         if _plain(join) and not _repeats(join.this):
             continue
         found = _write_in(select, join.this)
         if found is None:
             continue
-        written, filter_ = found
+        written, filter_, repeats = found
+        repeated = repeated or repeats
         join.set("this", written)
         if filter_ is None:
             continue
@@ -708,12 +749,17 @@ def _copies_in_place(select: exp.Select) -> None:
             on = join.args.get("on")
             join.set("on", exp.and_(on, filter_) if on is not None else filter_)
     from_ = _arg(select, "from")
-    if from_ is None or not (outer or _repeats(from_.this)):
-        return
-    found = _write_in(select, from_.this)
+    found = (
+        _write_in(select, from_.this)
+        if from_ is not None and (outer or _repeats(from_.this))
+        else None
+    )
     if found is None:
+        _mark_repeats(select, repeated)
         return
-    written, filter_ = found
+    written, filter_, repeats = found
+    _mark_repeats(select, repeated or repeats)
+    assert from_ is not None
     from_.set("this", written)
     if filter_ is None:
         return

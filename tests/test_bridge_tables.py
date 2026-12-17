@@ -1259,14 +1259,14 @@ def test_a_relation_that_repeats_its_rows_proves_nothing_by_its_filter(
     assert not school.validate(sql, dialect="duckdb").is_valid
 
 
-def test_generate_series_in_an_output_repeats_the_rows() -> None:
+def test_generate_series_over_an_aggregate_repeats_no_row_it_reads() -> None:
+    """PostgreSQL sums once and then emits the sum twice (ProjectSet above
+    Aggregate), as DuckDB and ClickHouse do: the order still counts once."""
     pinned = (
-        "SELECT SUM(o.total) FROM orders o "
+        "SELECT SUM(o.total), generate_series(1, 2) FROM orders o "
         "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
     )
     assert "orders" in _kept(pinned, dialect="postgres")
-    repeated = pinned.replace("SUM(o.total)", "SUM(o.total), generate_series(1, 2)")
-    assert _kept(repeated, dialect="postgres") == set()
 
 
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------

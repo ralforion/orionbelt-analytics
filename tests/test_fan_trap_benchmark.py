@@ -207,6 +207,30 @@ def test_a_count_of_a_join_narrowed_to_one_row_per_key_passes(
 
 
 @pytest.mark.parametrize(
+    "reader",
+    [
+        # A key compared in the reader, as the relation's filter was.
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id AND i.id = 1",
+        # Grouped by the line's key: each order's total twice per line.
+        "SELECT i.id, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.id GROUP BY i.id",
+    ],
+)
+def test_a_relation_that_repeats_its_rows_proves_no_key_in_its_reader(
+    bench: ModuleType, declared: Any, reader: str
+) -> None:
+    sql = (
+        "WITH order_items AS (SELECT id, order_id, UNNEST([1, 2]) AS tag "
+        f"FROM main.order_items) {reader}"
+    )
+    verdict, _, sketch = bench.judge(declared, sql)
+    assert verdict == "blocked"
+    # The rewrite's own marker is no sketch to hand back.
+    assert sketch is None
+
+
+@pytest.mark.parametrize(
     ("outputs", "verdict"),
     [
         # DuckDB names the second price price_1: i.price is the lines' price.

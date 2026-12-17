@@ -26,7 +26,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
-from .derived_inlining import Schema, inlined, worth_inlining
+from .derived_inlining import Schema, inlined, marks_repeats, worth_inlining
 from .fan_trap_examples import (
     SHAPE_LEGS,
     SHAPE_SEMI_JOIN,
@@ -6035,6 +6035,11 @@ class OBQCValidator:
                 if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
             ]
             findings_issues = [i for i in fan_traps if i.severity != OBQCSeverity.INFO]
+            if marks_repeats(variant):
+                # The sketch would carry the rewrite's marker: no query of
+                # the caller's.
+                for finding in scratch.fan_trap_findings:
+                    finding.pop("example", None)
             if len(findings_issues) != len(scratch.fan_trap_findings):
                 logger.debug("Fan-trap findings and issues do not pair; skipped")
                 continue
