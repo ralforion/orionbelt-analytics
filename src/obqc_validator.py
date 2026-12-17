@@ -2351,7 +2351,6 @@ class OBQCValidator:
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
             references = self._scope_references(select, cte_refs)
-            owner = partial(self._sole_owner, references=references)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2404,7 +2403,13 @@ class OBQCValidator:
             group_tables = self._group_tables(select, alias_map) if grouped else set()
             outer_tables = self._outer_tables(select, alias_map, group_tables)
 
-            for join in select.args.get("joins") or []:
+            for position, join in enumerate(select.args.get("joins") or []):
+                # An unqualified column is read among the relations its
+                # condition can see (_visible_references).
+                owner = partial(
+                    self._sole_owner,
+                    references=self._visible_references(select, position, references),
+                )
                 join_info: dict[str, Any] = {
                     "type": join.kind or "INNER",
                     "table": None,
@@ -2513,6 +2518,13 @@ class OBQCValidator:
                     )
                     where = select.args.get("where")
                     if where is not None:
+                        # WHERE sees every relation of the SELECT.
+                        owner = partial(
+                            self._sole_owner,
+                            references=self._visible_references(
+                                select, None, references
+                            ),
+                        )
                         join_info["compared_tables"] = self._compared_tables(
                             where, select, references, join.this, True, owner
                         )
@@ -2555,6 +2567,39 @@ class OBQCValidator:
             if derived.alias and derived.find_ancestor(exp.Select) is select:
                 references[derived.alias.lower()] = None
         return references
+
+    @staticmethod
+    def _visible_references(
+        select: exp.Select,
+        position: int | None,
+        references: dict[str, str | None],
+    ) -> dict[str, str | None]:
+        """The names and aliases a join's ON condition can read.
+
+        The ``FROM`` relation and the joins up to the one at *position*, the
+        way SQL resolves them: in ``FROM orders o JOIN order_items i ON
+        order_id = id JOIN users u ...`` the ``id`` is the order's, since
+        users is joined later. A SEMI or ANTI join before it only tests for
+        its table, whose columns are not read after it. With *position*
+        None, what ``WHERE`` reads: every relation but those.
+
+        Args:
+            select: The SELECT owning the joins.
+            position: The join's index among them, or None for WHERE.
+            references: The SELECT's names and aliases, resolved
+                (:meth:`_scope_references`).
+        """
+        joins = select.args.get("joins") or []
+        from_ = select.args.get("from_") or select.args.get("from")
+        nodes = [from_.this] if from_ is not None else []
+        last = len(joins) - 1 if position is None else position
+        for index, join in enumerate(joins[: last + 1]):
+            tested = (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+            if tested and (position is None or index < position):
+                continue
+            nodes.append(join.this)
+        names = {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
+        return {name: table for name, table in references.items() if name in names}
 
     def _sole_owner(self, column: str, references: dict[str, str | None]) -> str | None:
         """The name or alias an unqualified *column* is read through.

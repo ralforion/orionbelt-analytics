@@ -1948,7 +1948,14 @@ SHOP = [
     ),
     ITEMS,
     # Lines without a key of their own: "id" in a join to them is the order's.
-    _table("order_lines", ["order_id", "qty"], pk=[], fks=[_fk("order_id", "orders")]),
+    _table(
+        "order_lines",
+        ["order_id", "qty", "ref"],
+        pk=[],
+        fks=[_fk("order_id", "orders")],
+    ),
+    # Related to nothing, with a column of the same name as the lines' ref.
+    _table("audits", ["id", "ref"]),
 ]
 
 
@@ -2041,3 +2048,20 @@ def test_an_unqualified_key_makes_a_lookup(shop: OBQCValidator) -> None:
         "JOIN users u ON u.id = o.user_id JOIN addresses a ON a.user_id = u.id"
     )
     assert _row_counts(shop, sql) == ["addresses"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # users is joined later: the first ON reads orders.id alone.
+        "SELECT COUNT(*) FROM orders o JOIN order_lines l ON order_id = id "
+        "JOIN users u ON u.id = o.user_id",
+        # A SEMI join only tests for audits: its columns are not read after.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN audits x ON x.ref = o.id "
+        "JOIN order_lines l ON ref = o.id",
+    ],
+)
+def test_an_unqualified_column_is_read_among_the_relations_its_join_sees(
+    shop: OBQCValidator, sql: str
+) -> None:
+    assert _row_counts(shop, sql) == ["order_lines"]
