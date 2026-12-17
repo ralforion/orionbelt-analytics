@@ -57,22 +57,12 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
 
+from .group_grain import ROW_GENERATORS
+
 logger = logging.getLogger(__name__)
 
 #: Most queries built from one: one per choice of UNION ALL branches.
 MAX_VARIANTS = 32
-
-#: Functions that turn one row into several where a SELECT that keeps its
-#: rows selects them: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's
-#: explode (sqlglot's Explode and its kin), PostgreSQL's generate_series,
-#: Spark's inline. Over an aggregate they run after it, so OBQC's grouping
-#: rules read only Explode and Unnest there, as before.
-ROW_GENERATORS: tuple[type[exp.Expr], ...] = (
-    exp.Explode,
-    exp.Unnest,
-    exp.ExplodingGenerateSeries,
-    exp.Inline,
-)
 
 #: The alias of the UNNEST a rewrite joins where it wrote in a relation that
 #: repeats its table's rows (:func:`_copies_in_place`).

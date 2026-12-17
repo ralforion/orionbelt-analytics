@@ -1259,14 +1259,41 @@ def test_a_relation_that_repeats_its_rows_proves_nothing_by_its_filter(
     assert not school.validate(sql, dialect="duckdb").is_valid
 
 
-def test_generate_series_over_an_aggregate_repeats_no_row_it_reads() -> None:
-    """PostgreSQL sums once and then emits the sum twice (ProjectSet above
-    Aggregate), as DuckDB and ClickHouse do: the order still counts once."""
-    pinned = (
-        "SELECT SUM(o.total), generate_series(1, 2) FROM orders o "
-        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
-    )
-    assert "orders" in _kept(pinned, dialect="postgres")
+PINNED = "FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        # Summed once, then emitted twice (ProjectSet above Aggregate).
+        (f"SELECT SUM(o.total), generate_series(1, 2) {PINNED}", "postgres"),
+        (f"SELECT SUM(o.total), UNNEST([1, 2]) {PINNED}", "duckdb"),
+        (
+            f"SELECT o.id, SUM(o.total), arrayJoin([1, 2]) {PINNED} GROUP BY o.id",
+            "clickhouse",
+        ),
+    ],
+)
+def test_a_generator_in_an_output_runs_after_the_aggregate(
+    sql: str, dialect: str
+) -> None:
+    assert "orders" in _kept(sql, dialect=dialect)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Inside an aggregate, every row of the query twice (6, not 3).
+        f"SELECT SUM(o.total), SUM(arrayJoin([1, 2])) {PINNED}",
+        # Grouped by its output: [1, 1] puts each row twice in one group.
+        f"SELECT SUM(o.total) {PINNED} GROUP BY arrayJoin([1, 1])",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY a",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 1",
+        f"SELECT SUM(o.total) {PINNED} AND arrayJoin([1, 2]) > 0",
+    ],
+)
+def test_a_generator_the_aggregate_reads_repeats_its_rows(sql: str) -> None:
+    assert _kept(sql, dialect="clickhouse") == set()
 
 
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------

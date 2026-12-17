@@ -126,6 +126,66 @@ _BOTH, _FORWARD = "both", "forward"
 
 # Join kinds whose condition holds for every row they produce, one row per
 # match.
+#: Functions that turn one row into several where they are selected:
+#: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's explode (sqlglot's
+#: Explode and its kin), PostgreSQL's generate_series, Spark's inline.
+ROW_GENERATORS: tuple[type[exp.Expr], ...] = (
+    exp.Explode,
+    exp.Unnest,
+    exp.ExplodingGenerateSeries,
+    exp.Inline,
+)
+
+
+def _generator_repeats(select: exp.Select) -> bool:
+    """Whether a row generator of *select* repeats the rows it aggregates.
+
+    One in an output, outside any aggregate, runs after the aggregate:
+    PostgreSQL, DuckDB and ClickHouse sum once and repeat the sum, grouped
+    or not. Unless the GROUP BY reads it -- ``arrayJoin([1, 1]) AS a ...
+    GROUP BY a`` counts each row twice in ClickHouse -- or it stands
+    anywhere else: inside an aggregate, in WHERE or the GROUP BY, or as a
+    joined relation (``CROSS JOIN UNNEST(...)``), where every row is
+    repeated before it is aggregated.
+    """
+    group = select.args.get("group")
+    for node in select.find_all(*ROW_GENERATORS):
+        if node.find_ancestor(exp.Select) is not select:
+            continue
+        child, parent = node, node.parent
+        while parent is not None and parent is not select:
+            if isinstance(parent, exp.AggFunc):
+                return True
+            child, parent = parent, parent.parent
+        position = next(
+            (i for i, p in enumerate(select.expressions) if p is child), None
+        )
+        if position is None:
+            return True
+        if group is not None and _groups_by(group, child, position):
+            return True
+    return False
+
+
+def _groups_by(group: exp.Group, output: exp.Expr, position: int) -> bool:
+    """Whether *group* reads *output*, the SELECT's output at *position*."""
+    if group.args.get("all"):
+        return True
+    name = output.alias.lower() if isinstance(output, exp.Alias) else ""
+    for key in group.expressions:
+        if isinstance(key, exp.Literal) and not key.is_string:
+            if key.this == str(position + 1):
+                return True
+        elif (
+            isinstance(key, exp.Column)
+            and not key.table
+            and name
+            and key.name.lower() == name
+        ):
+            return True
+    return False
+
+
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
 
 
@@ -249,10 +309,7 @@ def _grain(
         ):
             return None
         group_keys = list(group.expressions)
-    if any(
-        node.find_ancestor(exp.Select) is select
-        for node in select.find_all(exp.Explode, exp.Unnest)
-    ):
+    if _generator_repeats(select):
         return None  # arrayJoin, UNNEST: rows multiplied before grouping
     tables = _tables(select, catalog, require_key)
     if tables is None:
