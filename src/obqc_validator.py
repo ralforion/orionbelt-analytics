@@ -198,7 +198,8 @@ FAN_TRAP_KINDS = (
 # is right for one question and wrong for another.
 WARNING_ONLY_KINDS = frozenset({KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE})
 
-# The XSD types of a column, by the kind of value src.group_grain compares.
+# The XSD types of a column, by the kind of value src.group_grain compares:
+# exact numbers apart from approximate ones, which round distinct keys alike.
 _XSD_KINDS = {
     **dict.fromkeys(
         (
@@ -208,8 +209,6 @@ _XSD_KINDS = {
             "short",
             "byte",
             "decimal",
-            "float",
-            "double",
             "nonnegativeinteger",
             "nonpositiveinteger",
             "positiveinteger",
@@ -219,8 +218,9 @@ _XSD_KINDS = {
             "unsignedshort",
             "unsignedbyte",
         ),
-        "number",
+        "exact",
     ),
+    **dict.fromkeys(("float", "double"), "approx"),
     **dict.fromkeys(("string", "normalizedstring", "token", "anyuri"), "text"),
     "date": "date",
     "datetime": "datetime",
@@ -230,11 +230,29 @@ _XSD_KINDS = {
 }
 
 
-def _value_kind(xsd_type: URIRef | None) -> str:
-    """The kind of value an XSD type holds, for src.group_grain; "" if unknown."""
-    if xsd_type is None:
+# SQL types the ontology writes as another XSD type -- a UUID or bytes as
+# xsd:string, an interval as xsd:integer -- whose values compare only with
+# their own kind: two strings cast to one UUID are one key.
+_SQL_KINDS = {
+    "uuid": "uuid",
+    "uniqueidentifier": "uuid",
+    "blob": "binary",
+    "binary": "binary",
+    "varbinary": "binary",
+    "bytea": "binary",
+    "bytes": "binary",
+    "interval": "interval",
+}
+
+
+def _value_kind(column: "ColumnSchema") -> str:
+    """The kind of value *column* holds, for src.group_grain; "" if unknown."""
+    sql_type = re.split(r"[^a-z]", (column.sql_data_type or "").lower(), maxsplit=1)
+    if sql_type[0] in _SQL_KINDS:
+        return _SQL_KINDS[sql_type[0]]
+    if column.xsd_type is None:
         return ""
-    return _XSD_KINDS.get(str(xsd_type).rsplit("#", 1)[-1].lower(), "")
+    return _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
 
 
 # Comparison operators that can relate two tables. A join condition is not
@@ -2541,7 +2559,7 @@ class OBQCValidator:
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
-                tuple(_value_kind(c.xsd_type) for c in table.columns.values()),
+                tuple(_value_kind(c) for c in table.columns.values()),
             )
 
         return catalog

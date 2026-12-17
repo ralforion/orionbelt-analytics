@@ -30,10 +30,12 @@ measured table's key alone has to fix the others: ``SUM(o.total)`` over
 ``orders JOIN payments p`` with ``p.id = (SELECT MAX(p2.id) ... WHERE
 p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 
-- a value of the column's own kind only (number, text, date, ...): any
-  other is cast, and a cast can make two keys one value -- '1' and '01'
-  are two text keys, and both equal 1. A join between columns of two
-  different kinds carries nothing either;
+- a value of the column's own kind only (an exact number, an approximate
+  one, text, a date, ...): any other is cast, and a cast can make two keys
+  one value -- '1' and '01' are two text keys and both equal 1, and the
+  BIGINT keys 9007199254740992 and 9007199254740993 both equal the double
+  9007199254740992e0. A join carries something only between columns known
+  to hold the same kind; a column of unknown kind fixes nothing;
 - in a scalar subquery, names resolved as SQL resolves them, from the
   innermost query out: a table answers to its alias when it has one, a
   bare column to the nearest table that has it; a subquery reading two
@@ -97,8 +99,9 @@ class Keyed:
     #: All of its columns, lower-cased.
     columns: tuple[str, ...]
     #: The kind of value each column holds, in the order of *columns*:
-    #: "number", "text", "date", "datetime", "time" or "boolean"; "" where
-    #: it is not known. Only a value of a key's own kind fixes the key.
+    #: "exact" (integer, decimal), "approx" (float, double), "text", "date",
+    #: "datetime", "time" or "boolean"; "" where it is not known. Only a
+    #: value of a key's own kind fixes the key.
     kinds: tuple[str, ...] = ()
 
     def kind(self, column: str) -> str:
@@ -387,7 +390,12 @@ def _sources(select: exp.Select, catalog: Catalog) -> dict[str, Keyed | None]:
     found: dict[str, Keyed | None] = {}
     for node in nodes:
         name = (getattr(node, "alias_or_name", "") or "").lower()
-        found[name] = catalog(node) if isinstance(node, exp.Table) else None
+        alias = node.args.get("alias")
+        renamed = isinstance(alias, exp.TableAlias) and bool(alias.args.get("columns"))
+        # A column alias list renames the table's columns: x.id may read
+        # another column, so none of them is known by its name.
+        known = isinstance(node, exp.Table) and not renamed
+        found[name] = catalog(node) if known else None
     return found
 
 
@@ -450,9 +458,13 @@ def _correlation(
 
 
 def _literal_kind(node: exp.Expr) -> str:
-    if isinstance(node, exp.Literal):
-        return "text" if node.is_string else "number"
-    return ""
+    """ "text", "exact" for a number written without an exponent, "approx"
+    for one written with it (``9007199254740992e0`` is a double); else ""."""
+    if not isinstance(node, exp.Literal):
+        return ""
+    if node.is_string:
+        return "text"
+    return "approx" if "e" in str(node.this).lower() else "exact"
 
 
 def _value_kind(subquery: exp.Subquery, catalog: Catalog) -> str:
@@ -499,8 +511,9 @@ def _equalities(
 
     A value fixes a column only when it is of the column's own kind. Any
     other is cast, and a cast can make two keys equal to one value: '1' and
-    '01' are two text keys and both equal 1. For the same reason a join
-    between columns of two different kinds carries nothing.
+    '01' are two text keys and both equal 1; a double rounds two BIGINT keys
+    to one. For the same reason a join carries something only between
+    columns known to hold the same kind.
     """
     select = names.select
     edges: list[tuple[Ref, Ref, str]] = []
@@ -515,7 +528,8 @@ def _equalities(
         left, right = test.this.unnest(), test.expression.unnest()
         a, b = names.certain(left), names.certain(right)
         if a and b:
-            if kind(a) and kind(b) and kind(a) != kind(b):
+            # Only between columns known to hold the same kind of value.
+            if not kind(a) or kind(a) != kind(b):
                 return
             if side == "":
                 edges.append((a, b, _BOTH))

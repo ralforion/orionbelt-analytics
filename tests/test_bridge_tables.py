@@ -539,7 +539,7 @@ def test_a_key_longer_than_the_pair_is_no_pair_key() -> None:
 
 
 def _kind(data_type: str) -> str:
-    return "text" if data_type.upper().startswith("VARCHAR") else "number"
+    return "text" if data_type.upper().startswith("VARCHAR") else "exact"
 
 
 def _catalog(node: Any) -> Keyed | None:
@@ -1109,10 +1109,10 @@ def test_an_outer_column_read_two_queries_down_counts() -> None:
 
 
 TEXT_KEYS = {
-    "orders": Keyed(("id",), ("id", "total"), ("number", "number")),
+    "orders": Keyed(("id",), ("id", "total"), ("exact", "exact")),
     # A key held as text: '1' and '01' are two keys, and equal to 1 both.
     "order_items": Keyed(
-        ("id",), ("id", "order_id", "qty"), ("text", "number", "number")
+        ("id",), ("id", "order_id", "qty"), ("text", "exact", "exact")
     ),
 }
 
@@ -1177,3 +1177,70 @@ def test_a_right_join_fixes_its_other_side_as_a_left_join_does(condition: str) -
         "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
     )
     assert "orders" not in _kept(sql)
+
+
+# --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
+
+BIG_KEYS = {
+    "orders": Keyed(("id",), ("id", "total"), ("exact", "exact")),
+    # 9007199254740992 and 9007199254740993 are two keys and one double.
+    "order_items": Keyed(
+        ("id",), ("id", "order_id", "w"), ("exact", "exact", "approx")
+    ),
+}
+
+
+def _kept_big_keys(sql: str) -> set[str]:
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert isinstance(select, sqlglot.exp.Select)
+    return kept_once(select, lambda node: BIG_KEYS.get(node.name))
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("9007199254740992", True),
+        ("9007199254740992.0", True),
+        ("9007199254740992e0", False),
+        ("(SELECT MAX(i2.w) FROM order_items i2 WHERE i2.order_id = o.id)", False),
+        ("(SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)", True),
+    ],
+)
+def test_an_exact_key_is_fixed_by_no_approximate_number(value: str, kept: bool) -> None:
+    """A double compares a BIGINT key by rounding it: two keys, one value."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE i.id = {value}"
+    )
+    assert ("orders" in _kept_big_keys(sql)) is kept
+
+
+def test_a_renamed_column_has_no_known_kind() -> None:
+    """``AS x(qty, order_id, id)`` swaps names: x.id reads the number qty.
+
+    Read by its name, x.id looked like the text key, and a number compared
+    with a text key passed as fixing it.
+    """
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(x.id) "
+        "FROM order_items AS x(qty, order_id, id) WHERE x.order_id = o.id)"
+    )
+    assert "orders" not in _kept_text_keys(sql)
+
+
+def test_a_join_carries_nothing_between_columns_of_unknown_kind() -> None:
+    """A line's key is (order_id, line_no): the join alone says which order."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.line_no = 1"
+    )
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    lines = Keyed(("order_id", "line_no"), ("order_id", "line_no"), ("exact", "exact"))
+    for order_id_kind, kept in (("exact", True), ("", False), ("text", False)):
+        catalog = {
+            "orders": Keyed(("id",), ("id", "total"), (order_id_kind, "exact")),
+            "order_items": lines,
+        }
+        found = kept_once(select, lambda node, c=catalog: c.get(node.name))
+        assert ("orders" in found) is kept, order_id_kind

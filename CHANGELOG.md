@@ -29,9 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order, but a total over the orders was blocked as a fan-trap. A column
   equal to a scalar subquery that reads at most one outer column is now
   fixed once that column is, and an aggregate without `GROUP BY` is judged
-  as one group. Only a value of the key's own kind fixes it (a text key
-  compared with a number is cast, and `'1'` and `'01'` both equal `1`),
-  names inside the subquery resolve scope by scope, and a `RIGHT JOIN` is
+  as one group. Only a value of the key's own kind fixes it -- exact and
+  approximate numbers apart (a text key compared with a number is cast, and
+  `'1'` and `'01'` both equal `1`; a double rounds two `BIGINT` keys to
+  one) -- and a join carries something only between columns known to hold
+  the same kind. Names inside the subquery resolve scope by scope, a
+  renamed table's columns are not read by name, and a `RIGHT JOIN` is
   judged like the `LEFT JOIN` it mirrors.
 
 ## [2.7.0] - 2026-12-07
