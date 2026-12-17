@@ -583,3 +583,37 @@ def test_a_correlated_column_still_reads_the_relations_table(
     )
     (merged,) = inlined(parsed, "duckdb")
     assert written in merged.sql("duckdb")
+
+
+@pytest.mark.parametrize(
+    ("relation", "written"),
+    [
+        (
+            "(SELECT t.order_id FROM order_items AS t(real_id, order_id, id) "
+            "WHERE t.id = 10) i",
+            "LEFT JOIN order_items AS i(real_id, order_id, id) ON i.order_id = o.id "
+            "AND i.id = 10",
+        ),
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x SEMI JOIN orders r ON r.id = x.order_id "
+            "WHERE x.qty = r.qty)) i",
+            "WHERE x.qty = i.qty",
+        ),
+        # The relation's own column list names its outputs by position.
+        (
+            "(SELECT order_id, id FROM order_items WHERE qty > 0) AS i(oid, line)",
+            "ON i.order_id = o.id AND i.qty > 0",
+        ),
+    ],
+)
+def test_names_keep_reading_what_they_read_once_written_in(
+    relation: str, written: str
+) -> None:
+    on = "i.oid" if "(oid, line)" in relation else "i.order_id"
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(o.total) FROM orders o LEFT JOIN {relation} ON {on} = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert written in merged.sql("duckdb")

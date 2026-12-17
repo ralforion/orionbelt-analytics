@@ -426,12 +426,45 @@ def _filtered_table(
     return table, (where.this if where is not None else None), outputs
 
 
-def _relation_names(select: exp.Select) -> set[str]:
-    """The names *select*'s own relations go by, lower-cased."""
+def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
+    """The names *select*'s relations go by where *at* stands, lower-cased.
+
+    In a join's ``ON``, ``FROM`` and the joins up to that one; anywhere
+    else, all of them. A relation a SEMI or ANTI join tests for is seen in
+    that join's ``ON`` only: DuckDB reads ``r.user_id`` in the ``WHERE``
+    after ``SEMI JOIN orders r`` as an enclosing query's ``r``. With *at*
+    None, every relation *select* declares.
+    """
+    joins = select.args.get("joins") or []
     from_ = _arg(select, "from")
     nodes = [from_.this] if from_ is not None else []
-    nodes += [join.this for join in select.args.get("joins") or []]
+    if at is None:
+        nodes += [join.this for join in joins]
+    else:
+        position = None
+        child, parent = at, at.parent
+        while parent is not None and parent is not select:
+            if isinstance(parent, exp.Join) and child is parent.args.get("on"):
+                index = next((i for i, j in enumerate(joins) if j is parent), None)
+                if index is not None:
+                    position = index
+            child, parent = parent, parent.parent
+        last = len(joins) - 1 if position is None else position
+        for index, join in enumerate(joins[: last + 1]):
+            tested = (join.kind or "").upper() in _TESTS
+            if tested and (position is None or index < position):
+                continue
+            nodes.append(join.this)
     return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
+
+
+def _call(relation: exp.Expr, name: str) -> None:
+    """Give *relation* the alias *name*, keeping a column alias list it has."""
+    alias = relation.args.get("alias")
+    if isinstance(alias, exp.TableAlias):
+        alias.set("this", exp.to_identifier(name))
+    else:
+        relation.set("alias", exp.TableAlias(this=exp.to_identifier(name)))
 
 
 def _free_alias(node: exp.Expr, target: str) -> None:
@@ -455,7 +488,7 @@ def _free_alias(node: exp.Expr, target: str) -> None:
             if column.table.lower() != target:
                 continue
             owner = column.find_ancestor(exp.Select)
-            while owner is not None and target not in _relation_names(owner):
+            while owner is not None and target not in _relation_names(owner, column):
                 owner = owner.find_ancestor(exp.Select)
             if owner is scope:
                 column.set("table", exp.to_identifier(fresh))
@@ -464,14 +497,15 @@ def _free_alias(node: exp.Expr, target: str) -> None:
         relations += [join.this for join in scope.args.get("joins") or []]
         for relation in relations:
             if (relation.alias_or_name or "").lower() == target:
-                relation.set("alias", exp.TableAlias(this=exp.to_identifier(fresh)))
+                _call(relation, fresh)
 
 
 def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
     """A copy of *node* that reads the relation's table as *alias*, or None.
 
     A column of *inner* is the table's wherever no SELECT between it and
-    *node* has a relation of that name -- a subquery's correlated
+    *node* shows it a relation of that name (:func:`_relation_names`) -- a
+    subquery's correlated
     ``o.user_id`` too, which, left as it was, would read whatever the reader
     calls ``o``. Unqualified at the top it is the table's as well, a SEMI or
     ANTI join showing no columns of its own; in a subquery, the subquery's.
@@ -486,7 +520,7 @@ def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
         scopes = []
         scope = column.find_ancestor(exp.Select)
         while scope is not None:
-            scopes.append(_relation_names(scope))
+            scopes.append(_relation_names(scope, column))
             scope = scope.find_ancestor(exp.Select)
         qualifier = column.table.lower()
         if not qualifier:
@@ -511,13 +545,24 @@ def _write_in(
 
     The table under the relation's name, and its filter over it. The
     SELECT's references to an output that renames or computes are written
-    as what it stands for: ``x.amt`` as ``x.amount``. None, and nothing
+    as what it stands for: ``x.amt`` as ``x.amount``, and a column list on
+    the relation names its outputs by position. A column list on the table
+    (``order_items AS t(real_id, amount)``) stays with it. None, and nothing
     changed, when *node* does more than filter a table, or when its filter
     or outputs cannot be read in the SELECT (:func:`_requalified`).
     """
     if not isinstance(node, exp.Subquery) or not node.alias:
         return None
-    found = _filtered_table(node.this)
+    body = node.this
+    listed = node.args["alias"].columns
+    if listed:
+        # The relation's column list names its outputs by position.
+        body = body.copy()
+        try:
+            _rename_outputs(body, [column.name for column in listed])
+        except _Abandon:
+            return None
+    found = _filtered_table(body)
     if found is None:
         return None
     table, condition, outputs = found
@@ -542,8 +587,9 @@ def _write_in(
         ):
             value = stands[column.name.lower()].copy()
             column.replace(value if isinstance(value, exp.Column) else exp.paren(value))
+    # The table's own column list, if it has one, still names its columns.
     written = table.copy()
-    written.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
+    _call(written, alias)
     return written, filter_
 
 

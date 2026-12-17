@@ -1217,6 +1217,29 @@ def test_a_correlated_filter_written_in_reads_its_own_table(
     assert not school.validate(sql, dialect="duckdb").is_valid
 
 
+@pytest.mark.parametrize(
+    "inner",
+    [
+        # id is the lines' qty here: the column list renames by position.
+        "SELECT t.order_id FROM order_items AS t(real_id, order_id, id) "
+        "WHERE t.id = 10",
+        # The WHERE after a SEMI join reads the enclosing r, the line.
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x SEMI JOIN orders r ON r.id = x.order_id "
+        "WHERE x.qty = r.qty)",
+    ],
+)
+def test_a_filter_written_in_keeps_what_its_names_read(
+    school: OBQCValidator, inner: str
+) -> None:
+    """Neither filter fixes one line per order; written in, both seemed to."""
+    sql = (
+        f"WITH order_items AS ({inner}) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
 
 BIG_KEYS = {
