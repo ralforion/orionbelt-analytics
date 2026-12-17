@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
+  package declared but never ran: before 30.0 `src/result_lineage.py` does
+  not import (`exp.Expr`), and older 30.x releases fail parts of the test
+  suite -- on 30.0, the read-only SQL gate's refusal of ClickHouse's
+  `file()` among them. The lock and the Docker image already used 30.40.
 - **OBQC no longer blocks a total across a join that repeats no row.**
   `SUM(o.total)` across a `SEMI` or `ANTI` join was blocked as if each order
   were repeated once per line; so were `ASOF`, `POSITIONAL` and ClickHouse
