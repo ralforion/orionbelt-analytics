@@ -1967,6 +1967,74 @@ class TestSingleFanOutMeasure(unittest.TestCase):
         )
 
 
+class TestDistinctMeasureAcrossFanOut(unittest.TestCase):
+    """SUM or AVG of DISTINCT values across a join that repeats their rows.
+
+    DISTINCT undoes the repeat by value, not by row: two orders of the same
+    total count once. The same SQL is right where the distinct values are the
+    question, so it warns and never blocks.
+    """
+
+    JOIN = "FROM orders o JOIN order_items i ON i.order_id = o.id "
+
+    def setUp(self):
+        self.graph, self.base_uri = create_sample_ontology_graph()
+        self.validator = OBQCValidator()
+        self.validator.load_ontology(self.graph, self.base_uri)
+
+    def _kinds(self, sql: str) -> list[str]:
+        return [f["kind"] for f in self.validator.validate(sql).fan_trap_findings]
+
+    def test_a_distinct_sum_of_the_one_side_warns(self):
+        for aggregate in ("SUM(DISTINCT o.total)", "AVG(DISTINCT o.total)"):
+            with self.subTest(aggregate=aggregate):
+                result = self.validator.validate(
+                    f"SELECT o.user_id, {aggregate} " + self.JOIN + "GROUP BY o.user_id"
+                )
+                self.assertTrue(result.is_valid)
+                self.assertEqual(
+                    [f["kind"] for f in result.fan_trap_findings],
+                    ["distinct_measure_across_fan_out"],
+                )
+                (issue,) = [
+                    i
+                    for i in result.issues
+                    if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
+                ]
+                self.assertEqual(issue.severity, OBQCSeverity.WARNING)
+                self.assertIn("DISTINCT drops equal values", issue.message)
+                self.assertFalse(result.to_dict()["obqc_fan_trap"]["blocking"])
+
+    def test_next_to_a_plain_sum_it_still_blocks(self):
+        kinds = self._kinds(
+            "SELECT o.user_id, SUM(o.total), AVG(DISTINCT o.total) "
+            + self.JOIN
+            + "GROUP BY o.user_id"
+        )
+        self.assertEqual(
+            sorted(kinds), ["distinct_measure_across_fan_out", "measure_across_fan_out"]
+        )
+
+    def test_what_distinct_gets_right_is_left_alone(self):
+        for sql in (
+            # The many side's own values: the join repeats none of its rows.
+            "SELECT o.id, SUM(DISTINCT i.quantity) " + self.JOIN + "GROUP BY o.id",
+            # A key: its values are its rows.
+            "SELECT o.user_id, SUM(DISTINCT o.id) " + self.JOIN + "GROUP BY o.user_id",
+            # One order per group: its total once, DISTINCT or not.
+            "SELECT o.id, SUM(DISTINCT o.total) " + self.JOIN + "GROUP BY o.id",
+            "SELECT SUM(DISTINCT o.total) " + self.JOIN + "WHERE o.id = 7",
+            # Counting distinct values is what COUNT(DISTINCT ...) says.
+            "SELECT o.user_id, COUNT(DISTINCT o.total) "
+            + self.JOIN
+            + "GROUP BY o.user_id",
+            # No join, nothing repeated.
+            "SELECT o.user_id, SUM(DISTINCT o.total) FROM orders o GROUP BY o.user_id",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self._kinds(sql), [])
+
+
 class TestWindowFunctions(unittest.TestCase):
     """A windowed aggregate collapses no rows, so it imposes no GROUP BY."""
 

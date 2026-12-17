@@ -12,7 +12,7 @@ and fan-trap patterns without using LLM.
 import logging
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
@@ -34,7 +34,7 @@ from .fan_trap_examples import (
     semi_join,
     union_all_legs,
 )
-from .group_grain import Keyed, kept_once, output_at
+from .group_grain import Keyed, kept_once, one_row_per_group, output_at
 from .name_suggestions import (
     LIMIT,
     Match,
@@ -178,6 +178,7 @@ KIND_MEASURE_ACROSS_FAN_OUT = "measure_across_fan_out"
 KIND_DISJOINT_FACTS = "disjoint_facts"
 KIND_MULTIPLE_FAN_OUT_JOINS = "multiple_fan_out_joins"
 KIND_CONDITIONAL_ROW_COUNT = "conditional_row_count"
+KIND_DISTINCT_MEASURE = "distinct_measure_across_fan_out"
 
 #: Appended to a fan-trap suggestion whose finding carries a sketch.
 SKETCH_NOTE = (
@@ -190,7 +191,188 @@ FAN_TRAP_KINDS = (
     KIND_DISJOINT_FACTS,
     KIND_MULTIPLE_FAN_OUT_JOINS,
     KIND_CONDITIONAL_ROW_COUNT,
+    KIND_DISTINCT_MEASURE,
 )
+
+# Kinds that are reported without blocking, whatever the policy: the same SQL
+# is right for one question and wrong for another.
+WARNING_ONLY_KINDS = frozenset({KIND_CONDITIONAL_ROW_COUNT, KIND_DISTINCT_MEASURE})
+
+# The XSD types of a column, by the kind of value src.group_grain compares:
+# exact numbers apart from approximate ones, which round distinct keys alike.
+_XSD_KINDS = {
+    **dict.fromkeys(
+        (
+            "integer",
+            "int",
+            "long",
+            "short",
+            "byte",
+            "decimal",
+            "nonnegativeinteger",
+            "nonpositiveinteger",
+            "positiveinteger",
+            "negativeinteger",
+            "unsignedlong",
+            "unsignedint",
+            "unsignedshort",
+            "unsignedbyte",
+        ),
+        "exact",
+    ),
+    **dict.fromkeys(("float", "double"), "approx"),
+    **dict.fromkeys(("string", "normalizedstring", "token", "anyuri"), "text"),
+    # xsd:dateTime and xsd:time have no kind, as their SQL types have none.
+    "date": "date",
+    "boolean": "boolean",
+}
+
+
+# A column's SQL type, by the kind of value src.group_grain compares. Read
+# before its XSD type, which says what the column means rather than how the
+# database compares it: the ontology writes a DOUBLE named like a count
+# (last_item_number) as xsd:integer, and a UUID or bytes as xsd:string.
+_SQL_KINDS = {
+    **dict.fromkeys(
+        (
+            "int",
+            "integer",
+            "bigint",
+            "smallint",
+            "tinyint",
+            "mediumint",
+            "ubigint",
+            "uinteger",
+            "usmallint",
+            "utinyint",
+            "int2",
+            "int4",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "serial",
+            "smallserial",
+            "bigserial",
+            "decimal",
+            "numeric",
+            "number",
+            "dec",
+            "decimal32",
+            "decimal64",
+            "decimal128",
+            "decimal256",
+            "bignumeric",
+            "bigdecimal",
+        ),
+        "exact",
+    ),
+    # 128- and 256-bit integers have no kind, so they prove no key: DuckDB
+    # meets a HUGEINT and a UHUGEINT as a DOUBLE, which rounds two keys to
+    # one, and how each database compares them with other integers is not
+    # something to rely on.
+    **dict.fromkeys(
+        (
+            "float",
+            "float4",
+            "float8",
+            "float16",
+            "float32",
+            "float64",
+            "double",
+            "real",
+            "binary_float",
+            "binary_double",
+            "bfloat16",
+        ),
+        "approx",
+    ),
+    **dict.fromkeys(
+        (
+            "char",
+            "character",
+            "varchar",
+            "varchar2",
+            "nchar",
+            "nvarchar",
+            "nvarchar2",
+            "bpchar",
+            "text",
+            "tinytext",
+            "mediumtext",
+            "longtext",
+            "string",
+            "clob",
+            "nclob",
+            "fixedstring",
+            "citext",
+        ),
+        "text",
+    ),
+    **dict.fromkeys(("uuid", "uniqueidentifier"), "uuid"),
+    **dict.fromkeys(
+        (
+            "blob",
+            "tinyblob",
+            "mediumblob",
+            "longblob",
+            "binary",
+            "varbinary",
+            "bytea",
+            "bytes",
+        ),
+        "binary",
+    ),
+    "interval": "interval",
+    # A date compares as a date. A timestamp or time of day has no kind: one
+    # with a time zone and one without convert through the session's zone,
+    # where a daylight-saving change makes two local times one instant
+    # (02:30 and 03:30 on 29 March 2026 in Europe/Berlin), and which is
+    # which depends on the database -- TIMESTAMP has a zone in MySQL,
+    # BigQuery and Databricks and none in PostgreSQL and DuckDB.
+    **dict.fromkeys(("date", "date32"), "date"),
+    **dict.fromkeys(("bool", "boolean"), "boolean"),
+}
+
+#: Wrappers around a ClickHouse type that change nothing about comparing it.
+_SQL_TYPE_WRAPPER = re.compile(r"^(?:nullable|lowcardinality)\s*\((.*)\)$")
+
+
+def _sql_kind(sql_type: str) -> str:
+    """The kind of value a SQL type holds; "" when the type is not known."""
+    written = (sql_type or "").strip().lower()
+    while wrapped := _SQL_TYPE_WRAPPER.match(written):
+        written = wrapped.group(1).strip()
+    name = re.match(r"[a-z_][a-z0-9_]*", written)
+    return _SQL_KINDS.get(name.group(0), "") if name else ""
+
+
+#: Dialects whose text equality may match keys their unique index keeps
+#: apart. DuckDB checks a key byte for byte but compares by the column's
+#: collation: 'a' and 'A' are two keys of a VARCHAR COLLATE NOCASE column,
+#: and both equal 'a' -- and its catalog reports that column as VARCHAR.
+_TEXT_KEYS_MERGE = frozenset({"duckdb"})
+
+
+def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
+    """The kind of value *column* holds, for src.group_grain; "" if unknown.
+
+    The SQL type first; the XSD type only for a column whose SQL type the
+    ontology does not state. Text has no kind where its equality may merge
+    keys (:data:`_TEXT_KEYS_MERGE`).
+    """
+    if column.sql_type_declared and column.sql_data_type:
+        kind = _sql_kind(column.sql_data_type)
+    elif column.xsd_type is None:
+        kind = ""
+    else:
+        kind = _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
+    return "" if kind == "text" and dialect in _TEXT_KEYS_MERGE else kind
+
 
 # Comparison operators that can relate two tables. A join condition is not
 # always an equality: "ON a.starts < b.ends" is an ordinary theta join.
@@ -472,6 +654,9 @@ class ColumnSchema:
     table_name: str
     sql_data_type: str
     xsd_type: URIRef | None = None
+    # Whether the ontology states the SQL type (oba:sqlDataType). Without it
+    # sql_data_type reads "VARCHAR", which is no fact about the column.
+    sql_type_declared: bool = True
     is_nullable: bool = True
     is_primary_key: bool = False
     is_foreign_key: bool = False
@@ -623,6 +808,11 @@ def prepare_ontology(ontology_graph: Graph, base_uri: str) -> PreparedOntology:
 _GROUPING_SET_CONSTRUCTS = (exp.Rollup, exp.Cube, exp.GroupingSets)
 
 
+#: The connection a validator's list of 128-bit integer columns came from,
+#: before any did.
+_NOT_ASKED = object()
+
+
 class OBQCValidator:
     """Ontology-Based Query Check validator.
 
@@ -641,6 +831,15 @@ class OBQCValidator:
 
     def __init__(self) -> None:
         self._schema_cache: OntologySchema | None = None
+        # DuckDB's 128-bit integer columns as the database reports them, by
+        # lower-cased (schema, table, column): an ontology built before
+        # discovery kept their names (one restored from a workspace) calls
+        # them INTEGER. {} until told -- the ontology is trusted -- and None
+        # when the database could not say, when no column the ontology calls
+        # INTEGER proves a key on DuckDB. _wide_for is the connection the
+        # list came from. See note_wide_integers().
+        self._wide_integers: dict[tuple[str, str, str], str] | None = {}
+        self._wide_for: object = _NOT_ASKED
         self._graph: Graph | None = None
         self._base_uri: Namespace | None = None
         self._oba_ns: Namespace | None = None
@@ -1009,13 +1208,12 @@ class OBQCValidator:
             if column_name and table_name:
                 table_key = table_name.lower()
                 if table_key in schema.tables:
+                    declared_type = self._get_literal(subject, self._oba_ns.sqlDataType)
                     col_schema = ColumnSchema(
                         name=column_name,
                         table_name=table_name,
-                        sql_data_type=self._get_literal(
-                            subject, self._oba_ns.sqlDataType
-                        )
-                        or "VARCHAR",
+                        sql_data_type=declared_type or "VARCHAR",
+                        sql_type_declared=bool(declared_type),
                         is_nullable=self._get_bool(
                             subject, self._oba_ns.isNullable, True
                         ),
@@ -1301,7 +1499,7 @@ class OBQCValidator:
         self._extract_ctes(parsed, result, cte_refs)
         self._extract_tables(parsed, result, cte_refs)
         self._extract_columns(parsed, result, dialect, cte_refs)
-        self._extract_joins(parsed, result, cte_refs)
+        self._extract_joins(parsed, result, cte_refs, sqlglot_dialect)
         self._extract_aggregations(parsed, result)
 
         # Run validation rules
@@ -2122,7 +2320,11 @@ class OBQCValidator:
         return False
 
     def _extract_joins(
-        self, parsed: exp.Expr, result: OBQCResult, cte_refs: set[int]
+        self,
+        parsed: exp.Expr,
+        result: OBQCResult,
+        cte_refs: set[int],
+        dialect: str = "",
     ) -> None:
         """Extract join information from parsed query."""
         # Alias maps are built per SELECT. Table aliases are scoped to the
@@ -2164,10 +2366,17 @@ class OBQCValidator:
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
             counted_tables = self._counted_tables(select, alias_map)
+            # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
+            # row changes those, but equal values of two rows count once.
+            distinct_tables = (
+                self._distinct_measure_tables(select, alias_map, cte_refs, dialect)
+                if scope_aggregates and select.args.get("joins")
+                else set()
+            )
             # Tables whose rows this SELECT's GROUP BY keeps once per group:
             # a fan-out join cannot inflate what is taken from them.
             grain_kept = (
-                self._kept_once(select, cte_refs)
+                self._kept_once(select, cte_refs, dialect)
                 if scope_aggregates and select.args.get("joins")
                 else set()
             )
@@ -2205,6 +2414,7 @@ class OBQCValidator:
                     # Tables this SELECT sums or averages over, lower-cased.
                     "measure_tables": measure_tables,
                     "counted_tables": counted_tables,
+                    "distinct_measure_tables": distinct_tables,
                     "kept_once": grain_kept,
                     # LEFT, RIGHT, FULL, or "" for an inner join. "type" holds
                     # the join's kind, which sqlglot leaves empty for a LEFT
@@ -2456,7 +2666,9 @@ class OBQCValidator:
                 return tuple(columns)
         return ()
 
-    def _kept_once(self, select: exp.Select, cte_refs: set[int]) -> set[str]:
+    def _kept_once(
+        self, select: exp.Select, cte_refs: set[int], dialect: str = ""
+    ) -> set[str]:
         """Tables of *select* whose rows its GROUP BY keeps once per group.
 
         See :mod:`src.group_grain`: credits summed per student across a bridge
@@ -2464,7 +2676,82 @@ class OBQCValidator:
         """
         if self._schema_cache is None:
             return set()
-        tables = self._schema_cache.tables
+        return kept_once(select, self._grain_catalog(cte_refs, dialect), dialect)
+
+    def _one_row_per_group(
+        self, select: exp.Select, cte_refs: set[int], dialect: str = ""
+    ) -> set[str]:
+        """Tables of *select* of which each group holds one row.
+
+        See :func:`src.group_grain.one_row_per_group`.
+        """
+        if self._schema_cache is None:
+            return set()
+        return one_row_per_group(
+            select, self._grain_catalog(cte_refs, dialect), dialect
+        )
+
+    def needs_wide_integers(self, connection: object = None) -> bool:
+        """Whether *connection* has yet to say which columns are 128-bit integers.
+
+        Args:
+            connection: What identifies the connection; a list another one
+                gave is no answer for it.
+        """
+        return self._wide_for != connection
+
+    def note_wide_integers(
+        self,
+        columns: dict[tuple[str, str, str], str] | None,
+        connection: object = None,
+    ) -> None:
+        """What *connection*'s database says its 128-bit integer columns are.
+
+        A HUGEINT and a UHUGEINT compare as DOUBLE on DuckDB, which merges two
+        keys, so a 128-bit integer proves no key -- and an ontology built
+        before discovery kept their names calls both INTEGER. A column whose
+        table and name are those of a 128-bit integer column in any schema of
+        *columns* (by (schema, table, column), as ``wide_integer_columns()``
+        returns them) proves no key, whatever the ontology calls it: which
+        table a reference reads is DuckDB's to resolve. None when the database could not say: then no
+        column the ontology calls INTEGER proves a key on DuckDB, and the
+        question stays open for the next query -- unless this connection has
+        answered already (a lookup that ran beside it), whose answer stands.
+
+        Args:
+            columns: The 128-bit integer columns, or None.
+            connection: What identifies the connection they came from.
+        """
+        if columns is None:
+            if self._wide_for != connection:
+                self._wide_integers = None
+            return
+        self._wide_integers = {
+            (schema.lower(), table.lower(), column.lower()): sql_type
+            for (schema, table, column), sql_type in columns.items()
+        }
+        self._wide_for = connection
+
+    def _grain_catalog(
+        self, cte_refs: set[int], dialect: str = ""
+    ) -> Callable[[exp.Table], Keyed | None]:
+        """Keys and columns of a table reference, for :mod:`src.group_grain`."""
+        tables = self._schema_cache.tables if self._schema_cache else {}
+        wide = self._wide_integers
+        # (table, column) of every 128-bit integer column, in any schema:
+        # which table a reference reads -- schema, catalog, search path --
+        # is DuckDB's to resolve, so a column of that name anywhere counts.
+        wide_names = {key[1:] for key in wide or {}}
+
+        def kind(table: str, column: ColumnSchema) -> str:
+            if dialect == "duckdb":
+                if (table, column.name.lower()) in wide_names:
+                    return ""
+                # Unconfirmed: INTEGER may be how old reflection named a
+                # HUGEINT or a UHUGEINT.
+                if wide is None and column.sql_data_type.strip().upper() == "INTEGER":
+                    return ""
+            return _value_kind(column, dialect)
 
         def catalog(node: exp.Table) -> Keyed | None:
             if self._is_cte_reference(node, cte_refs):
@@ -2472,12 +2759,14 @@ class OBQCValidator:
             table = tables.get(node.name.lower())
             if table is None:
                 return None
+            name = node.name.lower()
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
+                tuple(kind(name, c) for c in table.columns.values()),
             )
 
-        return kept_once(select, catalog)
+        return catalog
 
     @staticmethod
     def _column_comparisons(
@@ -2789,6 +3078,60 @@ class OBQCValidator:
                     tables.add(owners[0])
 
         return tables
+
+    def _distinct_measure_tables(
+        self,
+        select: exp.Select,
+        alias_map: dict[str, str],
+        cte_refs: set[int],
+        dialect: str = "",
+    ) -> set[str]:
+        """Tables whose values a SUM or AVG of this SELECT adds up DISTINCT.
+
+        ``SUM(DISTINCT o.total)`` reads the same answer however often a join
+        repeats an order, which is why it gets written across one. But it
+        drops equal values, not repeated rows: two orders of the same total
+        count once. Left out are a table's key, whose values are its rows,
+        and a table of which each group holds one row anyway, where the two
+        agree (:func:`src.group_grain.one_row_per_group`). ``COUNT(DISTINCT
+        ...)`` counts values, which is what it says, and a window adds up
+        across the groups.
+
+        Args:
+            select: The SELECT to inspect.
+            alias_map: This scope's alias -> table name map.
+            cte_refs: ids of the table references that name a CTE.
+            dialect: The sqlglot dialect.
+
+        Returns:
+            Lower-cased table names.
+        """
+        if self._schema_cache is None:
+            return set()
+        tables = self._schema_cache.tables
+        found: set[str] = set()
+        for agg in self._own_aggregates(select):
+            if not (
+                isinstance(agg, (exp.Sum, exp.Avg))
+                and isinstance(agg.this, exp.Distinct)
+                and agg.find_ancestor(exp.Window) is None
+            ):
+                continue
+            for column in self._value_columns(agg.this):
+                if column.table:
+                    resolved = alias_map.get(column.table.lower())
+                    owners = [resolved.lower()] if resolved else []
+                else:
+                    owners = self._tables_declaring(column.name, alias_map)
+                if len(owners) != 1:
+                    continue
+                table = tables.get(owners[0])
+                key = [k.lower() for k in table.primary_keys] if table else []
+                if key != [column.name.lower()]:
+                    found.add(owners[0])
+        if found:
+            found -= self._one_row_per_group(select, cte_refs, dialect)
+        return found
 
     def _group_tables(
         self, select: exp.Select, alias_map: dict[str, str]
@@ -5171,6 +5514,54 @@ class OBQCValidator:
 
         return list(findings.values())
 
+    def _flag_distinct_measures(self, result: OBQCResult) -> None:
+        """Rule: DISTINCT values added up across a fan-out join (WARNING).
+
+        ``SELECT o.customer_id, SUM(DISTINCT o.total) FROM orders o JOIN
+        order_items oi ON oi.order_id = o.id GROUP BY 1`` undoes the repeat of
+        each order by value: a customer with two orders of the same total gets
+        one of them. The same SQL is right where the distinct values are the
+        question, so it warns and never blocks.
+
+        Args:
+            result: Result carrying the extracted joins.
+        """
+        for finding in self._inflated_measures(
+            result, key="distinct_measure_tables", kind=KIND_DISTINCT_MEASURE
+        ):
+            finding.pop("_via", None)
+            result.fan_trap_risk = True
+            result.fan_trap_findings.append(finding)
+            measure, fanning = finding["measure_table"], finding["fan_out_table"]
+            inferred = (
+                f" This rests on {finding['relationship']}, inferred from column "
+                "names and not checked on the data."
+                if finding["assumed"]
+                else ""
+            )
+            result.issues.append(
+                OBQCIssue(
+                    issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
+                    severity=OBQCSeverity.WARNING,
+                    message=(
+                        f"DISTINCT values of '{measure}' added up across the join "
+                        f"to '{fanning}', which the ontology puts on the many side "
+                        f"of '{measure}'. DISTINCT drops equal values, not the "
+                        f"repeated {measure} rows: two {measure} rows with the "
+                        "same value count once." + inferred
+                    ),
+                    location="Query structure",
+                    suggestion=(
+                        f"Add up {measure} without DISTINCT, over one row per "
+                        f"{measure}: filter with EXISTS instead of joining "
+                        f"{fanning}, or aggregate {fanning} by its join key in a "
+                        "CTE first. If the distinct values are the question, the "
+                        "result is right."
+                    ),
+                    related_entities=sorted({measure, fanning}),
+                )
+            )
+
     #: Said of a fan-trap found once a CTE or derived table is written in.
     INLINED_NOTE = (
         " The join is inside a CTE or derived table, and the query reading it "
@@ -5206,7 +5597,7 @@ class OBQCValidator:
             refs: set[int] = set()
             self._extract_ctes(variant, scratch, refs)
             self._extract_tables(variant, scratch, refs)
-            self._extract_joins(variant, scratch, refs)
+            self._extract_joins(variant, scratch, refs, dialect)
             self._detect_fan_trap(scratch, blocking=blocking, dialect=dialect)
             fan_traps = [
                 i
@@ -5240,7 +5631,7 @@ class OBQCValidator:
                 if (
                     not blocking
                     and not finding.get("assumed")
-                    and finding["kind"] != KIND_CONDITIONAL_ROW_COUNT
+                    and finding["kind"] not in WARNING_ONLY_KINDS
                 ):
                     result.fan_trap_overridden = True
             for note in fan_traps:
@@ -5375,14 +5766,15 @@ class OBQCValidator:
         # the same answer however many times its rows are repeated, so no join
         # shape makes it wrong -- and blocking it contradicted the rule that
         # those aggregates survive a fan-out.
+        if len(result.parsed_tables) < 2 or self._schema_cache is None:
+            return
+
+        # Before the scopes below are narrowed: a SELECT that adds up DISTINCT
+        # values only is no scope duplication corrupts, which is the point.
+        self._flag_distinct_measures(result)
+
         aggregating_joins = [j for j in result.parsed_joins if j.get("scope_sensitive")]
         if not aggregating_joins:
-            return
-
-        if len(result.parsed_tables) < 2:
-            return
-
-        if self._schema_cache is None:
             return
 
         self._note_assumed_keys(result)

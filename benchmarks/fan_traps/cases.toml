@@ -822,3 +822,139 @@ truth = """
 SELECT SUM(tuition) FROM students
 WHERE id IN (SELECT student_id FROM student_courses)
 """
+
+# --- A joined table narrowed to one row per key --------------------------------
+
+[[case]]
+id = "order-value-per-customer-latest-payment"
+pattern = "one row per key, by a subquery"
+question = "Per customer: total value of their orders that have a payment."
+expect = "right"
+sql = """
+SELECT o.customer_id, SUM(o.total) AS order_value
+FROM orders o
+JOIN payments p ON p.order_id = o.id
+    AND p.id = (SELECT MAX(p2.id) FROM payments p2 WHERE p2.order_id = o.id)
+GROUP BY o.customer_id
+"""
+truth = """
+SELECT customer_id, SUM(total) FROM orders
+WHERE id IN (SELECT order_id FROM payments) GROUP BY customer_id
+"""
+
+[[case]]
+id = "order-value-of-one-line"
+pattern = "one row by its key"
+question = "Value of the order that order line 5 belongs to."
+expect = "right"
+sql = """
+SELECT SUM(o.total)
+FROM orders o
+JOIN order_items oi ON oi.order_id = o.id
+WHERE oi.id = 5
+"""
+truth = """
+SELECT total FROM orders WHERE id = (SELECT order_id FROM order_items WHERE id = 5)
+"""
+
+# --- More places a repeated measure hides ------------------------------------------
+
+[[case]]
+id = "customers-over-600-with-items"
+pattern = "fan-trap in HAVING"
+question = "Customers whose orders with items are worth more than 600 in total."
+expect = "wrong"
+sql = """
+SELECT o.customer_id
+FROM orders o
+JOIN order_items oi ON oi.order_id = o.id
+GROUP BY o.customer_id
+HAVING SUM(o.total) > 600
+"""
+truth = """
+SELECT customer_id FROM orders
+WHERE id IN (SELECT order_id FROM order_items)
+GROUP BY customer_id HAVING SUM(total) > 600
+"""
+
+[[case]]
+id = "order-value-per-order-across-items"
+pattern = "fan-trap, grouped by the one side's key"
+question = "Value of each order that has items."
+expect = "wrong"
+sql = """
+SELECT o.id, SUM(o.total) AS order_value
+FROM orders o
+JOIN order_items oi ON oi.order_id = o.id
+GROUP BY o.id
+"""
+truth = """
+SELECT id, total FROM orders WHERE id IN (SELECT order_id FROM order_items)
+"""
+
+[[case]]
+id = "paid-orders-value-through-a-derived-table"
+pattern = "fan-trap in a derived table"
+question = "Per customer: total value of their orders that have a payment."
+expect = "wrong"
+sql = """
+SELECT customer_id, SUM(total) AS order_value
+FROM (
+    SELECT o.customer_id, o.total
+    FROM orders o
+    JOIN payments p ON p.order_id = o.id
+) x
+GROUP BY customer_id
+"""
+truth = """
+SELECT customer_id, SUM(total) FROM orders
+WHERE id IN (SELECT order_id FROM payments) GROUP BY customer_id
+"""
+
+[[case]]
+id = "avg-distinct-order-per-customer"
+pattern = "distinct average"
+question = "Per customer: average value of their orders that have items."
+expect = "wrong"
+sql = """
+SELECT o.customer_id, AVG(DISTINCT o.total) AS average_order
+FROM orders o
+JOIN order_items oi ON oi.order_id = o.id
+GROUP BY o.customer_id
+"""
+truth = """
+SELECT customer_id, AVG(total) FROM orders
+WHERE id IN (SELECT order_id FROM order_items) GROUP BY customer_id
+"""
+
+[[case]]
+id = "paid-orders-count-star"
+pattern = "count-star"
+question = "Per customer: how many of their orders have a payment."
+expect = "wrong"
+sql = """
+SELECT o.customer_id, COUNT(*) AS paid_orders
+FROM orders o
+JOIN payments p ON p.order_id = o.id
+GROUP BY o.customer_id
+"""
+truth = """
+SELECT customer_id, COUNT(*) FROM orders
+WHERE id IN (SELECT order_id FROM payments) GROUP BY customer_id
+"""
+
+[[case]]
+id = "items-per-category-count-star"
+pattern = "count-star of the many side"
+question = "How many order lines each product category has."
+expect = "right"
+sql = """
+SELECT p.category, COUNT(*) AS lines
+FROM order_items oi
+JOIN products p ON p.id = oi.product_id
+GROUP BY p.category
+"""
+truth = """
+SELECT p.category, COUNT(oi.id) FROM order_items oi
+JOIN products p ON p.id = oi.product_id GROUP BY p.category
+"""

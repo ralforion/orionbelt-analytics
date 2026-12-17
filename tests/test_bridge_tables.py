@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 import sqlglot
 from fastmcp import Client
+from rdflib import Literal
+from rdflib.namespace import RDFS
 
 import src.main as main_module
 import src.server_state as state_module
@@ -538,6 +540,10 @@ def test_a_key_longer_than_the_pair_is_no_pair_key() -> None:
 # --- The rule on its own -------------------------------------------------------------
 
 
+def _kind(data_type: str) -> str:
+    return "text" if data_type.upper().startswith("VARCHAR") else "exact"
+
+
 def _catalog(node: Any) -> Keyed | None:
     table = {t.name: t for t in SCHOOL}.get(node.name)
     if table is None:
@@ -545,6 +551,7 @@ def _catalog(node: Any) -> Keyed | None:
     return Keyed(
         tuple(k.lower() for k in table.primary_keys),
         tuple(c.name.lower() for c in table.columns),
+        tuple(_kind(c.data_type) for c in table.columns),
     )
 
 
@@ -621,8 +628,6 @@ def test_a_grouping_key_may_be_a_position_or_an_output_name() -> None:
         "JOIN (SELECT * FROM courses) d ON d.id = sc.course_id GROUP BY s.id",
         "SELECT s.id, SUM(u.n) FROM students s JOIN unknown_t u ON u.id = s.id "
         "GROUP BY s.id",
-        # No grouping at all.
-        "SELECT SUM(c.credits) " + THROUGH,
         # Joins that match rows by other rules than every row's equality.
         "SELECT s.id, SUM(c.credits) " + THROUGH + "ANTI JOIN clubs k ON k.id = s.id "
         "GROUP BY s.id",
@@ -637,6 +642,111 @@ def test_a_grouping_key_may_be_a_position_or_an_output_name() -> None:
 )
 def test_what_is_not_certain_keeps_nothing(sql: str) -> None:
     assert _kept(sql) == set()
+
+
+def test_without_group_by_every_row_is_one_group() -> None:
+    """An aggregate with no GROUP BY: a table's own key has to fix the rest."""
+    # A bridge row is one student and one course: no join repeats it. A
+    # course is repeated once per student taking it.
+    assert _kept("SELECT SUM(c.credits) " + THROUGH) == {"student_courses"}
+    # One order line, by its key: its order is counted once.
+    assert "orders" in _kept(
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+    )
+    # Any other filter keeps several lines per order.
+    assert "orders" not in _kept(
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.qty = 5"
+    )
+    # No aggregate, no groups; nor a window aggregate, which keeps every row.
+    assert (
+        _kept(
+            "SELECT SUM(o.total) OVER () FROM orders o "
+            "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+        )
+        == set()
+    )
+    assert (
+        _kept(
+            "SELECT o.total FROM orders o JOIN order_items oi "
+            "ON oi.order_id = o.id WHERE oi.id = 5"
+        )
+        == set()
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "outer_join"),
+    [
+        # The latest line of each order, by a correlated subquery.
+        (
+            "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)",
+            True,
+        ),
+        # ... reading the line's own join column, written the other way round.
+        # An outer join's condition carries values from the side it keeps
+        # only, so there it is not judged.
+        (
+            "(SELECT MAX(i2.id) FROM order_items i2 "
+            "WHERE i2.order_id = oi.order_id) = oi.id",
+            False,
+        ),
+        # One line for the whole query.
+        ("oi.id = (SELECT MIN(id) FROM order_items)", True),
+    ],
+)
+def test_a_scalar_subquery_fixes_one_row_per_value_it_reads(
+    condition: str, outer_join: bool
+) -> None:
+    joins = [
+        f"JOIN order_items oi ON oi.order_id = o.id WHERE {condition}",
+        f"JOIN order_items oi ON oi.order_id = o.id AND {condition}",
+    ]
+    if outer_join:
+        joins.append(f"LEFT JOIN order_items oi ON oi.order_id = o.id AND {condition}")
+    for where in joins:
+        assert "orders" in _kept(f"SELECT SUM(o.total) FROM orders o {where}"), where
+        assert "orders" in _kept(
+            f"SELECT o.id, SUM(o.total) FROM orders o {where} GROUP BY o.id"
+        ), where
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        # Two outer columns: one value per pair, which the key does not fix.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE i2.order_id = o.id AND i2.qty = oi.qty)",
+        # A column without a qualifier that no table of the subquery has.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = total)",
+        # A table the catalog lacks: its columns are unknown.
+        "oi.id = (SELECT MAX(id) FROM unknown_t WHERE order_id = o.id)",
+        # A qualifier that names no table in sight.
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = z.id)",
+        # Not an equality with one value.
+        "oi.id IN (SELECT MAX(i2.id) FROM order_items i2 GROUP BY i2.order_id)",
+        # A column that is no key.
+        "oi.qty = (SELECT MAX(i2.qty) FROM order_items i2 WHERE i2.order_id = o.id)",
+    ],
+)
+def test_a_subquery_that_is_not_one_value_per_key_fixes_nothing(
+    condition: str,
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o "
+        f"JOIN order_items oi ON oi.order_id = o.id WHERE {condition}"
+    )
+    assert "orders" not in _kept(sql)
+
+
+def test_an_outer_join_fixes_a_row_on_its_preserved_side_by_nothing() -> None:
+    # The condition is on orders, which the LEFT JOIN keeps whatever it says.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items oi "
+        "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
+    )
+    assert "orders" not in _kept(sql)
 
 
 def test_a_key_naming_no_table_of_the_select_fixes_nothing() -> None:
@@ -937,3 +1047,886 @@ async def test_through_the_tools(school_db: Path) -> None:
         total = await run("SELECT SUM(s.tuition) AS t " + through)
         assert total["success"] is False  # Ada's tuition would count twice
         assert any("GROUP BY" in issue for issue in total["obqc_issues"])
+
+
+def test_a_table_without_a_key_is_never_one_row_per_group() -> None:
+    from src.group_grain import one_row_per_group
+
+    def parse(sql: str) -> Any:
+        return sqlglot.parse_one(sql, dialect="duckdb")
+
+    # student_clubs has no key: grouped by its columns, a row may still repeat.
+    sql = (
+        "SELECT m.student_id, m.club_id, SUM(DISTINCT k.fee) FROM student_clubs m "
+        "JOIN clubs k ON k.id = m.club_id GROUP BY m.student_id, m.club_id"
+    )
+    assert one_row_per_group(parse(sql), _catalog) == {"clubs"}
+    # ... but it cannot make a grouped order more than one row.
+    sql = (
+        "SELECT s.id, SUM(DISTINCT s.tuition) FROM students s "
+        "JOIN student_clubs m ON m.student_id = s.id GROUP BY s.id"
+    )
+    assert one_row_per_group(parse(sql), _catalog) == {"students"}
+    # And kept_once still settles nothing where a table has no key.
+    assert _kept(sql) == set()
+
+
+# --- Review of the scalar-subquery rule ------------------------------------------
+
+
+def test_an_aliased_table_is_named_by_its_alias_inside_the_subquery() -> None:
+    """``order_items`` inside ``FROM order_items i2`` is the outer table.
+
+    Taken for the inner one, the subquery looked as if it read one outer
+    column, and an order repeated once per quantity was taken as kept once.
+    """
+    sql = (
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items ON order_items.order_id = o.id "
+        "WHERE order_items.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE i2.order_id = o.id AND i2.qty = order_items.qty)"
+    )
+    assert "orders" not in _kept(sql)
+
+
+def test_an_inner_alias_shadows_the_outer_one() -> None:
+    # Inside the subquery "o" is its own order_items: one outer column read.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(o.id) "
+        "FROM order_items o WHERE o.order_id = oi.order_id)"
+    )
+    assert "orders" in _kept(sql)
+
+
+def test_an_outer_column_read_two_queries_down_counts() -> None:
+    # Two outer columns, one of them read from a nested subquery.
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(i2.id) "
+        "FROM order_items i2 WHERE i2.order_id = o.id AND i2.qty = "
+        "(SELECT MAX(i3.qty) FROM order_items i3 WHERE i3.id = oi.qty))"
+    )
+    assert "orders" not in _kept(sql)
+
+
+TEXT_KEYS = {
+    "orders": Keyed(("id",), ("id", "total"), ("exact", "exact")),
+    # A key held as text: '1' and '01' are two keys, and equal to 1 both.
+    "order_items": Keyed(
+        ("id",), ("id", "order_id", "qty"), ("text", "exact", "exact")
+    ),
+}
+
+
+def _kept_text_keys(sql: str) -> set[str]:
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert isinstance(select, sqlglot.exp.Select)
+    return kept_once(select, lambda node: TEXT_KEYS.get(node.name))
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("'5'", True),
+        ("5", False),
+        ("(SELECT 1)", False),
+        ("(SELECT '1')", True),
+        ("(SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)", True),
+        ("(SELECT MAX(i2.qty) FROM order_items i2 WHERE i2.order_id = o.id)", False),
+    ],
+)
+def test_a_key_is_fixed_only_by_a_value_of_its_own_kind(value: str, kept: bool) -> None:
+    """A comparison that casts the key can match several keys to one value."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        f"ON oi.order_id = o.id WHERE oi.id = {value}"
+    )
+    assert ("orders" in _kept_text_keys(sql)) is kept
+
+
+def test_a_column_of_unknown_kind_is_fixed_by_nothing() -> None:
+    unknown = {
+        "orders": Keyed(("id",), ("id", "total")),
+        "order_items": Keyed(("id",), ("id", "order_id")),
+    }
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = 5"
+    )
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert "orders" not in kept_once(select, lambda node: unknown.get(node.name))
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "oi.id = (SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)",
+        "oi.id = 5",
+    ],
+)
+def test_a_right_join_fixes_its_other_side_as_a_left_join_does(condition: str) -> None:
+    for sql in (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items oi "
+        f"ON oi.order_id = o.id AND {condition}",
+        "SELECT SUM(o.total) FROM order_items oi RIGHT JOIN orders o "
+        f"ON oi.order_id = o.id AND {condition}",
+    ):
+        assert "orders" in _kept(sql), sql
+    # On the side a RIGHT JOIN keeps, the condition narrows nothing.
+    sql = (
+        "SELECT SUM(o.total) FROM order_items oi RIGHT JOIN orders o "
+        "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
+    )
+    assert "orders" not in _kept(sql)
+
+
+# --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
+
+BIG_KEYS = {
+    "orders": Keyed(("id",), ("id", "total"), ("exact", "exact")),
+    # 9007199254740992 and 9007199254740993 are two keys and one double.
+    "order_items": Keyed(
+        ("id",), ("id", "order_id", "w"), ("exact", "exact", "approx")
+    ),
+}
+
+
+def _kept_big_keys(sql: str, dialect: str = "duckdb") -> set[str]:
+    select = sqlglot.parse_one(sql, dialect=dialect)
+    assert isinstance(select, sqlglot.exp.Select)
+    return kept_once(select, lambda node: BIG_KEYS.get(node.name), dialect)
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("9007199254740992", True),
+        ("9007199254740992.0", True),
+        ("9007199254740992e0", False),
+        ("(SELECT MAX(i2.w) FROM order_items i2 WHERE i2.order_id = o.id)", False),
+        ("(SELECT MAX(i2.id) FROM order_items i2 WHERE i2.order_id = o.id)", True),
+    ],
+)
+def test_an_exact_key_is_fixed_by_no_approximate_number(value: str, kept: bool) -> None:
+    """A double compares a BIGINT key by rounding it: two keys, one value."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE i.id = {value}"
+    )
+    assert ("orders" in _kept_big_keys(sql)) is kept
+
+
+def test_a_renamed_column_has_no_known_kind() -> None:
+    """``AS x(qty, order_id, id)`` swaps names: x.id reads the number qty.
+
+    Read by its name, x.id looked like the text key, and a number compared
+    with a text key passed as fixing it.
+    """
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.id = (SELECT MAX(x.id) "
+        "FROM order_items AS x(qty, order_id, id) WHERE x.order_id = o.id)"
+    )
+    assert "orders" not in _kept_text_keys(sql)
+
+
+def test_a_join_carries_nothing_between_columns_of_unknown_kind() -> None:
+    """A line's key is (order_id, line_no): the join alone says which order."""
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items oi "
+        "ON oi.order_id = o.id WHERE oi.line_no = 1"
+    )
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    lines = Keyed(("order_id", "line_no"), ("order_id", "line_no"), ("exact", "exact"))
+    for order_id_kind, kept in (("exact", True), ("", False), ("text", False)):
+        catalog = {
+            "orders": Keyed(("id",), ("id", "total"), (order_id_kind, "exact")),
+            "order_items": lines,
+        }
+        found = kept_once(select, lambda node, c=catalog: c.get(node.name))
+        assert ("orders" in found) is kept, order_id_kind
+
+
+@pytest.mark.parametrize(
+    ("value", "dialect", "kept"),
+    [
+        # 40 digits: DuckDB reads it as a double, which rounds two keys to one.
+        ("9007199254740992.000000000000000000000000", "duckdb", False),
+        ("9007199254740992.0", "duckdb", True),
+        ("5.0", "postgres", True),
+        # BigQuery and ClickHouse read a decimal point as a double.
+        ("5.0", "bigquery", False),
+        ("5.0", "clickhouse", False),
+        # Not known how Dremio (written as Trino) reads it.
+        ("5.0", "trino", False),
+        # An integer of 19 digits may be read otherwise somewhere.
+        ("9007199254740992000", "duckdb", False),
+        ("9007199254740992", "bigquery", True),
+    ],
+)
+def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
+    value: str, dialect: str, kept: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE i.id = {value}"
+    )
+    assert ("orders" in _kept_big_keys(sql, dialect)) is kept
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "kind"),
+    [
+        ("DOUBLE", "approx"),
+        ("double precision", "approx"),
+        ("Nullable(Float64)", "approx"),
+        ("LowCardinality(Nullable(String))", "text"),
+        ("NUMBER(12,2)", "exact"),
+        ("bigint unsigned", "exact"),
+        ("character varying(50)", "text"),
+        # A timestamp has no kind: a time zone can merge two of them.
+        ("TIMESTAMP_NTZ(9)", ""),
+        ("TIMESTAMP WITH TIME ZONE", ""),
+        ("DateTime('Europe/Berlin')", ""),
+        ("DATE", "date"),
+        ("UUID", "uuid"),
+        # A 128- or 256-bit integer proves no key.
+        ("HUGEINT", ""),
+        ("UHUGEINT", ""),
+        ("Int256", ""),
+        ("UBIGINT", "exact"),
+        ("enum('a','b')", ""),
+    ],
+)
+def test_a_column_kind_comes_from_its_sql_type(sql_type: str, kind: str) -> None:
+    from src.obqc_validator import _sql_kind
+
+    assert _sql_kind(sql_type) == kind
+
+
+def test_a_double_named_like_a_count_is_an_approximate_number(
+    tmp_path: Path,
+) -> None:
+    """The ontology writes ``last_item_number DOUBLE`` as xsd:integer.
+
+    Compared with BIGINT keys it rounds 9007199254740992 and ...993 to one
+    value: an order of 100 summed as 200. Read by its SQL type, the join
+    fixes no line, and the total is blocked.
+    """
+    import duckdb
+
+    from src.database_manager import DatabaseManager
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item_number DOUBLE)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id BIGINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id AND i.id = o.last_item_number"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        names = sorted(manager.get_tables("main"))
+        tables = manager.analyze_tables(names, "main")
+    finally:
+        manager.disconnect()
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([tables[n] for n in names]).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+# --- Review round 4: undeclared SQL types, time zones ------------------------------
+
+
+def _duckdb_ontology(path: str) -> Any:
+    from src.database_manager import DatabaseManager
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        names = sorted(manager.get_tables("main"))
+        tables = manager.analyze_tables(names, "main")
+    finally:
+        manager.disconnect()
+    return _ontology([tables[n] for n in names])
+
+
+def test_a_column_without_a_stated_sql_type_takes_its_xsd_kind(
+    tmp_path: Path,
+) -> None:
+    """An ontology may leave oba:sqlDataType out; OBQC then reads VARCHAR.
+
+    That placeholder made the integer qty look like the text key it was
+    compared with, and '1' and '01' both matched: an order of 100 summed as
+    200. Without a stated SQL type, the XSD type (xsd:integer) gives the kind.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id), qty INTEGER)"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100)")
+    con.execute("INSERT INTO order_items VALUES ('1', 1, 1), ('01', 1, 1)")
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i ON i.order_id = o.id "
+        "WHERE i.id = (SELECT MAX(x.qty) FROM order_items x WHERE x.order_id = o.id)"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    generator = _duckdb_ontology(path)
+    graph, oba = generator.graph, generator.oba_ns
+    (qty,) = [
+        s
+        for s in graph.subjects(oba.columnName, Literal("qty"))
+        if str(graph.value(s, oba.tableName)) == "order_items"
+    ]
+    graph.remove((qty, oba.sqlDataType, None))
+    validator = OBQCValidator()
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_a_timestamp_proves_no_key_across_time_zones(tmp_path: Path) -> None:
+    """02:30 and 03:30 on 29 March 2026 in Berlin are one instant.
+
+    A key of local timestamps compared with one that has a time zone may
+    match two keys to one value; no timestamp fixes a key.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("SET TimeZone = 'Europe/Berlin'")
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "placed_at TIMESTAMPTZ)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (placed TIMESTAMP PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute(
+        "INSERT INTO orders VALUES (1, 100, TIMESTAMPTZ '2026-03-29 03:30:00+02')"
+    )
+    con.execute(
+        "INSERT INTO order_items VALUES "
+        "(TIMESTAMP '2026-03-29 02:30:00', 1), (TIMESTAMP '2026-03-29 03:30:00', 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id AND i.placed = o.placed_at"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "i.id = 'a'",
+        "i.id = (SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.id "
+        "AND x.id = 'a')",
+        "i.id = o.last_code",
+    ],
+)
+def test_duckdb_text_proves_no_key(tmp_path: Path, condition: str) -> None:
+    """'a' and 'A' are two keys of a NOCASE column, and both equal 'a'.
+
+    DuckDB checks the key byte for byte and compares by the collation, and
+    its catalog says VARCHAR either way: on DuckDB text fixes no key.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_code VARCHAR)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR COLLATE NOCASE PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 'a')")
+    con.execute("INSERT INTO order_items VALUES ('a', 1), ('A', 1)")
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE {condition}"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_text_proves_a_key_where_the_index_compares_alike(tmp_path: Path) -> None:
+    """PostgreSQL and MySQL keep a key unique under the column's own equality."""
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id VARCHAR PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.close()
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = 'a'"
+    )
+    assert validator.validate(sql, dialect="postgresql").is_valid
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_a_collated_grouping_key_fixes_nothing(tmp_path: Path) -> None:
+    """GROUP BY a NOCASE column puts 'a' and 'A' in one group.
+
+    The subquery tells them apart by encode(): one line per code, two per
+    group, and the order counted twice. Neither the grouping key nor the
+    outer text the subquery reads fixes a line.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER)")
+    con.execute(
+        "CREATE TABLE order_items (id INTEGER PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id), code VARCHAR COLLATE NOCASE)"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100)")
+    con.execute("INSERT INTO order_items VALUES (1, 1, 'a'), (2, 1, 'A')")
+    sql = (
+        "SELECT i.code, SUM(o.total) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = (SELECT MAX(i2.id) FROM order_items i2 "
+        "WHERE encode(i2.code) = encode(i.code)) GROUP BY i.code"
+    )
+    assert [row[1] for row in con.execute(sql).fetchall()] == [200]
+    con.close()
+
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _duckdb_ontology(path).graph, "http://example.com/ontology/"
+    )
+    for dialect in ("duckdb", "postgresql"):
+        assert not validator.validate(sql, dialect=dialect).is_valid, dialect
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "i.id = o.last_item",
+        "i.id = (SELECT MAX(x.last_item) FROM orders x WHERE x.id = o.id)",
+    ],
+)
+def test_signed_and_unsigned_128_bit_keys_meet_as_doubles(
+    tmp_path: Path, condition: str
+) -> None:
+    """A HUGEINT and a UHUGEINT compare as DOUBLE: two keys, one value.
+
+    Discovery used to report both as INTEGER; it reads DuckDB's own names.
+    """
+    import duckdb
+
+    path = str(tmp_path / "shop.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item UHUGEINT)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id HUGEINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_items i "
+        f"ON i.order_id = o.id WHERE {condition}"
+    )
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+
+    generator = _duckdb_ontology(path)
+    types = {
+        str(t) for t in generator.graph.objects(None, generator.oba_ns.sqlDataType)
+    }
+    assert {"HUGEINT", "UHUGEINT"} <= types
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_duckdb_discovery_renames_only_the_128_bit_integers(tmp_path: Path) -> None:
+    """Other DuckDB names read to the ontology's type rules as other things.
+
+    STRUCT and MAP as composite columns whose extracted numbers could not be
+    summed, arrays as additive numbers, UTINYINT as xsd:byte, too narrow
+    for 255. Those keep the names reflection gives them.
+    """
+    import duckdb
+    from rdflib.namespace import XSD
+
+    path = str(tmp_path / "readings.duckdb")
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE readings (id INTEGER PRIMARY KEY, quantity STRUCT(n INTEGER), "
+        "metrics MAP(VARCHAR, INTEGER), counts INTEGER[], pair DOUBLE[2], "
+        "small UTINYINT, big HUGEINT)"
+    )
+    con.close()
+    generator = _duckdb_ontology(path)
+    graph, oba = generator.graph, generator.oba_ns
+
+    def column(name: str) -> Any:
+        (subject,) = graph.subjects(oba.columnName, Literal(name))
+        return subject
+
+    assert str(graph.value(column("big"), oba.sqlDataType)) == "HUGEINT"
+    for array in ("counts", "pair"):
+        assert str(graph.value(column(array), oba.measureType)) != "additive", array
+    assert graph.value(column("small"), RDFS.range) != XSD.byte
+
+    validator = OBQCValidator()
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    for sql in (
+        "SELECT SUM(struct_extract(quantity, 'n')) FROM readings",
+        "SELECT SUM(metrics['units']) FROM readings",
+    ):
+        assert validator.validate(sql, dialect="duckdb").is_valid, sql
+
+
+# --- Ontologies from before discovery kept the 128-bit integers' names -----------
+
+WIDE_SQL = (
+    "SELECT SUM(o.total) FROM main.orders o JOIN main.order_items i "
+    "ON i.order_id = o.id WHERE i.id = o.last_item"
+)
+
+
+def _wide_shop(path: str) -> None:
+    import duckdb
+
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item UHUGEINT)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id HUGEINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    # A key that is a plain INTEGER: one payment fixes one order.
+    con.execute(
+        "CREATE TABLE payments (id INTEGER PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO payments VALUES (1, 1), (2, 1)")
+    # Another schema with a table of the same name, its key the other type.
+    con.execute("CREATE SCHEMA z_archive")
+    con.execute(
+        "CREATE TABLE z_archive.order_items (id UHUGEINT PRIMARY KEY, order_id INTEGER)"
+    )
+    assert con.execute(WIDE_SQL).fetchone() == (200,)
+    con.close()
+
+
+PAYMENT_SQL = (
+    "SELECT SUM(o.total) FROM main.orders o JOIN main.payments p "
+    "ON p.order_id = o.id WHERE p.id = 1"
+)
+
+
+def _as_before(generator: OntologyGenerator) -> Any:
+    """The ontology as discovery wrote it before: 128-bit integers as INTEGER."""
+    graph, oba = generator.graph, generator.oba_ns
+    for subject, sql_type in list(graph.subject_objects(oba.sqlDataType)):
+        if str(sql_type) in ("HUGEINT", "UHUGEINT"):
+            graph.set((subject, oba.sqlDataType, Literal("INTEGER")))
+    return graph
+
+
+def test_an_ontology_from_before_is_checked_against_the_database(
+    tmp_path: Path,
+) -> None:
+    from src.database_manager import DatabaseManager
+
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    graph = _as_before(_duckdb_ontology(path))
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        columns = manager.wide_integer_columns()
+    finally:
+        manager.disconnect()
+    assert columns == {
+        ("main", "orders", "last_item"): "UHUGEINT",
+        ("main", "order_items", "id"): "HUGEINT",
+        ("z_archive", "order_items", "id"): "UHUGEINT",
+    }
+
+    # Told by the database, the INTEGER of the ontology is no longer trusted.
+    told = OBQCValidator()
+    told.load_ontology(graph, "http://example.com/ontology/")
+    assert told.needs_wide_integers()
+    told.note_wide_integers(columns)
+    assert not told.needs_wide_integers()
+    assert not told.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+    # The database could not say: nothing the ontology calls INTEGER proves a
+    # key on DuckDB, and it is asked again next time.
+    unsure = OBQCValidator()
+    unsure.load_ontology(graph, "http://example.com/ontology/")
+    unsure.note_wide_integers(None)
+    assert unsure.needs_wide_integers()
+    assert not unsure.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+
+@pytest.fixture
+def wide_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+    path = tmp_path / "shop.duckdb"
+    _wide_shop(str(path))
+    fresh = ServerState()
+    monkeypatch.setattr(state_module, "_server_state", fresh)
+    monkeypatch.setattr(main_module, "_server_state", fresh)
+    for module in ("src.paths", "src.handlers.ontology_validation"):
+        monkeypatch.setattr(f"{module}.OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(connection_handler, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(connection_handler, "detect_workspace", lambda _cid: None)
+    monkeypatch.setenv("AUTO_GRAPHRAG", "false")
+    monkeypatch.delenv("OBA_DATABASES", raising=False)
+    monkeypatch.delenv("MOTHERDUCK_TOKEN", raising=False)
+    monkeypatch.setenv("DUCKDB_DATABASE_PATH", str(path))
+    # load_my_ontology keeps an upload in <project root>/import: here, not in
+    # the checkout.
+    monkeypatch.setattr("src.handlers.ontology_io.PROJECT_ROOT", tmp_path)
+    yield path
+    fresh.cleanup()
+
+
+async def test_an_ontology_from_before_is_checked_through_the_tools(
+    wide_db: Path,
+) -> None:
+    """Loaded as it was written before, the ontology calls both keys INTEGER.
+
+    execute_sql_query asks the database which columns are 128-bit integers
+    before OBQC judges the query, and refuses the doubled total.
+    """
+    legacy = _as_before(_duckdb_ontology(str(wide_db))).serialize(format="turtle")
+    async with Client(mcp) as client:
+        connected = await client.call_tool("connect_database", {"db_type": "duckdb"})
+        text = (
+            connected.data
+            if isinstance(connected.data, str)
+            else json.dumps(connected.data)
+        )
+        match = re.search(r"(ob_[a-z0-9]{6})", text)
+        assert match
+        on = {"connection": match.group(1)}
+        await client.call_tool("discover_schema", {**on, "schema_name": "main"})
+        loaded = _data(
+            await client.call_tool(
+                "load_my_ontology",
+                {**on, "ontology_content": legacy, "file_name": "before.ttl"},
+            )
+        )
+        assert loaded["success"] is True and loaded["activated"] is True, loaded
+        result = _data(
+            await client.call_tool(
+                "execute_sql_query",
+                {**on, "checklist_completed": True, "sql_query": WIDE_SQL},
+            )
+        )
+        assert result["success"] is False, result
+        assert "fan" in json.dumps(result).lower(), result
+
+
+def _legacy_validator(path: str) -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _as_before(_duckdb_ontology(path)), "http://example.com/ontology/"
+    )
+    return validator
+
+
+def test_a_same_named_column_of_another_schema_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """z_archive.order_items.id is a UHUGEINT; main's is a HUGEINT.
+
+    Read by table and column alone, the archive's type stood for main's,
+    and which won depended on the catalog's row order.
+    """
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    columns = {
+        ("main", "orders", "last_item"): "UHUGEINT",
+        ("main", "order_items", "id"): "HUGEINT",
+        ("z_archive", "order_items", "id"): "UHUGEINT",
+    }
+    for order in (list(columns.items()), list(reversed(columns.items()))):
+        validator = _legacy_validator(path)
+        validator.note_wide_integers(dict(order), "c1")
+        assert not validator.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+
+def test_a_failed_lookup_leaves_a_connections_answer_standing(
+    tmp_path: Path,
+) -> None:
+    """Two first queries asked at once; the second asking failed."""
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    columns = {("main", "order_items", "id"): "HUGEINT"}
+    validator = _legacy_validator(path)
+    validator.note_wide_integers(columns, "c1")
+    validator.note_wide_integers(None, "c1")
+    assert not validator.needs_wide_integers("c1")
+    # The plain INTEGER key still fixes one payment, as the answer allows.
+    assert validator.validate(PAYMENT_SQL, dialect="duckdb").is_valid
+    # Another connection's failure is no answer for it: nothing INTEGER counts.
+    validator.note_wide_integers(None, "c2")
+    assert validator.needs_wide_integers("c2")
+    assert not validator.validate(PAYMENT_SQL, dialect="duckdb").is_valid
+
+
+def test_a_lookup_that_outlives_its_connection_is_dropped() -> None:
+    """The session moved to another database while the lookup ran."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.handlers.connection_scope import pin_connection
+    from src.handlers.query import _obqc_validator
+
+    session = SimpleNamespace(connection_id="first", runtime=object())
+    validator = OBQCValidator()
+
+    class Services:
+        def provides(self, name: str) -> bool:
+            return False
+
+        def get_session_obqc_validator(self, ctx: Any) -> OBQCValidator:
+            return validator
+
+        def get_session_data(self, ctx: Any) -> Any:
+            return session
+
+    class Manager:
+        connection_info = {"type": "duckdb"}
+        asked = 0
+
+        def wide_integer_columns(self) -> dict[tuple[str, str, str], str]:
+            Manager.asked += 1
+            if switch:
+                session.connection_id = "second"
+            return {("main", "order_items", "id"): "HUGEINT"}
+
+    switch = True
+    pinned = pin_connection(session)
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    assert validator.needs_wide_integers("first")
+    assert validator.needs_wide_integers("second")
+
+    # Asked again on the connection it stayed on, the answer is kept, once.
+    switch = False
+    pinned = pin_connection(session)
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    assert not validator.needs_wide_integers("second")
+    assert Manager.asked == 2
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        # shop is the database: DuckDB reads shop.orders as catalog.table.
+        "shop.orders",
+        "shop.main.orders",
+        "orders",
+    ],
+)
+def test_a_128_bit_column_proves_nothing_however_the_table_is_named(
+    tmp_path: Path, orders: str
+) -> None:
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    items = orders.replace("orders", "order_items")
+    sql = (
+        f"SELECT SUM(o.total) FROM {orders} o JOIN {items} i "
+        "ON i.order_id = o.id WHERE i.id = o.last_item"
+    )
+    import duckdb
+
+    con = duckdb.connect(path)
+    assert con.execute(sql).fetchone() == (200,)
+    con.close()
+    validator = _legacy_validator(path)
+    validator.note_wide_integers(
+        {
+            ("main", "orders", "last_item"): "UHUGEINT",
+            ("main", "order_items", "id"): "HUGEINT",
+            ("z_archive", "order_items", "id"): "UHUGEINT",
+        },
+        "c1",
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+def test_an_unqualified_table_on_another_search_path_proves_nothing(
+    tmp_path: Path,
+) -> None:
+    """With the archive first on the search path, order_items is its table."""
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    validator = _legacy_validator(path)
+    validator.note_wide_integers({("z_archive", "order_items", "id"): "UHUGEINT"}, "c1")
+    sql = (
+        "SELECT SUM(o.total) FROM main.orders o JOIN order_items i "
+        "ON i.order_id = o.id WHERE i.id = 1"
+    )
+    assert not validator.validate(sql, dialect="duckdb").is_valid

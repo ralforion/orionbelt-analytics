@@ -21,6 +21,7 @@ from ..handler_context import HandlerContext
 from ..utils import notify_client
 from .confirmation import Confirmation, ask_to_confirm
 from .connection_scope import (
+    PinnedConnection,
     connection_changed_response,
     pin_connection,
     still_connected,
@@ -29,23 +30,50 @@ from .connection_scope import (
 logger = logging.getLogger(__name__)
 
 
-async def _obqc_validator(ctx: Context, services: "HandlerContext") -> Any:
+async def _obqc_validator(
+    ctx: Context,
+    services: "HandlerContext",
+    db_manager: Any = None,
+    pinned: PinnedConnection | None = None,
+) -> Any:
     """The session's validator, built off the event loop when it has to be.
 
     Building one on a cache miss parses the ontology -- 709 ms at 300 tables --
     which the synchronous getter does on the loop. The asynchronous one does it
     in a worker; callers that only supply the synchronous one still work.
 
+    On DuckDB the validator is first told which columns are 128-bit integers,
+    once per connection: an ontology built before discovery kept their names
+    calls them INTEGER, and a HUGEINT and a UHUGEINT compare as DOUBLE. The
+    answer is kept only if the session is still on the connection it came
+    from once the lookup returns.
+
     Args:
         ctx: FastMCP request context.
         services: Request-scoped services.
+        db_manager: The session's database, to ask about its integers.
+        pinned: The connection the call was made on.
 
     Returns:
         The validator, or None when the session has no ontology.
     """
     if services.provides("aget_session_obqc_validator"):
-        return await services.aget_session_obqc_validator(ctx)
-    return services.get_session_obqc_validator(ctx)
+        validator = await services.aget_session_obqc_validator(ctx)
+    else:
+        validator = services.get_session_obqc_validator(ctx)
+    db_type = (getattr(db_manager, "connection_info", None) or {}).get("type")
+    connection = pinned.connection_id if pinned is not None else None
+    if (
+        validator is not None
+        and db_type == "duckdb"
+        and getattr(validator, "needs_wide_integers", lambda _c=None: False)(connection)
+    ):
+        columns = await run_db(db_manager.wide_integer_columns)
+        # The lookup took a while: a session now on another connection would
+        # take the last database's columns for its own.
+        if pinned is None or still_connected(services.get_session_data(ctx), pinned):
+            validator.note_wide_integers(columns, connection)
+    return validator
 
 
 async def validate_sql_syntax(
@@ -103,7 +131,7 @@ async def validate_sql_syntax(
             validation_result["suggestions"] = []
 
         # OBQC validation
-        obqc_validator = await _obqc_validator(ctx, services)
+        obqc_validator = await _obqc_validator(ctx, services, db_manager, pinned)
         if not still_connected(services.get_session_data(ctx), pinned):
             return {
                 "is_valid": False,
@@ -303,7 +331,7 @@ async def execute_sql_query(
         # OBQC validation (fan-trap detection, ontology-aware checks)
         obqc_warnings = []
         session = services.get_session_data(ctx)
-        obqc_validator = await _obqc_validator(ctx, services)
+        obqc_validator = await _obqc_validator(ctx, services, db_manager, pinned)
         if not still_connected(session, pinned):
             # Refused, not run: neither pairing is safe. The old manager with
             # the new ontology checks the wrong schema, and with no ontology it

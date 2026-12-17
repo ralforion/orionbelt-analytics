@@ -7,6 +7,7 @@
 import logging
 import os
 import threading
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import MetaData, create_engine, event, inspect, text
@@ -467,6 +468,64 @@ class DuckDBDriver(DatabaseDriver):
             return {}
         return {str(row[0]): [str(c) for c in row[1] or []] for row in rows}
 
+    #: Types duckdb_engine reflects as INTEGER that do not compare like one: a
+    #: HUGEINT and a UHUGEINT meet as DOUBLE, which merges distinct keys, so
+    #: OBQC must tell them apart. Only these are renamed: every other type
+    #: keeps its reflected name, which the ontology's type rules expect
+    #: (DuckDB's own names for STRUCT, MAP, arrays and the small unsigned
+    #: integers would read to them as other things).
+    _NATIVE_ONLY = frozenset({"HUGEINT", "UHUGEINT"})
+
+    def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
+        """The columns of *schema* of a type in :attr:`_NATIVE_ONLY`, by
+        (table, column), with DuckDB's name for it. Empty when the catalog
+        cannot be read.
+        """
+        return {
+            (table, column): sql_type
+            for (in_schema, table, column), sql_type in (
+                self.wide_integer_columns() or {}
+            ).items()
+            if in_schema == schema
+        }
+
+    def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
+        """The current database's HUGEINT and UHUGEINT columns.
+
+        By (schema, table, column), with DuckDB's name for the type. OBQC asks
+        before judging a query: an ontology built before discovery kept these
+        names -- one restored from a workspace -- calls them INTEGER. None when
+        the catalog cannot be read.
+        """
+        if self.engine is None:
+            return None
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(text("""
+                        SELECT schema_name, table_name, column_name, data_type
+                        FROM duckdb_columns()
+                        WHERE database_name = current_database()
+                          AND data_type IN ('HUGEINT', 'UHUGEINT')
+                    """)).fetchall()
+        except SQLAlchemyError as e:
+            logger.debug(f"DuckDB 128-bit integer columns unavailable: {e}")
+            return None
+        return {(str(r[0]), str(r[1]), str(r[2])): str(r[3]) for r in rows}
+
+    def _with_native_types(
+        self, tables: dict[str, TableInfo], schema: str
+    ) -> dict[str, TableInfo]:
+        """*tables*, with HUGEINT and UHUGEINT columns named as DuckDB names them."""
+        native = self._native_types(schema)
+        if not native:
+            return tables
+        for info in tables.values():
+            info.columns = [
+                replace(c, data_type=native.get((info.name, c.name), c.data_type))
+                for c in info.columns
+            ]
+        return tables
+
     def _with_primary_keys(
         self, tables: dict[str, TableInfo], schema: str
     ) -> dict[str, TableInfo]:
@@ -508,7 +567,9 @@ class DuckDBDriver(DatabaseDriver):
                 f"Schema-wide reflection failed ({e}); reflecting one table at a time"
             )
             return super().analyze_tables(table_names, schema_name)
-        return self._with_primary_keys(analyzed, schema)
+        return self._with_native_types(
+            self._with_primary_keys(analyzed, schema), schema
+        )
 
     def analyze_table(
         self, table_name: str, schema_name: str | None = None
@@ -578,7 +639,8 @@ class DuckDBDriver(DatabaseDriver):
                     row_count=None,
                     sample_data=None,
                 )
-            return self._with_primary_keys({table_name: table_info}, schema)[table_name]
+            keyed = self._with_primary_keys({table_name: table_info}, schema)
+            return self._with_native_types(keyed, schema)[table_name]
 
         except SQLAlchemyError as e:
             logger.error(f"Failed to analyze DuckDB table {table_name}: {e}")

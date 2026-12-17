@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **OBQC warns when DISTINCT values are added up across a fan-out.**
+  `SUM(DISTINCT o.total)` over a join that repeats orders undoes the repeat
+  by value, not by row: a customer with two orders of the same total gets
+  one of them. A new finding, `distinct_measure_across_fan_out`, reports it
+  without blocking, since the distinct values can be the question. A
+  table's key, and a table of which each group holds one row, are left
+  alone.
+- **The fan-trap benchmark has 46 cases, up from 38**: a total hidden in
+  `HAVING`, grouped by the order's own key, or inside a derived table; joins
+  narrowed to one row per key; a `DISTINCT` average; and two `COUNT(*)`
+  queries, one wrong and one right. With declared keys OBQC blocks 17 of the
+  21 wrong answers, warns on 2 and lets 2 through (both `COUNT(*)`), and
+  passes 24 of the 25 right ones.
 - **Live database tests.** `tests/live/` runs the server's path through a
   real database -- connect, list, read keys, sample, run, refuse a write,
   build the ontology, and have OBQC stop a fan-trap -- for the databases
@@ -17,11 +30,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC no longer blocks a join narrowed to one row per key.** The latest
+  payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
+  o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no
+  order, but a total over the orders was blocked as a fan-trap. A column
+  equal to a scalar subquery that reads at most one outer column is now
+  fixed once that column is, and an aggregate without `GROUP BY` is judged
+  as one group. Only a value of the key's own kind fixes it -- exact and
+  approximate numbers apart (a text key compared with a number is cast, and
+  `'1'` and `'01'` both equal `1`; a double rounds two `BIGINT` keys to
+  one), read from the column's SQL type before its XSD type, and a decimal
+  literal counted exact only where the dialect reads it so; a timestamp,
+  which a time zone can merge with another, fixes nothing, and neither
+  does text on DuckDB, whose collations can make two keys equal one value,
+  nor a 128-bit integer (a `HUGEINT` and a `UHUGEINT` meet as doubles)
+  -- and a join carries something only between columns known to hold the
+  same kind. A grouping key counts only for a column of known kind, and a
+  subquery only for an outer column of known kind that is not text. Names inside the subquery resolve scope by scope, a
+  renamed table's columns are not read by name, and a `RIGHT JOIN` is
+  judged like the `LEFT JOIN` it mirrors.
 - **`validate_relationship` works on Dremio.** Its check queries counted
   matches with `IF(...)`, which Dremio does not parse, and quoted a Dremio
   schema such as `space.folder` as one name. They now count with `CASE WHEN`
   in every dialect, and split a Dremio schema into its path as the Dremio
   driver does. Found by the new live tests.
+- **DuckDB `HUGEINT` and `UHUGEINT` columns keep their names.** Schema
+  discovery reported them as `INTEGER`, the type duckdb_engine falls back
+  to, though they do not compare like one: DuckDB meets a `HUGEINT` and a
+  `UHUGEINT` as a `DOUBLE`. They now read as DuckDB names them, from
+  `duckdb_columns()`, in `discover_schema`, the ontology and OBQC. An
+  ontology from before that still says `INTEGER` -- one restored from a
+  workspace -- is corrected by the database before OBQC first judges a
+  query; when the database cannot tell, no `INTEGER` column proves a key.
 - **Databricks lists the tables of a Unity Catalog schema.** The listing
   asked `information_schema.tables` for `BASE TABLE`, a type Unity Catalog
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so
