@@ -345,6 +345,8 @@ A subquery that reads two outer columns, or a column without a qualifier that no
 
 The comma form is judged identically: `FROM orders o, order_items i WHERE i.order_id = o.id` states the same join as the `ON` spelling and inflates the same way.
 
+A join that repeats no row is no fan-out, under any rule: `SEMI` and `ANTI` keep a row or drop it, and `ASOF`, `POSITIONAL` and ClickHouse's `ANY` match one row at most. A CTE is judged by what it reads, not by its name: `WITH order_items AS (SELECT DISTINCT order_id FROM shop.order_items)` joined to `orders` repeats no order, and a table of the schema beside a CTE of its name is judged as the table. A CTE that keeps a table's rows is judged once written into the query that reads it (below).
+
 **Through CTEs and derived tables.** A join inside a CTE that aggregates nothing is safe there, and the query that sums the CTE's rows joins nothing -- so judged SELECT by SELECT, this passed:
 
 ```sql

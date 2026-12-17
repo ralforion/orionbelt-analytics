@@ -1667,6 +1667,59 @@ class TestSingleFanOutMeasure(unittest.TestCase):
 
         self.assertFalse(result.fan_trap_risk, [i.message for i in result.issues])
 
+    def test_a_join_that_repeats_no_row_is_no_fan_out(self):
+        """SEMI and ANTI keep a row or drop it; ASOF and ANY match one at most.
+
+        Each was blocked as if it repeated every order once per line.
+        """
+        joined = "order_items ON order_items.order_id = orders.id"
+        for sql, dialect in (
+            (f"SELECT SUM(orders.total) FROM orders SEMI JOIN {joined}", "duckdb"),
+            (f"SELECT SUM(orders.total) FROM orders ANTI JOIN {joined}", "duckdb"),
+            (
+                f"SELECT SUM(orders.total) FROM orders ASOF JOIN {joined} "
+                "AND order_items.quantity >= orders.total",
+                "duckdb",
+            ),
+            (
+                f"SELECT SUM(orders.total) FROM orders ANY LEFT JOIN {joined}",
+                "clickhouse",
+            ),
+            # The warnings judge the same joins.
+            (
+                f"SELECT SUM(DISTINCT orders.total) FROM orders SEMI JOIN {joined}",
+                "duckdb",
+            ),
+            (
+                "SELECT SUM(CASE WHEN orders.total > 100 THEN 1 ELSE 0 END) "
+                f"FROM orders SEMI JOIN {joined}",
+                "duckdb",
+            ),
+            # Two of them make no two fan-outs, nor two facts side by side.
+            (
+                f"SELECT SUM(orders.total) FROM orders SEMI JOIN {joined} "
+                "SEMI JOIN shipments ON shipments.order_id = orders.id",
+                "duckdb",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(sql, dialect=dialect)
+                self.assertTrue(result.is_valid, [i.message for i in result.issues])
+                self.assertEqual(result.fan_trap_findings, [])
+
+    def test_a_semi_join_leaves_the_other_joins_judged(self):
+        result = self.validator.validate(
+            "SELECT SUM(orders.total) FROM orders "
+            "SEMI JOIN order_items ON order_items.order_id = orders.id "
+            "JOIN shipments ON shipments.order_id = orders.id",
+            dialect="duckdb",
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertEqual(
+            [f["fan_out_table"] for f in result.fan_trap_findings], ["shipments"]
+        )
+
     def test_min_and_max_survive_duplication(self):
         result = self.validator.validate(
             "SELECT orders.id, MAX(orders.total) "
@@ -2160,6 +2213,53 @@ class TestCommonTableExpressions(unittest.TestCase):
     def _errors(self, sql):
         result = self.validator.validate(sql)
         return [i.message for i in result.issues if i.severity == OBQCSeverity.ERROR]
+
+    def test_a_cte_is_not_judged_as_the_table_it_is_named_after(self):
+        """One row per order, though the CTE is called order_items."""
+        cte = "WITH order_items AS (SELECT DISTINCT order_id FROM public.order_items) "
+        for sql in (
+            "SELECT SUM(o.total) FROM orders o "
+            "JOIN order_items oi ON oi.order_id = o.id",
+            "SELECT SUM(o.total) FROM order_items oi "
+            "JOIN orders o ON o.id = oi.order_id",
+            "SELECT SUM(o.total) FROM orders o, order_items oi "
+            "WHERE oi.order_id = o.id",
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(cte + sql, dialect="duckdb")
+                self.assertTrue(result.is_valid, [i.message for i in result.issues])
+                self.assertEqual(result.fan_trap_findings, [])
+
+    def test_a_cte_that_keeps_the_rows_of_its_table_is_judged_inside(self):
+        result = self.validator.validate(
+            "WITH order_items AS (SELECT * FROM public.order_items) "
+            "SELECT SUM(o.total) FROM orders o "
+            "JOIN order_items oi ON oi.order_id = o.id",
+            dialect="duckdb",
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertEqual(
+            [
+                i.location
+                for i in result.issues
+                if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
+            ],
+            ["Inside a CTE or derived table"],
+        )
+
+    def test_a_table_beside_a_cte_of_its_name_is_still_judged(self):
+        result = self.validator.validate(
+            "WITH orders AS (SELECT id FROM public.orders) "
+            "SELECT SUM(o.total) FROM public.orders o "
+            "JOIN order_items i ON i.order_id = o.id JOIN orders c ON c.id = o.id",
+            dialect="duckdb",
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertEqual(
+            [f["fan_out_table"] for f in result.fan_trap_findings], ["order_items"]
+        )
 
     def test_cte_name_is_not_reported_missing(self):
         """The reported bug: a WITH alias was rejected as an unknown table."""

@@ -357,6 +357,12 @@ def _sql_kind(sql_type: str) -> str:
 #: and both equal 'a' -- and its catalog reports that column as VARCHAR.
 _TEXT_KEYS_MERGE = frozenset({"duckdb"})
 
+#: Join kinds that pair a row with every row matching it, as sqlglot names
+#: them. A SEMI or ANTI join keeps a row or drops it, and ClickHouse's ANY
+#: pairs it with one match at most (as do ASOF and POSITIONAL, which sqlglot
+#: records as the join's method); ClickHouse's ALL is the ordinary join.
+_PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL"})
+
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
     """The kind of value *column* holds, for src.group_grain; "" if unknown.
@@ -2346,12 +2352,23 @@ class OBQCValidator:
             # being blocked outright by the rules below.
             scope_sensitive = bool(self._duplication_sensitive_aggregates(select))
             if scope_sensitive:
+                # The tables whose rows this SELECT pairs: not a CTE, whatever
+                # its name, nor one a SEMI or ANTI join only tests for.
+                unpaired = {
+                    id(join.this)
+                    for join in select.args.get("joins") or []
+                    if (join.args.get("kind") or "").upper() not in _PAIRING_KINDS
+                    or join.args.get("method")
+                }
                 result.aggregating_scopes.append(
                     tuple(
                         dict.fromkeys(
                             t.name
                             for t in select.find_all(exp.Table)
-                            if t.name and t.find_ancestor(exp.Select) is select
+                            if t.name
+                            and t.find_ancestor(exp.Select) is select
+                            and not self._is_cte_reference(t, cte_refs)
+                            and id(t) not in unpaired
                         )
                     )
                 )
@@ -2420,6 +2437,10 @@ class OBQCValidator:
                     # the join's kind, which sqlglot leaves empty for a LEFT
                     # JOIN, so it reads INNER there.
                     "side": (join.side or "").upper(),
+                    # Whether the join pairs a row with every row it
+                    # matches, so that it can repeat rows at all.
+                    "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
+                    and not join.args.get("method"),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
@@ -2472,6 +2493,9 @@ class OBQCValidator:
                     join_info["on_tables"] = self._condition_tables(
                         on_clause, alias_map
                     )
+                    join_info["cte_anchors"] = self._relation_named_tables(
+                        on_clause, alias_map, references
+                    )
                     join_info["on_comparisons"] = self._column_comparisons(
                         on_clause, alias_map
                     )
@@ -2490,6 +2514,9 @@ class OBQCValidator:
                     )
                     where = select.args.get("where")
                     if where is not None:
+                        join_info["cte_anchors"] = self._relation_named_tables(
+                            where, alias_map, references
+                        )
                         join_info["compared_tables"] = self._compared_tables(
                             where, select, references, join.this, through=True
                         )
@@ -4806,6 +4833,70 @@ class OBQCValidator:
                     return True
         return False
 
+    @staticmethod
+    def _fan_out_anchors(join_info: dict[str, Any]) -> list[str]:
+        """The tables of the schema a join can repeat rows of, or that can
+        repeat the joined table's.
+
+        Those its condition names, but not the joined table itself, nor a
+        table named only through a CTE or derived table -- rows the query
+        makes, whatever their name; a CTE that keeps a table's rows is
+        judged once written into its reader. None at all when the joined
+        table is such a relation, or when the join pairs a row with one
+        match at most or none (SEMI, ANTI, ASOF, POSITIONAL, ClickHouse's
+        ANY).
+        """
+        join_table = (join_info.get("table") or "").lower()
+        if (
+            not join_table
+            or join_info.get("table_is_cte")
+            or not join_info.get("pairing", True)
+        ):
+            return []
+        relations = join_info.get("cte_anchors") or set()
+        return [
+            t
+            for t in join_info.get("on_tables", [])
+            if t.lower() != join_table and t.lower() not in relations
+        ]
+
+    @staticmethod
+    def _relation_named_tables(
+        condition: exp.Expr,
+        alias_map: dict[str, str],
+        references: dict[str, str | None],
+    ) -> set[str]:
+        """Names *condition* reaches only through a CTE or derived table.
+
+        ``WITH order_items AS (SELECT DISTINCT order_id ...)``, joined as
+        ``oi``, puts ``order_items`` among the condition's tables
+        (:meth:`_condition_tables`), though no row of the table of that name
+        is read. A name also reached through a table of the schema
+        (``main.orders o`` beside a CTE called ``orders``) is not returned.
+
+        Args:
+            condition: An ON condition, or the WHERE of a comma join.
+            alias_map: The owning scope's alias -> table name map.
+            references: The scope's names and aliases, resolved
+                (:meth:`_scope_references`).
+
+        Returns:
+            Lower-cased names.
+        """
+        relations: set[str] = set()
+        tables: set[str] = set()
+        scope = condition.find_ancestor(exp.Select)
+        for column in condition.find_all(exp.Column):
+            if not column.table or column.find_ancestor(exp.Select) is not scope:
+                continue
+            qualifier = column.table.lower()
+            name = alias_map.get(qualifier, column.table).lower()
+            if qualifier in references and references[qualifier] is None:
+                relations.add(name)
+            else:
+                tables.add(name)
+        return relations - tables
+
     def _join_fans_out(self, join_table: str, anchor_table: str) -> bool:
         """Whether joining *join_table* onto *anchor_table* multiplies rows.
 
@@ -5010,11 +5101,7 @@ class OBQCValidator:
             measures = join_info.get("measure_tables") or set()
             if not join_table or not measures:
                 continue
-            anchors = {
-                t.lower()
-                for t in join_info.get("on_tables", [])
-                if t.lower() != join_table.lower()
-            }
+            anchors = {t.lower() for t in self._fan_out_anchors(join_info)}
             on_comparisons = join_info.get("on_comparisons", frozenset())
             used = [
                 rel
@@ -5450,11 +5537,7 @@ class OBQCValidator:
             if not join_table or not measures:
                 continue
 
-            anchors = [
-                t
-                for t in join_info.get("on_tables", [])
-                if t.lower() != join_table.lower()
-            ]
+            anchors = self._fan_out_anchors(join_info)
 
             for anchor in anchors:
                 # Both ends of the edge: whichever side holds the measure, the
@@ -5893,11 +5976,7 @@ class OBQCValidator:
             if measures and measures <= (join_info.get("kept_once") or set()):
                 continue
 
-            anchors = [
-                t
-                for t in join_info.get("on_tables", [])
-                if t.lower() != join_table.lower()
-            ]
+            anchors = self._fan_out_anchors(join_info)
             if not anchors:
                 # No ON condition to anchor against (CROSS JOIN, or a
                 # condition naming no other table); nothing to judge.
