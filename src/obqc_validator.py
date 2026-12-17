@@ -25,7 +25,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
-from .derived_inlining import Schema, inlined, worth_inlining
+from .derived_inlining import Schema, inlined, keeps_rows, worth_inlining
 from .fan_trap_examples import (
     SHAPE_LEGS,
     SHAPE_SEMI_JOIN,
@@ -359,9 +359,13 @@ _TEXT_KEYS_MERGE = frozenset({"duckdb"})
 
 #: Join kinds that pair a row with every row matching it, as sqlglot names
 #: them. A SEMI or ANTI join keeps a row or drops it, and ClickHouse's ANY
-#: pairs it with one match at most (as do ASOF and POSITIONAL, which sqlglot
-#: records as the join's method); ClickHouse's ALL is the ordinary join.
+#: pairs it with one match at most; ClickHouse's ALL is the ordinary join.
 _PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL"})
+
+#: Join methods, as sqlglot records them, that pair a row with one row at
+#: most: ASOF with the nearest match, POSITIONAL with the row in the same
+#: place. NATURAL is an ordinary join on the columns of the same name.
+_BOUNDED_METHODS = frozenset({"ASOF", "POSITIONAL"})
 
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
@@ -2339,9 +2343,17 @@ class OBQCValidator:
         # EXISTS overwrite the outer "FROM users u", so the outer join's ON
         # condition resolved to order_items and its fan-out was judged against
         # the wrong table -- silently dropping a fan-trap warning.
+        # The CTE references the fan-out rules leave alone: rows the query
+        # makes, whatever their name -- all but a CTE that only filters the
+        # rows of the table it is named after, which reads that table.
+        relations = cte_refs - {
+            id(table)
+            for table in parsed.find_all(exp.Table)
+            if self._copies_its_table(table, cte_refs)
+        }
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
-            references = self._scope_references(select, cte_refs)
+            references = self._scope_references(select, relations)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2351,14 +2363,24 @@ class OBQCValidator:
             # a query using only those is safe across any join shape -- and was
             # being blocked outright by the rules below.
             scope_sensitive = bool(self._duplication_sensitive_aggregates(select))
+            # Tables whose columns this SELECT adds up. A join can only report
+            # a wrong number if it multiplies rows a measure is taken from.
+            measure_tables = self._measure_tables(select, alias_map)
             if scope_sensitive:
-                # The tables whose rows this SELECT pairs: not a CTE, whatever
-                # its name, nor one a SEMI or ANTI join only tests for.
-                unpaired = {
+                # The tables whose rows this SELECT may repeat: not a CTE,
+                # whatever its name, nor one joined so that its rows stay
+                # once each and the rows before it too -- a SEMI or ANTI
+                # join's (only tested for, or shown once per row before it,
+                # unless it is measured), POSITIONAL's.
+                held = {
                     id(join.this)
                     for join in select.args.get("joins") or []
-                    if (join.args.get("kind") or "").upper() not in _PAIRING_KINDS
-                    or join.args.get("method")
+                    if not (repeats := self._repeated_sides(join))[0]
+                    and not (
+                        repeats[1]
+                        and isinstance(join.this, exp.Table)
+                        and join.this.name.lower() in measure_tables
+                    )
                 }
                 result.aggregating_scopes.append(
                     tuple(
@@ -2367,8 +2389,8 @@ class OBQCValidator:
                             for t in select.find_all(exp.Table)
                             if t.name
                             and t.find_ancestor(exp.Select) is select
-                            and not self._is_cte_reference(t, cte_refs)
-                            and id(t) not in unpaired
+                            and not self._is_cte_reference(t, relations)
+                            and id(t) not in held
                         )
                     )
                 )
@@ -2377,9 +2399,6 @@ class OBQCValidator:
             # may carry no ON and still be conditioned.
             where_joins = self._where_joins_tables(select)
 
-            # Tables whose columns this SELECT adds up. A join can only report
-            # a wrong number if it multiplies rows a measure is taken from.
-            measure_tables = self._measure_tables(select, alias_map)
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
             counted_tables = self._counted_tables(select, alias_map)
@@ -2437,16 +2456,15 @@ class OBQCValidator:
                     # the join's kind, which sqlglot leaves empty for a LEFT
                     # JOIN, so it reads INNER there.
                     "side": (join.side or "").upper(),
-                    # Whether the join pairs a row with every row it
-                    # matches, so that it can repeat rows at all.
-                    "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
-                    and not join.args.get("method"),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
                     # None when that is not known for certain.
                     "group_tables": group_tables,
                     "outer_tables": outer_tables,
+                    # Whether the join may repeat the rows before it, and
+                    # the joined table's (_repeated_sides).
+                    "repeats": self._repeated_sides(join),
                     # The ON condition as written and the names it uses, for a
                     # sketch that must keep the predicate the query states.
                     "on_node": None,
@@ -2473,6 +2491,9 @@ class OBQCValidator:
                     # CTE, but the same name may be a real table elsewhere.
                     join_info["table_is_cte"] = self._is_cte_reference(
                         join.this, cte_refs
+                    )
+                    join_info["table_is_relation"] = self._is_cte_reference(
+                        join.this, relations
                     )
 
                 # Whether the join is conditioned at all -- by ON, by USING or
@@ -4842,16 +4863,11 @@ class OBQCValidator:
         table named only through a CTE or derived table -- rows the query
         makes, whatever their name; a CTE that keeps a table's rows is
         judged once written into its reader. None at all when the joined
-        table is such a relation, or when the join pairs a row with one
-        match at most or none (SEMI, ANTI, ASOF, POSITIONAL, ClickHouse's
-        ANY).
+        table is such a relation. Which way a join can repeat rows is
+        ``join_info["repeats"]`` (:meth:`_repeated_sides`).
         """
         join_table = (join_info.get("table") or "").lower()
-        if (
-            not join_table
-            or join_info.get("table_is_cte")
-            or not join_info.get("pairing", True)
-        ):
+        if not join_table or join_info.get("table_is_relation"):
             return []
         relations = join_info.get("cte_anchors") or set()
         return [
@@ -4859,6 +4875,102 @@ class OBQCValidator:
             for t in join_info.get("on_tables", [])
             if t.lower() != join_table and t.lower() not in relations
         ]
+
+    @staticmethod
+    def _repeated_sides(join: exp.Join) -> tuple[bool, bool]:
+        """Whether *join* may repeat the rows before it, and the joined table's.
+
+        An ordinary join, NATURAL included, may repeat both. SEMI, ANTI,
+        ClickHouse's ANY and ASOF pair each row before them with one joined
+        row at most, so those stay once each -- but several of them may meet
+        the same joined row, which ClickHouse's SEMI and ANY show, so the
+        joined table's rows may repeat. RIGHT turns that round, and FULL
+        keeps both sides open. POSITIONAL pairs rows one to one.
+        """
+        kind = (join.args.get("kind") or "").upper()
+        method = (join.args.get("method") or "").upper()
+        side = (join.args.get("side") or "").upper()
+        if method == "POSITIONAL":
+            return False, False
+        if (kind in _PAIRING_KINDS and method not in _BOUNDED_METHODS) or (
+            side == "FULL"
+        ):
+            return True, True
+        if side == "RIGHT":
+            return True, False
+        return False, True
+
+    def _copies_its_table(self, table: exp.Table, cte_refs: set[int]) -> bool:
+        """Whether *table* names a CTE that only filters the table of its name.
+
+        ``WITH order_items AS (SELECT * FROM main.order_items WHERE amount >
+        0)`` keeps the order lines it reads, each once, so a join to it
+        repeats orders as the table does. A CTE that groups, de-duplicates,
+        joins or reads another table makes rows of its own.
+
+        Args:
+            table: A table reference.
+            cte_refs: The ids :meth:`_extract_ctes` collected for this query.
+        """
+        if self._schema_cache is None or not self._is_cte_reference(table, cte_refs):
+            return False
+        name = table.name.lower()
+        cte = self._visible_cte(table, name)
+        body = cte.this if cte is not None else None
+        if (
+            not isinstance(body, exp.Select)
+            or body.args.get("joins")
+            or not keeps_rows(body)
+            or any(isinstance(v, exp.With) for v in body.args.values())
+        ):
+            return False
+        from_ = body.args.get("from_") or body.args.get("from")
+        source = from_.this if from_ is not None else None
+        return (
+            isinstance(source, exp.Table)
+            and source.name.lower() == name
+            and not self._is_cte_reference(source, cte_refs)
+            and name in self._schema_cache.tables
+        )
+
+    @staticmethod
+    def _visible_cte(node: exp.Expr, name: str) -> exp.CTE | None:
+        """The CTE called *name* that a reference at *node* reads, if any.
+
+        The innermost in scope, by the rules :meth:`_visible_ctes` follows.
+        """
+
+        def named(ctes: list[exp.Expr]) -> exp.CTE | None:
+            found = [
+                cte
+                for cte in ctes
+                if isinstance(cte, exp.CTE) and cte.alias_or_name.lower() == name
+            ]
+            return found[-1] if found else None
+
+        previous: exp.Expr | None = None
+        current: exp.Expr | None = node
+        while current is not None:
+            if isinstance(current, exp.With):
+                siblings = list(current.expressions)
+                if previous is not None and any(cte is previous for cte in siblings):
+                    index = next(i for i, cte in enumerate(siblings) if cte is previous)
+                    end = index + 1 if current.args.get("recursive") else index
+                    siblings = siblings[:end]
+                if (cte := named(siblings)) is not None:
+                    return cte
+            else:
+                for value in current.args.values():
+                    for item in value if isinstance(value, list) else [value]:
+                        if (
+                            isinstance(item, exp.With)
+                            and item is not previous
+                            and (cte := named(list(item.expressions))) is not None
+                        ):
+                            return cte
+            previous = current
+            current = current.parent
+        return None
 
     @staticmethod
     def _relation_named_tables(
@@ -5538,16 +5650,17 @@ class OBQCValidator:
                 continue
 
             anchors = self._fan_out_anchors(join_info)
+            before, joined = join_info.get("repeats", (True, True))
 
             for anchor in anchors:
                 # Both ends of the edge: whichever side holds the measure, the
                 # other one inflates it if the ontology puts it on the many
-                # side.
-                for measure_table, other in (
-                    (anchor, join_table),
-                    (join_table, anchor),
+                # side -- and if the join can repeat that side's rows.
+                for measure_table, other, repeated in (
+                    (anchor, join_table, before),
+                    (join_table, anchor, joined),
                 ):
-                    if measure_table.lower() not in measures:
+                    if not repeated or measure_table.lower() not in measures:
                         continue
                     # Grouped so that each of its rows stays one per group.
                     if measure_table.lower() in (join_info.get("kept_once") or ()):
@@ -5977,9 +6090,10 @@ class OBQCValidator:
                 continue
 
             anchors = self._fan_out_anchors(join_info)
-            if not anchors:
+            if not anchors or not join_info.get("repeats", (True, True))[0]:
                 # No ON condition to anchor against (CROSS JOIN, or a
-                # condition naming no other table); nothing to judge.
+                # condition naming no other table), or a join that keeps
+                # the rows before it once each; nothing to judge.
                 continue
 
             on_comparisons = join_info.get("on_comparisons", frozenset())

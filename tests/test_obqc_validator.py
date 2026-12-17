@@ -1346,6 +1346,21 @@ class TestOBQCAxiomDrivenFanTrap(unittest.TestCase):
     def test_disjoint_pairs_extracted(self):
         self.assertIn(frozenset({"orders", "returns"}), self.validator._disjoint_pairs)
 
+    def test_a_natural_join_of_sibling_facts_is_flagged(self):
+        """NATURAL is an ordinary join, as USING is: each order once per return."""
+        for joined in ("NATURAL JOIN returns", "JOIN returns USING (customer_id)"):
+            with self.subTest(joined=joined):
+                result = self.validator.validate(
+                    "SELECT customers.name, SUM(orders.amount) FROM customers "
+                    f"JOIN orders ON customers.id = orders.customer_id {joined} "
+                    "GROUP BY customers.name",
+                    dialect="duckdb",
+                )
+                self.assertFalse(result.is_valid, joined)
+                self.assertEqual(
+                    [f["kind"] for f in result.fan_trap_findings], ["disjoint_facts"]
+                )
+
     def test_cross_fact_aggregation_flagged_via_axiom(self):
         result = self.validator.validate(
             "SELECT customers.name, SUM(orders.amount), SUM(returns.amount) "
@@ -1706,6 +1721,56 @@ class TestSingleFanOutMeasure(unittest.TestCase):
                 result = self.validator.validate(sql, dialect=dialect)
                 self.assertTrue(result.is_valid, [i.message for i in result.issues])
                 self.assertEqual(result.fan_trap_findings, [])
+
+    def test_a_join_that_keeps_one_side_once_may_repeat_the_other(self):
+        """Each line meets one order across ASOF; an order meets every line.
+
+        Several rows before an ASOF, ANY or ClickHouse SEMI join may match
+        the same joined row, so a total of the joined table is repeated.
+        """
+        for sql, dialect in (
+            (
+                "SELECT SUM(orders.total) FROM order_items ASOF JOIN orders "
+                "ON orders.id = order_items.order_id "
+                "AND orders.id <= order_items.order_id",
+                "duckdb",
+            ),
+            (
+                "SELECT SUM(orders.total) FROM order_items ANY LEFT JOIN orders "
+                "ON orders.id = order_items.order_id",
+                "clickhouse",
+            ),
+            (
+                "SELECT SUM(orders.total) FROM order_items SEMI LEFT JOIN orders "
+                "ON orders.id = order_items.order_id",
+                "clickhouse",
+            ),
+            # RIGHT turns it round: each line once, an order once per line.
+            (
+                "SELECT SUM(orders.total) FROM orders RIGHT ANY JOIN order_items "
+                "ON order_items.order_id = orders.id",
+                "clickhouse",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(sql, dialect=dialect)
+                self.assertFalse(result.is_valid, sql)
+                self.assertEqual(
+                    [f["kind"] for f in result.fan_trap_findings],
+                    ["measure_across_fan_out"],
+                )
+
+    def test_an_asof_join_to_a_derived_table_stays_an_asof_join(self):
+        """Written into its reader, the relation must keep the join's method."""
+        result = self.validator.validate(
+            "SELECT SUM(orders.total) FROM orders "
+            "ASOF JOIN (SELECT * FROM order_items) i "
+            "ON i.order_id = orders.id AND i.quantity >= orders.total",
+            dialect="duckdb",
+        )
+
+        self.assertTrue(result.is_valid, [i.message for i in result.issues])
+        self.assertEqual(result.fan_trap_findings, [])
 
     def test_a_semi_join_leaves_the_other_joins_judged(self):
         result = self.validator.validate(
@@ -2230,7 +2295,7 @@ class TestCommonTableExpressions(unittest.TestCase):
                 self.assertTrue(result.is_valid, [i.message for i in result.issues])
                 self.assertEqual(result.fan_trap_findings, [])
 
-    def test_a_cte_that_keeps_the_rows_of_its_table_is_judged_inside(self):
+    def test_a_cte_that_copies_the_table_of_its_name_is_that_table(self):
         result = self.validator.validate(
             "WITH order_items AS (SELECT * FROM public.order_items) "
             "SELECT SUM(o.total) FROM orders o "
@@ -2240,12 +2305,22 @@ class TestCommonTableExpressions(unittest.TestCase):
 
         self.assertFalse(result.is_valid)
         self.assertEqual(
-            [
-                i.location
-                for i in result.issues
-                if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
-            ],
-            ["Inside a CTE or derived table"],
+            [f["fan_out_table"] for f in result.fan_trap_findings], ["order_items"]
+        )
+
+    def test_a_cte_that_filters_the_table_of_its_name_is_that_table(self):
+        """Across a LEFT JOIN, where the relation is not written in."""
+        result = self.validator.validate(
+            "WITH order_items AS "
+            "(SELECT * FROM public.order_items WHERE quantity > 0) "
+            "SELECT SUM(o.total) FROM orders o "
+            "LEFT JOIN order_items oi ON oi.order_id = o.id",
+            dialect="duckdb",
+        )
+
+        self.assertFalse(result.is_valid)
+        self.assertEqual(
+            [f["fan_out_table"] for f in result.fan_trap_findings], ["order_items"]
         )
 
     def test_a_table_beside_a_cte_of_its_name_is_still_judged(self):

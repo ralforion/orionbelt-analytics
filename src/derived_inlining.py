@@ -339,7 +339,7 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     return [query] if isinstance(query, exp.Select) else []
 
 
-def _keeps_rows(query: exp.Expr) -> bool:
+def keeps_rows(query: exp.Expr) -> bool:
     """Whether *query* passes on every row its joins produce, once each."""
     if not isinstance(query, exp.Select):
         return False
@@ -371,12 +371,16 @@ def _derived_to_from(select: exp.Select) -> None:
     from_ = _arg(select, "from")
     if not joins or from_ is None:
         return
-    if isinstance(from_.this, exp.Subquery) and _keeps_rows(from_.this.this):
+    if isinstance(from_.this, exp.Subquery) and keeps_rows(from_.this.this):
         return
     if any(
         j.side
         or (j.kind or "").upper() not in ("", "INNER", "CROSS")
         or j.args.get("using")
+        # ASOF and POSITIONAL pair rows otherwise than by their conditions,
+        # and NATURAL by columns it does not name: rebuilt as plain joins,
+        # they would match rows the query does not.
+        or j.args.get("method")
         for j in joins
     ):
         return
@@ -384,7 +388,7 @@ def _derived_to_from(select: exp.Select) -> None:
         (
             i + 1
             for i, j in enumerate(joins)
-            if isinstance(j.this, exp.Subquery) and _keeps_rows(j.this.this)
+            if isinstance(j.this, exp.Subquery) and keeps_rows(j.this.this)
         ),
         None,
     )

@@ -33,14 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OBQC no longer blocks a total across a join that repeats no row.**
   `SUM(o.total)` across a `SEMI` or `ANTI` join was blocked as if each order
   were repeated once per line; so were `ASOF`, `POSITIONAL` and ClickHouse
-  `ANY` joins, which match one row at most. The `DISTINCT` and
-  conditional-count warnings, two fan-out joins and disjoint facts judge the
-  same joins and no longer count these either.
+  `ANY` joins, which match one row at most. These are now judged only in the
+  direction they can repeat rows: the joined table's rows may still repeat
+  (`SUM(o.total) FROM order_items i ASOF JOIN orders o ...` is blocked), and
+  `RIGHT` turns that round. The `DISTINCT` and conditional-count warnings,
+  two fan-out joins and disjoint facts judge joins the same way. An `ASOF`
+  join to a derived table is no longer rewritten as an ordinary join when
+  OBQC writes the relation into its reader.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after
   a table of the schema (`WITH order_items AS (SELECT DISTINCT order_id
   ...)`) was taken for that table, and a total joined to it was blocked. A
-  CTE that keeps a table's rows is still judged, once written into the query
-  that reads it, and a table beside a CTE of its name is judged as before.
+  CTE that only filters the rows of the table it is named after is judged as
+  that table, any other CTE that keeps a table's rows once written into the
+  query that reads it, and a table beside a CTE of its name as before.
 - **OBQC no longer blocks a join narrowed to one row per key.** The latest
   payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
   o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no
