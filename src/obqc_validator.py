@@ -1715,7 +1715,7 @@ class OBQCValidator:
     ) -> None:
         """Extract column references, excluding legal SELECT-alias references."""
         alias_refs = self._select_alias_references(parsed, result, dialect)
-        scope_cache: dict[int, tuple[tuple[tuple[str, bool], ...], ...]] = {}
+        scope_cache: dict[Any, tuple[tuple[tuple[str, bool], ...], ...]] = {}
         source_cache: dict[int, tuple[_Source, ...]] = {}
         sqlglot_dialect = self.DIALECT_MAP.get(dialect.lower(), "postgres")
 
@@ -1742,7 +1742,7 @@ class OBQCValidator:
             # form the rules consume is resolved.
             scoped_ref = col_ref
             if column.table:
-                source = self._resolve_qualifier_table(owner, column.table)
+                source = self._resolve_qualifier_table(owner, column.table, column)
                 if self._is_cte_reference(source, cte_refs):
                     # The qualifier names a CTE here, so its columns come from
                     # that CTE's select list and the ontology cannot judge
@@ -1770,7 +1770,11 @@ class OBQCValidator:
             # let a subquery's table answer for the outer SELECT: "SELECT
             # quantity FROM users WHERE id IN (SELECT order_id FROM
             # order_items)" found quantity in order_items and reported nothing.
-            scope = self._scope_tables(owner, scope_cache, cte_refs) if owner else ()
+            scope = (
+                self._scope_tables(owner, scope_cache, cte_refs, column)
+                if owner
+                else ()
+            )
             written = _Written(
                 qualifier=(
                     ".".join(
@@ -2138,8 +2142,9 @@ class OBQCValidator:
     def _scope_tables(
         self,
         select: exp.Select,
-        cache: dict[int, tuple[tuple[tuple[str, bool], ...], ...]],
+        cache: dict[Any, tuple[tuple[tuple[str, bool], ...], ...]],
         cte_refs: set[int],
+        at: exp.Expr | None = None,
     ) -> tuple[tuple[tuple[str, bool], ...], ...]:
         """Tables a name in *select* may resolve against, innermost level first.
 
@@ -2154,13 +2159,18 @@ class OBQCValidator:
 
         Args:
             select: The SELECT a column appears in.
-            cache: Memo keyed by ``id(select)``.
+            cache: Memo keyed by the SELECT and the relations hidden from it.
+            at: Where the column stands: only the relations it can read count
+                (:meth:`_hidden_relations`) -- not a table joined later, nor
+                one a SEMI join before it only tested for.
 
         Returns:
             One tuple per scope level, innermost first, each holding
             ``(table name, is a CTE reference)`` pairs.
         """
-        cached = cache.get(id(select))
+        hidden = self._hidden_relations(select, at)
+        key = (id(select), frozenset(id(relation) for relation in hidden))
+        cached = cache.get(key)
         if cached is not None:
             return cached
 
@@ -2168,7 +2178,9 @@ class OBQCValidator:
             dict.fromkeys(
                 (t.name, self._is_cte_reference(t, cte_refs))
                 for t in select.find_all(exp.Table)
-                if t.name and t.find_ancestor(exp.Select) is select
+                if t.name
+                and t.find_ancestor(exp.Select) is select
+                and not (hidden and self._within(t, hidden))
             )
         )
         # A CTE body is not a nested scope of the query that declares it: it
@@ -2179,11 +2191,13 @@ class OBQCValidator:
         # It does see what encloses that query (_enclosing_select).
         parent = self._enclosing_select(select)
         outer = (
-            self._scope_tables(parent, cache, cte_refs) if parent is not None else ()
+            self._scope_tables(parent, cache, cte_refs, select)
+            if parent is not None
+            else ()
         )
 
         levels = (own, *outer) if own else outer
-        cache[id(select)] = levels
+        cache[key] = levels
         return levels
 
     def _enclosing_select(self, query: exp.Expr) -> exp.Select | None:
@@ -3447,7 +3461,7 @@ class OBQCValidator:
         return sorted(owners)
 
     def _resolve_qualifier(
-        self, select: exp.Select | None, qualifier: str
+        self, select: exp.Select | None, qualifier: str, at: exp.Expr | None = None
     ) -> str | None:
         """Resolve a column's qualifier to the table it names.
 
@@ -3469,11 +3483,63 @@ class OBQCValidator:
             The real table name, or None if the qualifier names something the
             ontology cannot describe (a derived table, an unknown alias).
         """
-        source = self._resolve_qualifier_table(select, qualifier)
+        source = self._resolve_qualifier_table(select, qualifier, at)
         return source.name if source is not None and source.name else None
 
+    @staticmethod
+    def _hidden_relations(select: exp.Select, at: exp.Expr | None) -> list[exp.Expr]:
+        """The relations of *select* a name standing at *at* cannot read.
+
+        In a join's ``ON``, the joins after it; inside a joined relation itself
+        (a LATERAL subquery, an UNNEST), that relation and the joins after it;
+        inside the ``FROM`` relation, every join. A relation a SEMI or ANTI join
+        tests for is read in that join's ``ON`` only: DuckDB lets a later join
+        take its alias again (``SEMI JOIN users x ... JOIN order_items x``) and
+        reads a name in ``WHERE`` past it. Nothing, with *at* None or outside
+        *select*'s clauses.
+        """
+        if at is None:
+            return []
+        joins = select.args.get("joins") or []
+        from_ = select.args.get("from_") or select.args.get("from")
+        position: int | None = None
+        inside: int | None = None
+        child, parent = at, at.parent
+        while parent is not None and parent is not select:
+            if isinstance(parent, exp.Join):
+                index = next((i for i, j in enumerate(joins) if j is parent), None)
+                if index is not None and child is parent.args.get("on"):
+                    position = index
+                elif index is not None and child is parent.this:
+                    inside = index
+            elif from_ is not None and parent is from_ and child is from_.this:
+                return [join.this for join in joins]
+            child, parent = parent, parent.parent
+        if parent is None:
+            return []
+        if inside is not None:
+            last, position = inside - 1, inside
+        else:
+            last = len(joins) - 1 if position is None else position
+        hidden = []
+        for index, join in enumerate(joins):
+            tested = (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+            if index > last or (tested and (position is None or index < position)):
+                hidden.append(join.this)
+        return hidden
+
+    @staticmethod
+    def _within(node: exp.Expr, relations: list[exp.Expr]) -> bool:
+        """Whether *node* is one of *relations* or lies inside one."""
+        current: exp.Expr | None = node
+        while current is not None:
+            if any(current is relation for relation in relations):
+                return True
+            current = current.parent
+        return False
+
     def _resolve_qualifier_table(
-        self, select: exp.Select | None, qualifier: str
+        self, select: exp.Select | None, qualifier: str, at: exp.Expr | None = None
     ) -> exp.Table | None:
         """The table node a column's qualifier names.
 
@@ -3485,6 +3551,8 @@ class OBQCValidator:
         Args:
             select: The SELECT the reference appears in.
             qualifier: The alias or table name written before the dot.
+            at: Where the reference stands, so that only the relations it can
+                read answer (:meth:`_hidden_relations`).
 
         Returns:
             The table node, or None when the qualifier names something else
@@ -3492,12 +3560,17 @@ class OBQCValidator:
         """
         key = qualifier.lower()
         node = select
+        here = at
         while node is not None:
+            hidden = self._hidden_relations(node, here)
             for table in node.find_all(exp.Table):
                 if not table.name or table.find_ancestor(exp.Select) is not node:
                     continue
+                if hidden and self._within(table, hidden):
+                    continue
                 if key in {table.name.lower(), (table.alias or "").lower()}:
                     return table
+            here = node
             node = self._enclosing_select(node)
         return None
 
@@ -3915,7 +3988,7 @@ class OBQCValidator:
             # a CTE is a property of that reference. A WITH alias may shadow
             # a real table, and its columns are whatever its select list
             # produced -- not the ontology's, whatever the name matches.
-            node = self._resolve_qualifier_table(select, qualifier)
+            node = self._resolve_qualifier_table(select, qualifier, column)
             if node is None or self._is_cte_reference(node, cte_refs):
                 return None
             table = self._schema_cache.tables.get((node.name or "").lower())
@@ -4642,7 +4715,7 @@ class OBQCValidator:
             column = expr.name
 
             if table:
-                table = self._resolve_qualifier(scope, table) or table
+                table = self._resolve_qualifier(scope, table, expr) or table
                 table_key = table.lower()
                 col_key = column.lower()
                 if table_key in self._schema_cache.tables:

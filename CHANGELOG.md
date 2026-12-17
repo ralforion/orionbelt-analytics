@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC reads a column among the tables it can see.** `SEMI JOIN users x
+  ... JOIN order_items x ON x.order_id = o.id` reported `order_id` as no
+  column of `users`, and a table a `SEMI` join tested for, or one joined
+  after the `ON` that names the column, made it ambiguous. The column
+  check, a qualifier's table and the fan-trap rules now read a name as the
+  database does: a join's `ON` sees the tables before it, a `SEMI` or
+  `ANTI` join's table is seen in its own `ON` only.
 - **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
   package declared but never ran: before 30.0 `src/result_lineage.py` does
   not import (`exp.Expr`), and older 30.x releases fail parts of the test

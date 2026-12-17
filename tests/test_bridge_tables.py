@@ -2165,3 +2165,55 @@ def test_an_alias_a_semi_join_used_can_be_taken_again(
         f"JOIN order_items x ON {condition}"
     )
     assert _row_counts(shop, sql) == ["order_items"]
+
+
+def _column_issues(validator: OBQCValidator, sql: str) -> list[str]:
+    return [
+        issue.message
+        for issue in validator.validate(sql, dialect="duckdb").issues
+        if issue.issue_type
+        in (OBQCIssueType.COLUMN_NOT_FOUND, OBQCIssueType.AMBIGUOUS_COLUMN)
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # x is taken again after the SEMI join: x.order_id is the lines'.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        "JOIN order_items x ON x.order_id = o.id",
+        # A table a SEMI join only tested for is not read after it.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN order_items x "
+        "ON x.order_id = o.id JOIN order_lines l ON order_id = o.id",
+        "SELECT COUNT(*) FROM orders o SEMI JOIN order_items x "
+        "ON x.order_id = o.id JOIN order_lines l ON l.order_id = o.id "
+        "WHERE order_id > 0",
+        # users is joined after the ON that reads id.
+        "SELECT COUNT(*) FROM orders o JOIN order_lines l ON order_id = id "
+        "JOIN users u ON u.id = o.user_id",
+    ],
+)
+def test_a_column_is_checked_against_the_relations_it_can_read(
+    shop: OBQCValidator, sql: str
+) -> None:
+    assert _column_issues(shop, sql) == []
+
+
+def test_a_column_two_readable_tables_have_is_still_ambiguous(
+    shop: OBQCValidator,
+) -> None:
+    sql = (
+        "SELECT COUNT(*) FROM order_items i "
+        "JOIN order_lines l ON l.order_id = i.order_id WHERE order_id > 0"
+    )
+    assert _column_issues(shop, sql) == [
+        "Column 'order_id' is ambiguous - exists in: order_items, order_lines"
+    ]
+    # And an unknown column of a reused alias is still unknown.
+    reused = (
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        "JOIN order_items x ON x.nope = o.id"
+    )
+    assert _column_issues(shop, reused) == [
+        "Column 'nope' not found in table 'order_items'"
+    ]

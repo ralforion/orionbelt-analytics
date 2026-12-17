@@ -124,6 +124,8 @@ SELECT id FROM customers JOIN orders ON customers.id = orders.customer_id;
 
 OBQC suggests qualifying the column with the table name.
 
+Only the tables the reference can read count, as the database resolves it -- for this check, for a qualifier's table, and for the fan-trap rules. A join's `ON` reads the tables before it and its own, not one joined later (`... ON order_id = id JOIN users u` reads `orders.id`). A table a `SEMI` or `ANTI` join tests for is read in that join's `ON` only, so a later join may take its alias again (`SEMI JOIN users x ... JOIN order_items x ON x.order_id = o.id` reads the order lines). A `LATERAL` relation reads the relations before it, not itself.
+
 ### Join validity
 
 #### Missing join condition (ERROR)
