@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Live database tests.** `tests/live/` runs the server's path through a
+  real database -- connect, list, read keys, sample, run, refuse a write,
+  build the ontology, and have OBQC stop a fan-trap -- for the databases
+  named in `OBA_LIVE`. PostgreSQL, MySQL, ClickHouse and Dremio run locally
+  in Docker (`tests/live/compose.yml`, `scripts/live-tests.sh`); Snowflake
+  and Databricks run against an account you name. A plain test run skips
+  them.
+
+### Fixed
+- **`validate_relationship` works on Dremio.** Its check queries counted
+  matches with `IF(...)`, which Dremio does not parse, and quoted a Dremio
+  schema such as `space.folder` as one name. They now count with `CASE WHEN`
+  in every dialect, and split a Dremio schema into its path as the Dremio
+  driver does. Found by the new live tests.
+- **Databricks lists the tables of a Unity Catalog schema.** The listing
+  asked `information_schema.tables` for `BASE TABLE`, a type Unity Catalog
+  never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so
+  a schema showed no tables -- and without an error, the `SHOW TABLES`
+  fallback never ran. Every kind but views now counts as a table.
+
 ## [2.7.0] - 2026-12-07
 
 ### Upgrade notes

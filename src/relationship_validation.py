@@ -28,6 +28,7 @@ from rdflib.term import Node
 from sqlglot import exp
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
+from .sql_build import quoted_path
 
 OBA = Namespace(OBA_NAMESPACE)
 
@@ -142,12 +143,13 @@ def states(ref: RelationshipRef, record: ValidationRecord) -> bool:
     )
 
 
-def _table(schema: str | None, table: str, alias: str) -> exp.Table:
-    return exp.Table(
-        this=exp.to_identifier(table, quoted=True),
-        db=exp.to_identifier(schema, quoted=True) if schema else None,
-        alias=exp.TableAlias(this=exp.to_identifier(alias)),
-    )
+def _table(schema: str | None, table: str, alias: str, db_type: str) -> exp.Table:
+    # A Dremio schema is a path, space.folder, split on its dots as the Dremio
+    # driver splits it: quoted whole, "space.folder" names no container.
+    parts = schema.split(".") if schema and db_type == "dremio" else [schema]
+    node = quoted_path(*parts, table)
+    node.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
+    return node
 
 
 def _col(alias: str, name: str) -> exp.Column:
@@ -182,21 +184,23 @@ def build_check_queries(ref: RelationshipRef, db_type: str) -> tuple[str, str]:
     key = _col("s", ref.column)
     referenced = _col("t", ref.to_column)
     lookup = exp.select(referenced.copy()).from_(
-        _table(ref.to_schema, ref.to_table, "t")
+        _table(ref.to_schema, ref.to_table, "t", db_type)
     )
+    # CASE, not IF: some dialects write IF(...), which Dremio does not parse.
     matched = exp.Sum(
-        this=exp.If(
-            this=exp.In(this=key.copy(), query=exp.Subquery(this=lookup)),
-            true=exp.Literal.number(1),
-            false=exp.Literal.number(0),
+        this=exp.Case()
+        .when(
+            exp.In(this=key.copy(), query=exp.Subquery(this=lookup)),
+            exp.Literal.number(1),
         )
+        .else_(exp.Literal.number(0))
     )
     coverage = (
         exp.select(
             exp.alias_(exp.Count(this=exp.Star()), "checked_rows"),
             exp.alias_(matched, "matched_rows"),
         )
-        .from_(_table(ref.from_schema, ref.from_table, "s"))
+        .from_(_table(ref.from_schema, ref.from_table, "s", db_type))
         .where(exp.Not(this=exp.Is(this=key.copy(), expression=exp.Null())))
     )
     uniqueness = exp.select(
@@ -205,7 +209,7 @@ def build_check_queries(ref: RelationshipRef, db_type: str) -> tuple[str, str]:
             exp.Count(this=exp.Distinct(expressions=[referenced.copy()])),
             "target_distinct",
         ),
-    ).from_(_table(ref.to_schema, ref.to_table, "t"))
+    ).from_(_table(ref.to_schema, ref.to_table, "t", db_type))
     return coverage.sql(dialect=dialect), uniqueness.sql(dialect=dialect)
 
 

@@ -5,6 +5,8 @@ design/
 scripts/*
 !scripts/publish-docker.sh
 !scripts/bump-version.sh
+# Tracked: runs the live database tests (tests/live) against local containers.
+!scripts/live-tests.sh
 # Tracked: CI runs it as a gate, and the Docker build runs it to collect the
 # bundled dependencies' licence texts.
 !scripts/gen-third-party-notices.py
