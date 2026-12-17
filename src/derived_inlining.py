@@ -57,6 +57,8 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
 
+from .group_grain import ROW_GENERATORS
+
 logger = logging.getLogger(__name__)
 
 #: Most queries built from one: one per choice of UNION ALL branches.
@@ -346,13 +348,29 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     return [query] if isinstance(query, exp.Select) else []
 
 
-def keeps_rows(query: exp.Expr) -> bool:
+def _generates_rows(query: exp.Select) -> bool:
+    """Whether an output of *query* turns each of its rows into several.
+
+    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice.
+    """
+    return any(
+        node.find_ancestor(exp.Select) is query
+        for projection in query.expressions
+        for node in projection.find_all(*ROW_GENERATORS)
+    )
+
+
+def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
     """Whether *query* passes on every row its joins produce, once each.
 
     Its own aggregates and windows decide, not a subquery's: ``WHERE
     added_at >= (SELECT MAX(added_at) ...)`` filters rows and merges none.
+    An output that generates rows (:func:`_generates_rows`) repeats them,
+    unless *generating* lets it.
     """
     if not isinstance(query, exp.Select):
+        return False
+    if not generating and _generates_rows(query):
         return False
     return not (
         query.args.get("group")
@@ -373,7 +391,7 @@ _TESTS = frozenset({"SEMI", "ANTI"})
 
 def _filtered_table(
     query: exp.Expr,
-) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr]] | None:
+) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr], bool] | None:
     """The table *query* reads and the filter it applies, if that is all it does.
 
     A SELECT of one table that keeps its rows (:func:`keeps_rows`), narrowed
@@ -383,10 +401,14 @@ def _filtered_table(
     else.
 
     Returns:
-        The table, the filter, and what each output that is not a column of
-        its own name stands for: an expression over the table's columns.
+        The table, the filter, what each output that is not a column of its
+        own name stands for (an expression over the table's columns), and
+        whether an output generates rows (:func:`_generates_rows`), so that
+        each of the table's rows comes several times. Of two outputs of one
+        name the first keeps it, as DuckDB names the second ``amount_1``;
+        after a star, which may hold a column of that name, none is read.
     """
-    if not isinstance(query, exp.Select) or not keeps_rows(query):
+    if not isinstance(query, exp.Select) or not keeps_rows(query, generating=True):
         return None
     if _arg(query, "with") is not None:
         return None
@@ -403,6 +425,8 @@ def _filtered_table(
             return None
     name = table.alias_or_name.lower()
     outputs: dict[str, exp.Expr] = {}
+    seen: set[str] = set()
+    starred = False
     for projection in query.expressions:
         value = projection.this if isinstance(projection, exp.Alias) else projection
         # Every column it reads is the table's: a SEMI or ANTI join shows
@@ -416,14 +440,24 @@ def _filtered_table(
         if isinstance(value, exp.Star) or (
             isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
         ):
+            starred = True
             continue
         output = projection.alias_or_name.lower()
         if not output:
             return None
-        if not (isinstance(value, exp.Column) and value.name.lower() == output):
-            outputs[output] = value
+        if output in seen:
+            continue
+        seen.add(output)
+        if (
+            starred
+            or (isinstance(value, exp.Column) and value.name.lower() == output)
+            or next(value.find_all(*ROW_GENERATORS), None) is not None
+        ):
+            continue
+        outputs[output] = value
     where = query.args.get("where")
-    return table, (where.this if where is not None else None), outputs
+    condition = where.this if where is not None else None
+    return table, condition, outputs, _generates_rows(query)
 
 
 def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
@@ -555,7 +589,9 @@ def _write_in(
 ) -> tuple[exp.Table, exp.Expr | None] | None:
     """*node*, a relation that only filters a table, as that table.
 
-    The table under the relation's name, and its filter over it. The
+    The table under the relation's name, and its filter over it -- none for
+    a relation that repeats the table's rows, which no filter makes one per
+    key. The
     SELECT's references to an output that renames or computes are written
     as what it stands for: ``x.amt`` as ``x.amount``, and a column list on
     the relation names its outputs by position. A column list on the table
@@ -577,7 +613,12 @@ def _write_in(
     found = _filtered_table(body)
     if found is None:
         return None
-    table, condition, outputs = found
+    table, condition, outputs, repeats = found
+    if repeats:
+        # Each of the table's rows comes several times: a filter fixing one
+        # per key would prove what is not so, and left out it narrows
+        # nothing the verdict needs.
+        condition = None
     alias = node.alias
     inner = table.alias_or_name.lower()
     stands: dict[str, exp.Expr] = {}
@@ -605,6 +646,18 @@ def _write_in(
     return written, filter_
 
 
+def _repeats(node: exp.Expr) -> bool:
+    """Whether *node* is a relation of one table that repeats its rows.
+
+    sqlglot would write it in across an inner join, or from ``FROM``, and
+    drop an unused output that generates rows -- and with it the repeats.
+    """
+    if not isinstance(node, exp.Subquery):
+        return False
+    found = _filtered_table(node.this)
+    return found is not None and found[3]
+
+
 def _plain(join: exp.Join) -> bool:
     """Whether *join* is an inner or cross join by its condition alone."""
     return (
@@ -629,17 +682,18 @@ def _copies_in_place(select: exp.Select) -> None:
     keeps. In ``FROM``, before such a join, it goes to ``WHERE``, or to the
     first join's ``ON`` when that join may fill it with NULLs (RIGHT,
     FULL). A join by USING or NATURAL stays as written, naming columns by
-    the relation's outputs.
+    the relation's outputs. A relation that repeats its table's rows by an
+    output (:func:`_generates_rows`) is written in this way across any join,
+    an inner one too, without its filter.
     """
     joins = select.args.get("joins") or []
-    if all(_plain(join) for join in joins):
-        return
     if any(
         join.args.get("using") or join.args.get("method") == "NATURAL" for join in joins
     ):
         return
+    outer = not all(_plain(join) for join in joins)
     for join in joins:
-        if _plain(join):
+        if _plain(join) and not _repeats(join.this):
             continue
         found = _write_in(select, join.this)
         if found is None:
@@ -654,7 +708,7 @@ def _copies_in_place(select: exp.Select) -> None:
             on = join.args.get("on")
             join.set("on", exp.and_(on, filter_) if on is not None else filter_)
     from_ = _arg(select, "from")
-    if from_ is None:
+    if from_ is None or not (outer or _repeats(from_.this)):
         return
     found = _write_in(select, from_.this)
     if found is None:
@@ -663,8 +717,8 @@ def _copies_in_place(select: exp.Select) -> None:
     from_.set("this", written)
     if filter_ is None:
         return
-    first = joins[0]
-    if (first.side or "").upper() in ("RIGHT", "FULL"):
+    first = joins[0] if joins else None
+    if first is not None and (first.side or "").upper() in ("RIGHT", "FULL"):
         on = first.args.get("on")
         first.set("on", exp.and_(on, filter_) if on is not None else filter_)
     else:

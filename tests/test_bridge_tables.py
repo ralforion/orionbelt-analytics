@@ -1246,6 +1246,29 @@ def test_a_filter_written_in_keeps_what_its_names_read(
     assert not school.validate(sql, dialect="duckdb").is_valid
 
 
+@pytest.mark.parametrize("join", ["LEFT JOIN", "JOIN"])
+def test_a_relation_that_repeats_its_rows_proves_nothing_by_its_filter(
+    school: OBQCValidator, join: str
+) -> None:
+    """UNNEST in an output returns the one line twice: each order twice."""
+    sql = (
+        "WITH order_items AS (SELECT order_id, UNNEST([1, 2]) AS tag "
+        "FROM order_items WHERE id = 1) SELECT SUM(o.total) FROM orders o "
+        f"{join} order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
+def test_generate_series_in_an_output_repeats_the_rows() -> None:
+    pinned = (
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+    )
+    assert "orders" in _kept(pinned, dialect="postgres")
+    repeated = pinned.replace("SUM(o.total)", "SUM(o.total), generate_series(1, 2)")
+    assert _kept(repeated, dialect="postgres") == set()
+
+
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
 
 BIG_KEYS = {

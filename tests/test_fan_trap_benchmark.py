@@ -206,6 +206,27 @@ def test_a_count_of_a_join_narrowed_to_one_row_per_key_passes(
     assert bench.judge(declared, plain)[0] == bench.WARNED
 
 
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        # DuckDB names the second price price_1: i.price is the lines' price.
+        ("order_id, price, id AS price", "blocked"),
+        # ... and here the key, the first of the two: one line per order.
+        ("order_id, id AS price, price", "passed"),
+    ],
+)
+def test_of_two_outputs_of_one_name_the_first_keeps_it(
+    bench: ModuleType, declared: Any, outputs: str, verdict: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT {outputs} FROM main.order_items "
+        "WHERE quantity > 0) "
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id AND i.price = 10"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
 def test_a_join_narrowed_to_one_row_per_key_passes(outcome: dict[str, Any]) -> None:
     """The latest payment of each order, or one line by its key: nothing repeats."""
     by_id = {c["id"]: c for c in outcome["cases"]}

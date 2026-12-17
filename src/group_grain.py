@@ -126,6 +126,16 @@ _BOTH, _FORWARD = "both", "forward"
 
 # Join kinds whose condition holds for every row they produce, one row per
 # match.
+#: Functions that turn one row into several where they are selected:
+#: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's explode (sqlglot's
+#: Explode and its kin), PostgreSQL's generate_series, Spark's inline.
+ROW_GENERATORS: tuple[type[exp.Expr], ...] = (
+    exp.Explode,
+    exp.Unnest,
+    exp.ExplodingGenerateSeries,
+    exp.Inline,
+)
+
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
 
 
@@ -251,7 +261,7 @@ def _grain(
         group_keys = list(group.expressions)
     if any(
         node.find_ancestor(exp.Select) is select
-        for node in select.find_all(exp.Explode, exp.Unnest)
+        for node in select.find_all(*ROW_GENERATORS)
     ):
         return None  # arrayJoin, UNNEST: rows multiplied before grouping
     tables = _tables(select, catalog, require_key)
