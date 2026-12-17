@@ -26,7 +26,6 @@ into it -- customers, products, orders and their lines -- and drops it again.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import secrets
 from collections.abc import Iterator
@@ -134,14 +133,23 @@ class Backend:
 
     def __init__(self) -> None:
         self.schema = f"oba_live_{secrets.token_hex(3)}"
+        #: Whether this run created the schema. Only what it created is
+        #: dropped: a name that already exists makes the CREATE fail, and
+        #: dropping then would delete someone else's schema.
+        self.owned = False
 
     # Loading the shop. Each statement runs on a connection that may write,
     # which OBA's own never does.
     def create(self) -> None:
+        """Create the schema, mark it owned, then load the shop into it."""
         raise NotImplementedError
 
     def drop(self) -> None:
+        """Drop what create() made, and nothing else."""
         raise NotImplementedError
+
+    def shop_sql(self) -> list[str]:
+        return [statement for t in SHOP for statement in self.create_table_sql(t)]
 
     def connect(self, manager: Any) -> bool:
         raise NotImplementedError
@@ -239,13 +247,13 @@ class Postgres(_SQLAlchemyBackend):
         )
 
     def create(self) -> None:
-        statements = [f"CREATE SCHEMA {self.schema}"]
-        for table in SHOP:
-            statements += self.create_table_sql(table)
-        self.run(statements)
+        self.run([f"CREATE SCHEMA {self.schema}"])
+        self.owned = True
+        self.run(self.shop_sql())
 
     def drop(self) -> None:
-        self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
+        if self.owned:
+            self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
 
     def connect(self, manager: Any) -> bool:
         u = self.url
@@ -269,6 +277,7 @@ class MySQL(_SQLAlchemyBackend):
         # Read by OBA as a user granted SELECT only; loaded as an admin.
         self.url = _url("mysql", "mysql://oba:oba-live@localhost:53306/")
         self.admin = _url("mysql_admin", "mysql://root:oba-live-root@localhost:53306/")
+        self.granted = False
 
     def admin_url(self) -> Any:
         from sqlalchemy.engine import URL
@@ -292,18 +301,23 @@ class MySQL(_SQLAlchemyBackend):
         return "'" + unquote(self.url.username or "").replace("'", "''") + "'@'%'"
 
     def create(self) -> None:
-        statements = [f"CREATE DATABASE {self.schema}"]
-        for table in SHOP:
-            statements += self.create_table_sql(table)
-        statements.append(f"GRANT SELECT ON {self._grant_target} TO {self._reader}")
-        self.run(statements)
+        self.run([f"CREATE DATABASE {self.schema}"])
+        self.owned = True
+        self.run(self.shop_sql())
+        self.run([f"GRANT SELECT ON {self._grant_target} TO {self._reader}"])
+        self.granted = True
 
     def drop(self) -> None:
-        # A grant outlives DROP DATABASE, so it is taken back first; there is
-        # none to take back when loading failed before it.
-        with contextlib.suppress(Exception):  # no grant: nothing to revoke
-            self.run([f"REVOKE SELECT ON {self._grant_target} FROM {self._reader}"])
-        self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
+        if not self.owned:
+            return
+        try:
+            # A grant outlives DROP DATABASE, so it is taken back first. A
+            # failure to take it back is reported, after the database is
+            # dropped all the same.
+            if self.granted:
+                self.run([f"REVOKE SELECT ON {self._grant_target} FROM {self._reader}"])
+        finally:
+            self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
 
     def connect(self, manager: Any) -> bool:
         u = self.url
@@ -362,13 +376,13 @@ class ClickHouse(_SQLAlchemyBackend):
         return " ENGINE = MergeTree ORDER BY id"
 
     def create(self) -> None:
-        statements = [f"CREATE DATABASE {self.schema}"]
-        for table in SHOP:
-            statements += self.create_table_sql(table)
-        self.run(statements)
+        self.run([f"CREATE DATABASE {self.schema}"])
+        self.owned = True
+        self.run(self.shop_sql())
 
     def drop(self) -> None:
-        self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
+        if self.owned:
+            self.run([f"DROP DATABASE IF EXISTS {self.schema}"])
 
     def connect(self, manager: Any) -> bool:
         u = self.url
@@ -412,6 +426,7 @@ class Dremio(Backend):
         self.password = unquote(u.password or "")
         self.path = os.environ.get("OBA_LIVE_DREMIO_PATH") or "/oba_live"
         self.source = f"{self.schema}_src"
+        self.source_id = ""
         self._token = ""
 
     @property
@@ -439,26 +454,19 @@ class Dremio(Backend):
         )
         if reply.status_code >= 400:
             raise RuntimeError(
-                f"Dremio refused a file source on {self.path} "
-                f"(OBA_LIVE_DREMIO_PATH must exist on the server): {reply.text}"
+                f"Dremio refused a file source {self.source} on {self.path} "
+                "(the name may be taken; OBA_LIVE_DREMIO_PATH must exist on the "
+                f"server): {reply.text}"
             )
+        self.source_id = str(reply.json()["id"])
 
     def remove_source(self) -> None:
-        """Remove this run's file source, if it was added."""
+        """Remove the file source this run added."""
         import httpx
 
-        headers = {"Authorization": f"Bearer {self.token()}"}
-        found = httpx.get(
-            f"{self.base}/api/v3/catalog/by-path/{self.source}",
-            headers=headers,
-            timeout=30,
-        )
-        if found.status_code == 404:
-            return
-        found.raise_for_status()
         httpx.delete(
-            f"{self.base}/api/v3/catalog/{found.json()['id']}",
-            headers=headers,
+            f"{self.base}/api/v3/catalog/{self.source_id}",
+            headers={"Authorization": f"Bearer {self.token()}"},
             timeout=60,
         ).raise_for_status()
 
@@ -522,6 +530,7 @@ class Dremio(Backend):
 
     def create(self) -> None:
         self.add_source()
+        self.owned = True
         statements = []
         for table in SHOP:
             casts = ", ".join(
@@ -539,6 +548,8 @@ class Dremio(Backend):
         self.run(statements)
 
     def drop(self) -> None:
+        if not self.owned:
+            return
         # The tables first: removing a source leaves its files behind.
         try:
             self.run([f"DROP TABLE IF EXISTS {self.qualify(t.name)}" for t in SHOP])
@@ -584,13 +595,13 @@ class Snowflake(Backend):
             conn.close()
 
     def create(self) -> None:
-        statements = [f"CREATE SCHEMA {self.schema}"]
-        for table in SHOP:
-            statements += self.create_table_sql(table)
-        self.run(statements)
+        self.run([f"CREATE SCHEMA {self.schema}"])
+        self.owned = True
+        self.run(self.shop_sql())
 
     def drop(self) -> None:
-        self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
+        if self.owned:
+            self.run([f"DROP SCHEMA IF EXISTS {self.schema} CASCADE"])
 
     def connect(self, manager: Any) -> bool:
         s = self.settings
@@ -654,13 +665,13 @@ class Databricks(Backend):
                 cursor.execute(statement)
 
     def create(self) -> None:
-        statements = [f"CREATE SCHEMA {self.catalog}.{self.schema}"]
-        for table in SHOP:
-            statements += self.create_table_sql(table)
-        self.run(statements)
+        self.run([f"CREATE SCHEMA {self.catalog}.{self.schema}"])
+        self.owned = True
+        self.run(self.shop_sql())
 
     def drop(self) -> None:
-        self.run([f"DROP SCHEMA IF EXISTS {self.catalog}.{self.schema} CASCADE"])
+        if self.owned:
+            self.run([f"DROP SCHEMA IF EXISTS {self.catalog}.{self.schema} CASCADE"])
 
     def connect(self, manager: Any) -> bool:
         s = self.settings

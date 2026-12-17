@@ -27,9 +27,29 @@ if [[ ${#databases[@]} -eq 0 ]]; then
     databases=(postgres mysql clickhouse dremio)
 fi
 
-# Before starting them: a container that never turns healthy is stopped too.
+# Afterwards, only what this run started is undone: a container it created
+# is removed, one it started from stopped is stopped again, and one already
+# running -- kept by an earlier KEEP=1 run, say -- is left alone. The trap is
+# set before starting them, so a container that never turns healthy is
+# undone too.
+existing=" $("${compose[@]}" ps --all --services | tr '\n' ' ') "
+running=" $("${compose[@]}" ps --services --status running | tr '\n' ' ') "
+undo() {
+    local service
+    for service in "${databases[@]}"; do
+        if [[ "$existing" != *" $service "* ]]; then
+            "${compose[@]}" rm --force --stop --volumes "$service" >/dev/null 2>&1
+        elif [[ "$running" != *" $service "* ]]; then
+            "${compose[@]}" stop "$service" >/dev/null 2>&1
+        fi
+    done
+    # The network goes when no container of the project is left.
+    if [[ -z "$("${compose[@]}" ps --all --quiet)" ]]; then
+        "${compose[@]}" down >/dev/null 2>&1
+    fi
+}
 if [[ -z "${KEEP:-}" ]]; then
-    trap '"${compose[@]}" down' EXIT
+    trap undo EXIT
 fi
 "${compose[@]}" up -d --wait "${databases[@]}"
 

@@ -103,6 +103,8 @@ KEEP=1 scripts/live-tests.sh            # leave the containers running
 scripts/live-tests.sh mysql -- -k keys  # extra pytest arguments after --
 ```
 
+Without `KEEP=1` the script undoes only what it started: a container it created is removed, one it started from stopped is stopped again, and one that was already running is left alone. Each test run likewise removes only what it made -- its schema, MySQL grant or Dremio source -- so a schema that already exists under the generated name is never dropped.
+
 `OBA_LIVE_POSTGRES_URL`, `OBA_LIVE_MYSQL_URL` (and `OBA_LIVE_MYSQL_ADMIN_URL`, the account that loads the data), `OBA_LIVE_CLICKHOUSE_URL` and `OBA_LIVE_DREMIO_URL` point a test at another server instead. On Dremio each run adds a file source of its own on a directory kept for the tests -- `/oba_live`, a tmpfs of the compose container, or `OBA_LIVE_DREMIO_PATH`, which must already exist on the server -- writes the shop into it as Iceberg tables, and drops the tables and removes the source afterwards. Dremio cannot delete a folder of a file source, so each run leaves an empty folder behind in that directory (gone with the container's tmpfs). A fresh Dremio OSS gets its first user (`oba`) on first use. On MySQL the reading account is granted `SELECT` on the run's schema only, and the grant is revoked before the schema is dropped.
 
 Snowflake and Databricks have no container. Name them in `OBA_LIVE` and give them a database the tests may create and drop a schema in:
