@@ -1930,3 +1930,85 @@ def test_an_unqualified_table_on_another_search_path_proves_nothing(
         "ON i.order_id = o.id WHERE i.id = 1"
     )
     assert not validator.validate(sql, dialect="duckdb").is_valid
+
+
+# --- COUNT(*) across a fan-out -----------------------------------------------------
+
+USERS = _table("users", ["id"])
+ADDRESSES = _table("addresses", ["id", "user_id", "zip"], fks=[_fk("user_id", "users")])
+# An order belongs to a user and ships to one address -- a key to addresses
+# that a join by the user's addresses does not use.
+SHOP = [
+    USERS,
+    ADDRESSES,
+    _table(
+        "orders",
+        ["id", "user_id", "shipping_address_id", "zip", "total"],
+        fks=[_fk("user_id", "users"), _fk("shipping_address_id", "addresses")],
+    ),
+    ITEMS,
+]
+
+
+@pytest.fixture(scope="module")
+def shop() -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(SHOP).graph, "http://example.com/ontology/")
+    return validator
+
+
+def _row_counts(validator: OBQCValidator, sql: str) -> list[str]:
+    result = validator.validate(sql, dialect="duckdb")
+    return [
+        f["fan_out_table"]
+        for f in result.fan_trap_findings
+        if f["kind"] == "row_count_across_fan_out"
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id AND o.total > 0",
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id WHERE o.total > 0",
+        # Compared by another column than the key orders has to addresses.
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.user_id = u.id AND a.zip = o.zip",
+        "SELECT COUNT(*) FROM orders o, users u, addresses a "
+        "WHERE u.id = o.user_id AND a.user_id = u.id AND o.total > 0",
+    ],
+)
+def test_a_key_the_join_does_not_compare_makes_no_lookup(
+    shop: OBQCValidator, sql: str
+) -> None:
+    """An order counted once per address of its user, whatever else is named.
+
+    The key orders has to addresses made the join to addresses look like a
+    lookup as soon as its condition named orders at all.
+    """
+    assert _row_counts(shop, sql) == ["addresses"]
+
+
+def test_the_key_the_join_compares_makes_a_lookup(shop: OBQCValidator) -> None:
+    for sql in (
+        "SELECT COUNT(*) FROM orders o "
+        "JOIN addresses a ON a.id = o.shipping_address_id AND o.total > 0",
+        "SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id "
+        "JOIN addresses a ON a.id = o.shipping_address_id",
+    ):
+        assert _row_counts(shop, sql) == [], sql
+
+
+def test_a_cte_does_not_hide_the_table_it_is_named_after(shop: OBQCValidator) -> None:
+    """main.orders is counted across its lines, beside a CTE called orders."""
+    cte = "WITH orders AS (SELECT id FROM main.orders WHERE total > 0) "
+    joins = (
+        "SELECT COUNT(*) FROM main.orders o "
+        "JOIN order_items i ON i.order_id = o.id JOIN {} c ON c.id = o.id"
+    )
+    assert _row_counts(shop, cte + joins.format("orders")) == ["order_items"]
+    # The same query with the CTE renamed.
+    renamed = cte.replace("WITH orders", "WITH big")
+    assert _row_counts(shop, renamed + joins.format("big")) == ["order_items"]

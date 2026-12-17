@@ -2510,6 +2510,11 @@ class OBQCValidator:
                         join_info["compared_tables"] = self._compared_tables(
                             where, select, references, join.this, through=True
                         )
+                        # Which keys the WHERE compares, for the COUNT(*)
+                        # rule; the others judge a comma join by its tables.
+                        join_info["where_comparisons"] = self._column_comparisons(
+                            where.this, alias_map
+                        )
 
                 result.parsed_joins.append(join_info)
 
@@ -5621,8 +5626,10 @@ class OBQCValidator:
 
         Not judged: a table the grain analysis proves kept once (a join
         pinned to one row per key), a join that cannot repeat a row (SEMI,
-        ANTI, ASOF, POSITIONAL, ClickHouse's ANY), and a CTE, whatever its
-        name -- a CTE written into its reader is judged there.
+        ANTI, ASOF, POSITIONAL, ClickHouse's ANY), and a CTE or derived
+        table, whatever its name. A table is a lookup only where the join
+        compares its key in full; a USING or NATURAL join compares no column
+        it names, and is not followed.
 
         Args:
             result: Result carrying the extracted joins.
@@ -5635,20 +5642,14 @@ class OBQCValidator:
             counted = joins[0]["row_counted"]
             if counted in (joins[0].get("kept_once") or ()):
                 continue
-            # A CTE named like a table of the schema is not that table.
-            ctes = {
-                (join_info.get("table") or "").lower()
-                for join_info in joins
-                if join_info.get("table_is_cte")
-            }
+            # The pairs of tables each join compares, read per reference: a
+            # CTE named like a table of the schema is none of its tables, and
+            # a filter on one table (AND o.total > 0) pairs nothing.
             edges = [
-                (anchor.lower(), joined, join_info)
+                (a.lower(), b.lower(), join_info)
                 for join_info in joins
                 if join_info.get("pairing")
-                and (joined := (join_info.get("table") or "").lower())
-                and joined not in ctes
-                for anchor in join_info.get("on_tables", [])
-                if anchor.lower() != joined and anchor.lower() not in ctes
+                for a, b in join_info.get("compared_tables") or ()
             ]
             # The tables at the counted table's grain: it, and its lookups.
             grain = {counted}
@@ -5656,13 +5657,13 @@ class OBQCValidator:
             while changed:
                 changed = False
                 for a, b, join_info in edges:
+                    comparisons = self._row_comparisons(join_info)
                     for here, there in ((a, b), (b, a)):
                         if here not in grain or there in grain:
                             continue
-                        comparisons = join_info.get("on_comparisons", frozenset())
-                        repeats = self._fan_out_relationship(there, here, comparisons)
-                        related = self._join_relationships(here, there, comparisons)
-                        if repeats is None and related:
+                        if self._looks_up(
+                            here, there, comparisons
+                        ) and not self._fan_out_relationship(there, here, comparisons):
                             grain.add(there)
                             changed = True
             # The joins that repeat its rows, one per table that does.
@@ -5671,7 +5672,7 @@ class OBQCValidator:
                 for here, there in ((a, b), (b, a)):
                     if here not in grain or there in grain or there in repeating:
                         continue
-                    comparisons = join_info.get("on_comparisons", frozenset())
+                    comparisons = self._row_comparisons(join_info)
                     rel = self._fan_out_relationship(there, here, comparisons)
                     if rel is not None:
                         repeating[there] = (here, join_info, rel)
@@ -5680,6 +5681,42 @@ class OBQCValidator:
                 self._warn_row_count(
                     result, counted, here, there, join_info, rel, others
                 )
+
+    @staticmethod
+    def _row_comparisons(join_info: dict[str, Any]) -> _Comparisons:
+        """The column equalities a join states: in its ON, or for a comma
+        join in the WHERE that holds its condition."""
+        if join_info.get("on_node") is not None:
+            return join_info.get("on_comparisons") or frozenset()
+        return join_info.get("where_comparisons") or frozenset()
+
+    def _looks_up(self, here: str, there: str, comparisons: _Comparisons) -> bool:
+        """Whether a join takes each *here* row to one *there* row at most.
+
+        Only where it compares in full a key of *here* that references
+        *there*, and *there* is not known to repeat that key's values. Two
+        tables related some other way prove nothing: ``orders`` has a key to
+        ``addresses`` (the shipping address), yet ``JOIN addresses a ON
+        a.user_id = u.id AND a.zip = o.zip`` matches an order with every
+        address of its user that shares its zip code.
+
+        Args:
+            here: The table at the counted table's grain, lower-cased.
+            there: The table the join reaches, lower-cased.
+            comparisons: The column equalities the join states.
+        """
+        for rel in self._used_relationships(
+            self._relationships_between(here, there), comparisons
+        ):
+            if rel.relationship_type == "many_to_one":
+                many, one = rel.from_table.lower(), rel.to_table.lower()
+            elif rel.relationship_type == "one_to_many":
+                many, one = rel.to_table.lower(), rel.from_table.lower()
+            else:
+                continue
+            if (many, one) == (here, there) and not rel.target_not_unique:
+                return True
+        return False
 
     def _warn_row_count(
         self,
