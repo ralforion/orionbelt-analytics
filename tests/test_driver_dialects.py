@@ -41,3 +41,38 @@ def test_the_databricks_dialect_takes_the_token_as_a_connect_argument() -> None:
     _, kwargs = engine.dialect.create_connect_args(engine.url)
     assert kwargs["access_token"] == "x"
     assert kwargs["server_hostname"] == "host.example"
+
+
+def test_databricks_lists_the_tables_unity_catalog_reports() -> None:
+    """Unity Catalog's table types are MANAGED, EXTERNAL and the like.
+
+    The listing asked for 'BASE TABLE', which Unity Catalog never reports, so
+    a schema showed no tables. Simulated here with its information_schema in
+    SQLite.
+    """
+    from sqlalchemy.pool import StaticPool
+
+    from src.drivers.databricks import DatabricksDriver
+
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS information_schema")
+        conn.exec_driver_sql(
+            "CREATE TABLE information_schema.tables (table_catalog TEXT, "
+            "table_schema TEXT, table_name TEXT, table_type TEXT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO information_schema.tables VALUES "
+            "('main', 'shop', 'orders', 'MANAGED'), "
+            "('main', 'shop', 'events', 'EXTERNAL'), "
+            "('main', 'shop', 'clicks', 'STREAMING_TABLE'), "
+            "('main', 'shop', 'order_totals', 'VIEW'), "
+            "('main', 'shop', 'daily', 'MATERIALIZED_VIEW'), "
+            "('main', 'other', 'customers', 'MANAGED'), "
+            "('dev', 'shop', 'orders_copy', 'MANAGED')"
+        )
+    driver = DatabricksDriver()
+    driver.engine = engine
+    driver._catalog, driver._schema = "main", "shop"
+
+    assert driver.get_tables("shop") == ["clicks", "events", "orders"]

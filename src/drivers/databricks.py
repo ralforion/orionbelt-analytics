@@ -242,12 +242,17 @@ class DatabricksDriver(DatabaseDriver):
 
             assert self.engine is not None
             with self.engine.connect() as conn:
+                # Unity Catalog reports a table as MANAGED, EXTERNAL,
+                # STREAMING_TABLE, FOREIGN or a clone -- never 'BASE TABLE',
+                # which matched nothing and listed no table at all, without
+                # an error that would reach the SHOW TABLES fallback. Every
+                # kind but the views is a table.
                 query = text("""
                     SELECT table_name
                     FROM information_schema.tables
                     WHERE table_catalog = :catalog
                     AND table_schema = :schema
-                    AND table_type = 'BASE TABLE'
+                    AND table_type NOT IN ('VIEW', 'MATERIALIZED_VIEW')
                     ORDER BY table_name
                 """)
                 result = conn.execute(

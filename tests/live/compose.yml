@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
+# Databases for the live tests (tests/live), on ports of their own so they
+# do not collide with a database you already run:
+#
+#     docker compose -f tests/live/compose.yml up -d --wait
+#     OBA_LIVE=postgres,mysql,clickhouse,dremio uv run pytest tests/live
+#     docker compose -f tests/live/compose.yml down
+#
+# or scripts/live-tests.sh, which does all three. The passwords are for these
+# throwaway containers only, and every port is published on 127.0.0.1 alone,
+# so nothing else on the network can reach them. Images are pinned by digest, as every Action is
+# in .github/workflows: a tag can be moved to other content, a digest cannot.
+name: oba-live
+
+services:
+  postgres:
+    image: postgres:17@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49 # 17.12
+    environment:
+      POSTGRES_USER: oba
+      POSTGRES_PASSWORD: oba-live
+      POSTGRES_DB: oba_live
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oba -d oba_live"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  mysql:
+    image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac # 8.4.13
+    environment:
+      # root loads the test data; OBA reads as oba, which is granted SELECT on
+      # each test schema only, as a read-only account would be.
+      MYSQL_ROOT_PASSWORD: oba-live-root
+      MYSQL_USER: oba
+      MYSQL_PASSWORD: oba-live
+    ports:
+      - "127.0.0.1:53306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -poba-live-root --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77 # 25.8.33 LTS
+    environment:
+      CLICKHOUSE_USER: oba
+      CLICKHOUSE_PASSWORD: oba-live
+      CLICKHOUSE_DB: oba_live
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:58123:8123"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  dremio:
+    # Dremio OSS has no first user until one is created through its REST API;
+    # the live tests create it (oba / oba-live-1) on first use.
+    image: dremio/dremio-oss@sha256:b030b5dbffe2c789de51543763551c6b1fb6737c1030172a3a2d3b83c031588a
+    ports:
+      - "127.0.0.1:59047:9047"
+    # The directory the tests' file sources write to, and nothing else.
+    tmpfs:
+      - /oba_live:mode=1777
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9047/apiv2/server_status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s

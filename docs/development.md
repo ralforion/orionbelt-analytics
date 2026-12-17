@@ -90,6 +90,36 @@ Default `addopts` in `pyproject.toml` already includes `-ra -q --cov=src --cov-r
 
 Test files follow the `test_*.py` convention in the `tests/` directory, covering ontology generation, database management, security, OBQC validation, GraphRAG integration, OWL axioms, Oxigraph persistence, session eviction, workspaces, and server tools.
 
+### Live database tests
+
+`tests/live/` runs OBA against real databases: it connects, lists the schema and its tables, reads columns and keys, samples rows, runs a query and checks its numbers, refuses writes, catches a bad column before it runs, builds the ontology and has OBQC stop a total summed across a one-to-many join -- and, where the database declares no keys, checks the inferred ones on the data first. A plain `uv run pytest` skips them; they run for the databases named in `OBA_LIVE`. Each run creates a schema of its own (`oba_live_<random>`), loads a small shop into it, and drops it afterwards.
+
+PostgreSQL, MySQL, ClickHouse and Dremio run locally in Docker (`tests/live/compose.yml`, on ports 55432, 53306, 58123 and 59047 of 127.0.0.1 only, so they do not collide with databases you already run and nothing else on the network reaches them):
+
+```bash
+scripts/live-tests.sh                   # all four: start, test, stop
+scripts/live-tests.sh postgres dremio   # some of them
+KEEP=1 scripts/live-tests.sh            # leave the containers running
+scripts/live-tests.sh mysql -- -k keys  # extra pytest arguments after --
+```
+
+Without `KEEP=1` the script undoes only what it started: a container it created is removed, one it started from stopped is stopped again, and one that was already running is left alone. Each test run likewise removes only what it made -- its schema, MySQL grant or Dremio source -- so a schema that already exists under the generated name is never dropped.
+
+`OBA_LIVE_POSTGRES_URL`, `OBA_LIVE_MYSQL_URL` (and `OBA_LIVE_MYSQL_ADMIN_URL`, the account that loads the data), `OBA_LIVE_CLICKHOUSE_URL` and `OBA_LIVE_DREMIO_URL` point a test at another server instead. On Dremio each run adds a file source of its own on a directory kept for the tests -- `/oba_live`, a tmpfs of the compose container, or `OBA_LIVE_DREMIO_PATH`, which must already exist on the server -- writes the shop into it as Iceberg tables, and drops the tables and removes the source afterwards. Dremio cannot delete a folder of a file source, so each run leaves an empty folder behind in that directory (gone with the container's tmpfs). A fresh Dremio OSS gets its first user (`oba`) on first use. On MySQL the reading account is granted `SELECT` on the run's schema only, and the grant is revoked before the schema is dropped.
+
+Snowflake and Databricks have no container. Name them in `OBA_LIVE` and give them a database the tests may create and drop a schema in:
+
+| Database | Settings |
+|---|---|
+| Snowflake | `OBA_LIVE_SNOWFLAKE_ACCOUNT`, `_USER`, `_PASSWORD` (a password or a programmatic access token), `_WAREHOUSE`, `_DATABASE`; `_ROLE` optional |
+| Databricks | `OBA_LIVE_DATABRICKS_HOST`, `_HTTP_PATH`, `_TOKEN`; `_CATALOG` optional (default `main`; Unity Catalog keeps declared keys, `hive_metastore` keeps none, and the tests expect accordingly) |
+
+```bash
+OBA_LIVE=snowflake,databricks uv run pytest tests/live -o addopts="-ra -q"
+```
+
+A database named in `OBA_LIVE` without its settings fails rather than skips. The variables have a prefix of their own so the tests never pick up the connection your `.env` gives the server.
+
 ---
 
 ## Code Quality
