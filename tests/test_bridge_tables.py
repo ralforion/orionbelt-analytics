@@ -1634,3 +1634,136 @@ def test_duckdb_discovery_renames_only_the_128_bit_integers(tmp_path: Path) -> N
         "SELECT SUM(metrics['units']) FROM readings",
     ):
         assert validator.validate(sql, dialect="duckdb").is_valid, sql
+
+
+# --- Ontologies from before discovery kept the 128-bit integers' names -----------
+
+WIDE_SQL = (
+    "SELECT SUM(o.total) FROM main.orders o JOIN main.order_items i "
+    "ON i.order_id = o.id WHERE i.id = o.last_item"
+)
+
+
+def _wide_shop(path: str) -> None:
+    import duckdb
+
+    con = duckdb.connect(path)
+    con.execute(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER, "
+        "last_item UHUGEINT)"
+    )
+    con.execute(
+        "CREATE TABLE order_items (id HUGEINT PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO orders VALUES (1, 100, 9007199254740992)")
+    con.execute(
+        "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
+    )
+    assert con.execute(WIDE_SQL).fetchone() == (200,)
+    con.close()
+
+
+def _as_before(generator: OntologyGenerator) -> Any:
+    """The ontology as discovery wrote it before: 128-bit integers as INTEGER."""
+    graph, oba = generator.graph, generator.oba_ns
+    for subject, sql_type in list(graph.subject_objects(oba.sqlDataType)):
+        if str(sql_type) in ("HUGEINT", "UHUGEINT"):
+            graph.set((subject, oba.sqlDataType, Literal("INTEGER")))
+    return graph
+
+
+def test_an_ontology_from_before_is_checked_against_the_database(
+    tmp_path: Path,
+) -> None:
+    from src.database_manager import DatabaseManager
+
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    graph = _as_before(_duckdb_ontology(path))
+
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        columns = manager.wide_integer_columns()
+    finally:
+        manager.disconnect()
+    assert columns == {
+        ("main", "orders", "last_item"): "UHUGEINT",
+        ("main", "order_items", "id"): "HUGEINT",
+    }
+
+    # Told by the database, the INTEGER of the ontology is no longer trusted.
+    told = OBQCValidator()
+    told.load_ontology(graph, "http://example.com/ontology/")
+    assert told.needs_wide_integers()
+    told.note_wide_integers(columns)
+    assert not told.needs_wide_integers()
+    assert not told.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+    # The database could not say: nothing the ontology calls INTEGER proves a
+    # key on DuckDB, and it is asked again next time.
+    unsure = OBQCValidator()
+    unsure.load_ontology(graph, "http://example.com/ontology/")
+    unsure.note_wide_integers(None)
+    assert unsure.needs_wide_integers()
+    assert not unsure.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+
+@pytest.fixture
+def wide_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+    path = tmp_path / "shop.duckdb"
+    _wide_shop(str(path))
+    fresh = ServerState()
+    monkeypatch.setattr(state_module, "_server_state", fresh)
+    monkeypatch.setattr(main_module, "_server_state", fresh)
+    for module in ("src.paths", "src.handlers.ontology_validation"):
+        monkeypatch.setattr(f"{module}.OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(connection_handler, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(connection_handler, "detect_workspace", lambda _cid: None)
+    monkeypatch.setenv("AUTO_GRAPHRAG", "false")
+    monkeypatch.delenv("OBA_DATABASES", raising=False)
+    monkeypatch.delenv("MOTHERDUCK_TOKEN", raising=False)
+    monkeypatch.setenv("DUCKDB_DATABASE_PATH", str(path))
+    # load_my_ontology keeps an upload in <project root>/import: here, not in
+    # the checkout.
+    monkeypatch.setattr("src.handlers.ontology_io.PROJECT_ROOT", tmp_path)
+    yield path
+    fresh.cleanup()
+
+
+async def test_an_ontology_from_before_is_checked_through_the_tools(
+    wide_db: Path,
+) -> None:
+    """Loaded as it was written before, the ontology calls both keys INTEGER.
+
+    execute_sql_query asks the database which columns are 128-bit integers
+    before OBQC judges the query, and refuses the doubled total.
+    """
+    legacy = _as_before(_duckdb_ontology(str(wide_db))).serialize(format="turtle")
+    async with Client(mcp) as client:
+        connected = await client.call_tool("connect_database", {"db_type": "duckdb"})
+        text = (
+            connected.data
+            if isinstance(connected.data, str)
+            else json.dumps(connected.data)
+        )
+        match = re.search(r"(ob_[a-z0-9]{6})", text)
+        assert match
+        on = {"connection": match.group(1)}
+        await client.call_tool("discover_schema", {**on, "schema_name": "main"})
+        loaded = _data(
+            await client.call_tool(
+                "load_my_ontology",
+                {**on, "ontology_content": legacy, "file_name": "before.ttl"},
+            )
+        )
+        assert loaded["success"] is True and loaded["activated"] is True, loaded
+        result = _data(
+            await client.call_tool(
+                "execute_sql_query",
+                {**on, "checklist_completed": True, "sql_query": WIDE_SQL},
+            )
+        )
+        assert result["success"] is False, result
+        assert "fan" in json.dumps(result).lower(), result

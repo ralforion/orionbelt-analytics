@@ -58,7 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery reported them as `INTEGER`, the type duckdb_engine falls back
   to, though they do not compare like one: DuckDB meets a `HUGEINT` and a
   `UHUGEINT` as a `DOUBLE`. They now read as DuckDB names them, from
-  `duckdb_columns()`, in `discover_schema`, the ontology and OBQC.
+  `duckdb_columns()`, in `discover_schema`, the ontology and OBQC. An
+  ontology from before that still says `INTEGER` -- one restored from a
+  workspace -- is corrected by the database before OBQC first judges a
+  query; when the database cannot tell, no `INTEGER` column proves a key.
 - **Databricks lists the tables of a Unity Catalog schema.** The listing
   asked `information_schema.tables` for `BASE TABLE`, a type Unity Catalog
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so

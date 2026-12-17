@@ -478,32 +478,39 @@ class DuckDBDriver(DatabaseDriver):
 
     def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
         """The columns of *schema* of a type in :attr:`_NATIVE_ONLY`, by
-        (table, column), with DuckDB's name for it.
+        (table, column), with DuckDB's name for it. Empty when the catalog
+        cannot be read.
+        """
+        return {
+            (table, column): sql_type
+            for (in_schema, table, column), sql_type in (
+                self.wide_integer_columns() or {}
+            ).items()
+            if in_schema == schema
+        }
 
-        The current database's only, as reflection reads. Empty when the
-        catalog cannot be read.
+    def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
+        """The current database's HUGEINT and UHUGEINT columns.
+
+        By (schema, table, column), with DuckDB's name for the type. OBQC asks
+        before judging a query: an ontology built before discovery kept these
+        names -- one restored from a workspace -- calls them INTEGER. None when
+        the catalog cannot be read.
         """
         if self.engine is None:
-            return {}
+            return None
         try:
             with self.engine.connect() as conn:
-                rows = conn.execute(
-                    text("""
-                        SELECT table_name, column_name, data_type
+                rows = conn.execute(text("""
+                        SELECT schema_name, table_name, column_name, data_type
                         FROM duckdb_columns()
-                        WHERE schema_name = :schema_name
-                          AND database_name = current_database()
-                    """),
-                    {"schema_name": schema},
-                ).fetchall()
+                        WHERE database_name = current_database()
+                          AND data_type IN ('HUGEINT', 'UHUGEINT')
+                    """)).fetchall()
         except SQLAlchemyError as e:
-            logger.debug(f"DuckDB column types of {schema} unavailable: {e}")
-            return {}
-        return {
-            (str(row[0]), str(row[1])): str(row[2])
-            for row in rows
-            if str(row[2]).upper() in self._NATIVE_ONLY
-        }
+            logger.debug(f"DuckDB 128-bit integer columns unavailable: {e}")
+            return None
+        return {(str(r[0]), str(r[1]), str(r[2])): str(r[3]) for r in rows}
 
     def _with_native_types(
         self, tables: dict[str, TableInfo], schema: str
