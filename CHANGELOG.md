@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **A row generator in a query's output no longer blocks its total.**
+  `SELECT SUM(o.total), UNNEST([1, 2]) ...` was blocked as if every row
+  were repeated before the sum; PostgreSQL, DuckDB and ClickHouse compute
+  the aggregate first and repeat the result. A generator the aggregate
+  reads -- ClickHouse's `arrayJoin` inside an aggregate, in `WHERE` or in
+  the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts.
 - **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
   `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
   `JOIN order_items USING (order_id)` passed where the `ON` spelling is
