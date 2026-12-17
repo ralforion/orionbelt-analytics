@@ -6035,17 +6035,17 @@ class OBQCValidator:
                 if i.issue_type == OBQCIssueType.FAN_TRAP_DETECTED
             ]
             findings_issues = [i for i in fan_traps if i.severity != OBQCSeverity.INFO]
-            if marks_repeats(variant):
-                # The sketch would carry the rewrite's marker: no query of
-                # the caller's.
-                for finding in scratch.fan_trap_findings:
-                    finding.pop("example", None)
             if len(findings_issues) != len(scratch.fan_trap_findings):
                 logger.debug("Fan-trap findings and issues do not pair; skipped")
                 continue
+            marked = marks_repeats(variant)
             for finding, issue in zip(
                 scratch.fan_trap_findings, findings_issues, strict=True
             ):
+                if marked and finding.pop("example", None) is not None:
+                    # The sketch would carry the rewrite's marker, no query of
+                    # the caller's -- and the suggestion no pointer to it.
+                    issue.suggestion = (issue.suggestion or "").replace(SKETCH_NOTE, "")
                 if finding["kind"] == KIND_ROW_COUNT:
                     # COUNT(*) is taken to count its FROM table, and writing a
                     # relation in may put another table there: "FROM

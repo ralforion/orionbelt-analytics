@@ -152,8 +152,12 @@ def inlined(
             # Relations nested in relations first: a CTE filtering one that
             # filters a table is then one filter of that table.
             variant = merge_subqueries(variant)
-            for select in list(variant.find_all(exp.Select)):
+            selects = list(variant.find_all(exp.Select))
+            # Innermost first: a relation filtering one that repeats rows
+            # then reads the repeats (_mark_repeats) and passes them on.
+            for select in reversed(selects):
                 _copies_in_place(select)
+            for select in selects:
                 _derived_to_from(select)
             merged.append(merge_subqueries(variant))
         return merged
@@ -362,16 +366,37 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     return [query] if isinstance(query, exp.Select) else []
 
 
+def _one_row(generator: exp.Expr) -> bool:
+    """Whether *generator* yields one row at most for each row it reads.
+
+    DuckDB's UNNEST of a struct spreads it over columns, and a list of one
+    element is one row.
+    """
+    if isinstance(generator, exp.Unnest):
+        value = generator.expressions[0] if generator.expressions else None
+    else:
+        value = generator.this
+    if isinstance(value, exp.Struct):
+        return True
+    return isinstance(value, exp.Array) and len(value.expressions) <= 1
+
+
 def _generates_rows(query: exp.Select) -> bool:
     """Whether an output of *query* turns each of its rows into several.
 
-    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice.
+    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice;
+    ``UNNEST({'val': amount})`` and ``UNNEST([1])`` return it once.
     """
     return any(
-        node.find_ancestor(exp.Select) is query
+        node.find_ancestor(exp.Select) is query and not _one_row(node)
         for projection in query.expressions
         for node in projection.find_all(*ROW_GENERATORS)
     )
+
+
+def _is_mark(join: exp.Join) -> bool:
+    """Whether *join* is the UNNEST :func:`_mark_repeats` adds."""
+    return isinstance(join.this, exp.Unnest) and join.this.alias_or_name == REPEATS
 
 
 def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
@@ -430,7 +455,12 @@ def _filtered_table(
     table = from_.this if from_ is not None else None
     if not isinstance(table, exp.Table) or not table.name:
         return None
+    marked = False
     for join in query.args.get("joins") or []:
+        if _is_mark(join):
+            # A relation it reads, written in, repeats the table's rows.
+            marked = True
+            continue
         if (
             (join.kind or "").upper() not in _TESTS
             or (join.side or "").upper() not in ("", "LEFT")
@@ -456,22 +486,21 @@ def _filtered_table(
         ):
             starred = True
             continue
+        if next(value.find_all(*ROW_GENERATORS), None) is not None:
+            # Its outputs, a struct's fields included, are read as no column.
+            continue
         output = projection.alias_or_name.lower()
         if not output:
             return None
         if output in seen:
             continue
         seen.add(output)
-        if (
-            starred
-            or (isinstance(value, exp.Column) and value.name.lower() == output)
-            or next(value.find_all(*ROW_GENERATORS), None) is not None
-        ):
+        if starred or (isinstance(value, exp.Column) and value.name.lower() == output):
             continue
         outputs[output] = value
     where = query.args.get("where")
     condition = where.this if where is not None else None
-    return table, condition, outputs, _generates_rows(query)
+    return table, condition, outputs, marked or _generates_rows(query)
 
 
 def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
@@ -668,7 +697,7 @@ def _mark_repeats(select: exp.Select, repeated: bool) -> None:
     i.item_id = 1``) like one row per key. Beside an UNNEST the SELECT
     proves no table kept once; the relationships still judge the joins.
     """
-    if not repeated:
+    if not repeated or any(_is_mark(j) for j in select.args.get("joins") or []):
         return
     rows = exp.Unnest(
         expressions=[

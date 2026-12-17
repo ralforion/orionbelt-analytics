@@ -230,6 +230,57 @@ def test_a_relation_that_repeats_its_rows_proves_no_key_in_its_reader(
     assert sketch is None
 
 
+def test_a_filter_of_a_relation_that_repeats_rows_repeats_them_too(
+    bench: ModuleType, declared: Any
+) -> None:
+    sql = (
+        "WITH expanded AS (SELECT id, order_id, UNNEST([1, 2]) AS tag "
+        "FROM main.order_items), "
+        "order_items AS (SELECT order_id FROM expanded WHERE id = 1) "
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "where", "verdict"),
+    [
+        # DuckDB spreads a struct over columns: the one line, once.
+        ("UNNEST({'val': price, 'item': id})", "id = 1", "passed"),
+        # A list of one element is one row.
+        ("UNNEST([1]) AS tag", "id = 1", "passed"),
+        # Not pinned, each order once per line as across the table.
+        ("UNNEST({'val': price})", "price > 0", "blocked"),
+    ],
+)
+def test_an_unnest_that_yields_one_row_repeats_nothing(
+    bench: ModuleType, declared: Any, output: str, where: str, verdict: str
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN "
+        f"(SELECT order_id, {output} FROM main.order_items WHERE {where}) i "
+        "ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
+def test_no_sketch_is_promised_where_the_rewrite_dropped_it(
+    bench: ModuleType, declared: Any
+) -> None:
+    from src.obqc_validator import SKETCH_NOTE
+
+    result = declared.validate(
+        "SELECT o.customer_id, SUM(o.total) FROM orders o JOIN "
+        "(SELECT order_id, UNNEST([1, 2]) AS tag FROM main.order_items) i "
+        "ON i.order_id = o.id GROUP BY o.customer_id",
+        dialect="duckdb",
+    )
+    assert not result.is_valid
+    assert not any("example" in f for f in result.fan_trap_findings)
+    assert not any(SKETCH_NOTE in (i.suggestion or "") for i in result.issues)
+
+
 @pytest.mark.parametrize(
     ("outputs", "verdict"),
     [
