@@ -2543,6 +2543,11 @@ class OBQCValidator:
                     join_info["compared_tables"] = self._compared_tables(
                         on_clause, select, visible, join.this, owner=owner
                     )
+                elif join_info["table"] and (
+                    join.args.get("using")
+                    or (join.args.get("method") or "").upper() == "NATURAL"
+                ):
+                    self._read_named_columns(join, join_info, visible)
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
                     # Reading anchors only from ON let the identical query
@@ -2575,6 +2580,77 @@ class OBQCValidator:
                         )
 
                 result.parsed_joins.append(join_info)
+
+    def _read_named_columns(
+        self,
+        join: exp.Join,
+        join_info: dict[str, Any],
+        visible: dict[str, str | None],
+    ) -> None:
+        """What a join by USING or NATURAL compares, as an ON would state it.
+
+        ``JOIN order_items i USING (order_id)`` compares each column it names
+        with the column of that name of the one table before it that has one
+        -- the table SQL reads it from; NATURAL names every column the joined
+        table shares with them. Recorded as the ON's tables, compared pairs
+        and column equalities, so the fan-trap rules judge the join like
+        its ON spelling. A column no table before it has, or several do, or
+        a joined CTE, states nothing.
+
+        Args:
+            join: The join.
+            join_info: Its record, completed in place.
+            visible: The names and aliases its condition can read
+                (:meth:`_visible_references`).
+        """
+        if self._schema_cache is None:
+            return
+        node = join.this
+        if not isinstance(node, exp.Table) or join_info.get("table_is_cte"):
+            return
+        joined_key = (node.alias or node.name).lower()
+        joined = visible.get(joined_key)
+        joined_schema = self._schema_cache.tables.get((joined or "").lower())
+        if joined is None or joined_schema is None:
+            return
+        before = {k: t for k, t in visible.items() if k != joined_key}
+        using = join.args.get("using") or []
+        if using:
+            names = [
+                (item.name if isinstance(item, (exp.Identifier, exp.Column)) else "")
+                for item in using
+            ]
+        else:
+            names = [
+                column
+                for column in joined_schema.columns
+                if any(
+                    (schema := self._schema_cache.tables.get(table.lower())) is not None
+                    and column in schema.columns
+                    for table in before.values()
+                    if table is not None
+                )
+            ]
+        tables: list[str] = []
+        comparisons = set()
+        for name in names:
+            owner = self._sole_owner(name, before) if name else None
+            table = before.get(owner) if owner else None
+            if table is None or name.lower() not in joined_schema.columns:
+                continue
+            if table not in tables:
+                tables.append(table)
+            comparisons.add(
+                frozenset(
+                    {(table.lower(), name.lower()), (joined.lower(), name.lower())}
+                )
+            )
+        if not comparisons:
+            return
+        join_info["named_columns"] = [n for n in names if n]
+        join_info["on_tables"] = [*tables, joined]
+        join_info["on_comparisons"] = frozenset(comparisons)
+        join_info["compared_tables"] = [(table, joined) for table in tables]
 
     def _visible_references(
         self,
@@ -5939,7 +6015,7 @@ class OBQCValidator:
     def _row_comparisons(join_info: dict[str, Any]) -> _Comparisons:
         """The column equalities a join states: in its ON, or for a comma
         join in the WHERE that holds its condition."""
-        if join_info.get("on_node") is not None:
+        if join_info.get("on_node") is not None or join_info.get("named_columns"):
             return join_info.get("on_comparisons") or frozenset()
         return join_info.get("where_comparisons") or frozenset()
 

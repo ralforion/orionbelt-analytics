@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
+  `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
+  `JOIN order_items USING (order_id)` passed where the `ON` spelling is
+  blocked. Each named column is now compared with that of the one table
+  before the join that has it, as the database reads it.
 - **OBQC reads a column among the tables it can see.** `SEMI JOIN users x
   ... JOIN order_items x ON x.order_id = o.id` reported `order_id` as no
   column of `users`, and a table a `SEMI` join tested for, or one joined

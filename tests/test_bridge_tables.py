@@ -2217,3 +2217,78 @@ def test_a_column_two_readable_tables_have_is_still_ambiguous(
     assert _column_issues(shop, reused) == [
         "Column 'nope' not found in table 'order_items'"
     ]
+
+
+# --- Joins by USING and NATURAL ------------------------------------------------------
+
+
+def _named_fk(column: str, table: str) -> dict[str, Any]:
+    return {"column": column, "referenced_table": table, "referenced_column": column}
+
+
+NAMED = [
+    _table("customers", ["customer_id", "name"], pk=["customer_id"]),
+    _table(
+        "orders",
+        ["order_id", "customer_id", "total"],
+        pk=["order_id"],
+        fks=[_named_fk("customer_id", "customers")],
+    ),
+    _table(
+        "order_items",
+        ["item_id", "order_id", "qty"],
+        pk=["item_id"],
+        fks=[_named_fk("order_id", "orders")],
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def named() -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    return validator
+
+
+def _kinds(validator: OBQCValidator, sql: str) -> tuple[bool, list[str]]:
+    result = validator.validate(sql, dialect="duckdb")
+    return result.is_valid, [f["kind"] for f in result.fan_trap_findings]
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        "JOIN order_items i ON i.order_id = o.order_id",
+        "JOIN order_items i USING (order_id)",
+        "NATURAL JOIN order_items i",
+    ],
+)
+def test_a_join_by_named_columns_is_judged_like_its_on(
+    named: OBQCValidator, joined: str
+) -> None:
+    """Each order once per line, however the join names its column."""
+    assert _kinds(named, f"SELECT SUM(o.total) FROM orders o {joined}") == (
+        False,
+        ["measure_across_fan_out"],
+    )
+    assert _kinds(named, f"SELECT COUNT(*) FROM orders o {joined}") == (
+        True,
+        ["row_count_across_fan_out"],
+    )
+
+
+@pytest.mark.parametrize(
+    "joined",
+    ["JOIN orders o USING (order_id)", "NATURAL JOIN orders o"],
+)
+def test_a_join_by_named_columns_to_a_lookup_repeats_nothing(
+    named: OBQCValidator, joined: str
+) -> None:
+    assert _kinds(named, f"SELECT SUM(i.qty) FROM order_items i {joined}") == (
+        True,
+        [],
+    )
+    assert _kinds(named, f"SELECT COUNT(*) FROM order_items i {joined}") == (
+        True,
+        [],
+    )
