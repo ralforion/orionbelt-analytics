@@ -1660,8 +1660,25 @@ def _wide_shop(path: str) -> None:
     con.execute(
         "INSERT INTO order_items VALUES (9007199254740992, 1), (9007199254740993, 1)"
     )
+    # A key that is a plain INTEGER: one payment fixes one order.
+    con.execute(
+        "CREATE TABLE payments (id INTEGER PRIMARY KEY, "
+        "order_id INTEGER REFERENCES orders(id))"
+    )
+    con.execute("INSERT INTO payments VALUES (1, 1), (2, 1)")
+    # Another schema with a table of the same name, its key the other type.
+    con.execute("CREATE SCHEMA z_archive")
+    con.execute(
+        "CREATE TABLE z_archive.order_items (id UHUGEINT PRIMARY KEY, order_id INTEGER)"
+    )
     assert con.execute(WIDE_SQL).fetchone() == (200,)
     con.close()
+
+
+PAYMENT_SQL = (
+    "SELECT SUM(o.total) FROM main.orders o JOIN main.payments p "
+    "ON p.order_id = o.id WHERE p.id = 1"
+)
 
 
 def _as_before(generator: OntologyGenerator) -> Any:
@@ -1691,6 +1708,7 @@ def test_an_ontology_from_before_is_checked_against_the_database(
     assert columns == {
         ("main", "orders", "last_item"): "UHUGEINT",
         ("main", "order_items", "id"): "HUGEINT",
+        ("z_archive", "order_items", "id"): "UHUGEINT",
     }
 
     # Told by the database, the INTEGER of the ontology is no longer trusted.
@@ -1767,3 +1785,97 @@ async def test_an_ontology_from_before_is_checked_through_the_tools(
         )
         assert result["success"] is False, result
         assert "fan" in json.dumps(result).lower(), result
+
+
+def _legacy_validator(path: str) -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _as_before(_duckdb_ontology(path)), "http://example.com/ontology/"
+    )
+    return validator
+
+
+def test_a_same_named_column_of_another_schema_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """z_archive.order_items.id is a UHUGEINT; main's is a HUGEINT.
+
+    Read by table and column alone, the archive's type stood for main's,
+    and which won depended on the catalog's row order.
+    """
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    columns = {
+        ("main", "orders", "last_item"): "UHUGEINT",
+        ("main", "order_items", "id"): "HUGEINT",
+        ("z_archive", "order_items", "id"): "UHUGEINT",
+    }
+    for order in (list(columns.items()), list(reversed(columns.items()))):
+        validator = _legacy_validator(path)
+        validator.note_wide_integers(dict(order), "c1")
+        assert not validator.validate(WIDE_SQL, dialect="duckdb").is_valid
+
+
+def test_a_failed_lookup_leaves_a_connections_answer_standing(
+    tmp_path: Path,
+) -> None:
+    """Two first queries asked at once; the second asking failed."""
+    path = str(tmp_path / "shop.duckdb")
+    _wide_shop(path)
+    columns = {("main", "order_items", "id"): "HUGEINT"}
+    validator = _legacy_validator(path)
+    validator.note_wide_integers(columns, "c1")
+    validator.note_wide_integers(None, "c1")
+    assert not validator.needs_wide_integers("c1")
+    # The plain INTEGER key still fixes one payment, as the answer allows.
+    assert validator.validate(PAYMENT_SQL, dialect="duckdb").is_valid
+    # Another connection's failure is no answer for it: nothing INTEGER counts.
+    validator.note_wide_integers(None, "c2")
+    assert validator.needs_wide_integers("c2")
+    assert not validator.validate(PAYMENT_SQL, dialect="duckdb").is_valid
+
+
+def test_a_lookup_that_outlives_its_connection_is_dropped() -> None:
+    """The session moved to another database while the lookup ran."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.handlers.connection_scope import pin_connection
+    from src.handlers.query import _obqc_validator
+
+    session = SimpleNamespace(connection_id="first", runtime=object())
+    validator = OBQCValidator()
+
+    class Services:
+        def provides(self, name: str) -> bool:
+            return False
+
+        def get_session_obqc_validator(self, ctx: Any) -> OBQCValidator:
+            return validator
+
+        def get_session_data(self, ctx: Any) -> Any:
+            return session
+
+    class Manager:
+        connection_info = {"type": "duckdb"}
+        asked = 0
+
+        def wide_integer_columns(self) -> dict[tuple[str, str, str], str]:
+            Manager.asked += 1
+            if switch:
+                session.connection_id = "second"
+            return {("main", "order_items", "id"): "HUGEINT"}
+
+    switch = True
+    pinned = pin_connection(session)
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    assert validator.needs_wide_integers("first")
+    assert validator.needs_wide_integers("second")
+
+    # Asked again on the connection it stayed on, the answer is kept, once.
+    switch = False
+    pinned = pin_connection(session)
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    asyncio.run(_obqc_validator(None, Services(), Manager(), pinned))
+    assert not validator.needs_wide_integers("second")
+    assert Manager.asked == 2

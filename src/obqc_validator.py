@@ -810,6 +810,11 @@ def prepare_ontology(ontology_graph: Graph, base_uri: str) -> PreparedOntology:
 _GROUPING_SET_CONSTRUCTS = (exp.Rollup, exp.Cube, exp.GroupingSets)
 
 
+#: The connection a validator's list of 128-bit integer columns came from,
+#: before any did.
+_NOT_ASKED = object()
+
+
 class OBQCValidator:
     """Ontology-Based Query Check validator.
 
@@ -829,13 +834,14 @@ class OBQCValidator:
     def __init__(self) -> None:
         self._schema_cache: OntologySchema | None = None
         # DuckDB's 128-bit integer columns as the database reports them, by
-        # lower-cased (table, column): an ontology built before discovery kept
-        # their names (one restored from a workspace) calls them INTEGER. {}
-        # until told -- the ontology is trusted -- and None when the database
-        # could not say, when no column the ontology calls INTEGER proves a
-        # key on DuckDB. See note_wide_integers().
-        self._wide_integers: dict[tuple[str, str], str] | None = {}
-        self._wide_integers_checked = False
+        # lower-cased (schema, table, column): an ontology built before
+        # discovery kept their names (one restored from a workspace) calls
+        # them INTEGER. {} until told -- the ontology is trusted -- and None
+        # when the database could not say, when no column the ontology calls
+        # INTEGER proves a key on DuckDB. _wide_for is the connection the
+        # list came from. See note_wide_integers().
+        self._wide_integers: dict[tuple[str, str, str], str] | None = {}
+        self._wide_for: object = _NOT_ASKED
         self._graph: Graph | None = None
         self._base_uri: Namespace | None = None
         self._oba_ns: Namespace | None = None
@@ -2687,14 +2693,21 @@ class OBQCValidator:
             select, self._grain_catalog(cte_refs, dialect), dialect
         )
 
-    def needs_wide_integers(self) -> bool:
-        """Whether the database has yet to say which columns are 128-bit integers."""
-        return not self._wide_integers_checked
+    def needs_wide_integers(self, connection: object = None) -> bool:
+        """Whether *connection* has yet to say which columns are 128-bit integers.
+
+        Args:
+            connection: What identifies the connection; a list another one
+                gave is no answer for it.
+        """
+        return self._wide_for != connection
 
     def note_wide_integers(
-        self, columns: dict[tuple[str, str, str], str] | None
+        self,
+        columns: dict[tuple[str, str, str], str] | None,
+        connection: object = None,
     ) -> None:
-        """What the database says its 128-bit integer columns are.
+        """What *connection*'s database says its 128-bit integer columns are.
 
         A HUGEINT and a UHUGEINT compare as DOUBLE on DuckDB, which merges two
         keys, and an ontology built before discovery kept their names calls
@@ -2702,19 +2715,22 @@ class OBQCValidator:
         table, column), as ``wide_integer_columns()`` returns them -- rather
         than from the ontology. None when the database could not say: then no
         column the ontology calls INTEGER proves a key on DuckDB, and the
-        question stays open for the next query.
+        question stays open for the next query -- unless this connection has
+        answered already (a lookup that ran beside it), whose answer stands.
 
         Args:
             columns: The 128-bit integer columns, or None.
+            connection: What identifies the connection they came from.
         """
         if columns is None:
-            self._wide_integers = None
+            if self._wide_for != connection:
+                self._wide_integers = None
             return
         self._wide_integers = {
-            (table.lower(), column.lower()): sql_type
-            for (_schema, table, column), sql_type in columns.items()
+            (schema.lower(), table.lower(), column.lower()): sql_type
+            for (schema, table, column), sql_type in columns.items()
         }
-        self._wide_integers_checked = True
+        self._wide_for = connection
 
     def _grain_catalog(
         self, cte_refs: set[int], dialect: str = ""
@@ -2723,11 +2739,18 @@ class OBQCValidator:
         tables = self._schema_cache.tables if self._schema_cache else {}
         wide = self._wide_integers
 
-        def kind(table: str, column: ColumnSchema) -> str:
+        def kind(schema: str, table: str, column: ColumnSchema) -> str:
+            """*column*'s kind; *schema* "" when it is not known."""
             if dialect == "duckdb":
-                native = (wide or {}).get((table, column.name.lower()))
-                if native:
-                    return _sql_kind(native)
+                name = column.name.lower()
+                if schema:
+                    native = (wide or {}).get((schema, table, name))
+                    if native:
+                        return _sql_kind(native)
+                elif any(key[1:] == (table, name) for key in wide or {}):
+                    # A 128-bit column of that name in some schema, and which
+                    # one is meant is not known.
+                    return ""
                 # Unconfirmed: INTEGER may be how old reflection named a
                 # HUGEINT or a UHUGEINT.
                 if wide is None and column.sql_data_type.strip().upper() == "INTEGER":
@@ -2741,10 +2764,14 @@ class OBQCValidator:
             if table is None:
                 return None
             name = node.name.lower()
+            # The schema the query names, else the one the ontology declares.
+            schema = (
+                node.db or (table.schema_name if table.schema_declared else "")
+            ).lower()
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
-                tuple(kind(name, c) for c in table.columns.values()),
+                tuple(kind(schema, name, c) for c in table.columns.values()),
             )
 
         return catalog
