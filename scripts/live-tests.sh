@@ -27,13 +27,20 @@ if [[ ${#databases[@]} -eq 0 ]]; then
     databases=(postgres mysql clickhouse dremio)
 fi
 
+# What runs before is read for certain, or nothing is started: without it
+# the undo below could not tell a kept container from one it made.
+if ! all_services="$("${compose[@]}" ps --all --services)" ||
+    ! running_services="$("${compose[@]}" ps --services --status running)"; then
+    echo "live-tests: cannot read the containers' status from docker compose" >&2
+    exit 1
+fi
+existing=" ${all_services//$'\n'/ } "
+running=" ${running_services//$'\n'/ } "
 # Afterwards, only what this run started is undone: a container it created
 # is removed, one it started from stopped is stopped again, and one already
 # running -- kept by an earlier KEEP=1 run, say -- is left alone. The trap is
 # set before starting them, so a container that never turns healthy is
 # undone too.
-existing=" $("${compose[@]}" ps --all --services | tr '\n' ' ') "
-running=" $("${compose[@]}" ps --services --status running | tr '\n' ' ') "
 undo() {
     local service
     for service in "${databases[@]}"; do
@@ -43,8 +50,10 @@ undo() {
             "${compose[@]}" stop "$service" >/dev/null 2>&1
         fi
     done
-    # The network goes when no container of the project is left.
-    if [[ -z "$("${compose[@]}" ps --all --quiet)" ]]; then
+    # The network goes when no container of the project is left -- known
+    # for certain: a status query that fails says nothing about that.
+    local left
+    if left="$("${compose[@]}" ps --all --quiet)" && [[ -z "$left" ]]; then
         "${compose[@]}" down >/dev/null 2>&1
     fi
 }

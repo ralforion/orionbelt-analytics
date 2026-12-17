@@ -92,3 +92,38 @@ def test_dremio_removes_nothing_when_its_source_was_refused(
         backend.create()
     backend.drop()
     assert removed == []
+
+
+def _dremio(monkeypatch: pytest.MonkeyPatch, fail_on: str) -> tuple[Any, Recorder]:
+    backend = live.Dremio()
+    recorder = Recorder(fail_on=fail_on)
+    removed: list[str] = []
+    monkeypatch.setattr(backend, "add_source", lambda: None)
+    monkeypatch.setattr(backend, "remove_source", lambda: removed.append("source"))
+    monkeypatch.setattr(backend, "run", recorder)
+    backend.removed = removed
+    return backend, recorder
+
+
+def test_dremio_drops_only_the_tables_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A table already in the source's directory is not this run's to drop."""
+    backend, recorder = _dremio(monkeypatch, fail_on="")
+    recorder.fail_on = f"CREATE TABLE {backend.qualify('products')}"
+    with pytest.raises(RuntimeError):
+        backend.create()
+    backend.drop()
+    drops = [s for s in recorder.ran if s.startswith("DROP")]
+    assert drops == [f"DROP TABLE {backend.qualify('customers')}"]
+    assert backend.removed == ["source"]
+
+
+def test_dremio_removes_its_source_when_a_drop_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, recorder = _dremio(monkeypatch, fail_on="DROP TABLE")
+    backend.create()
+    with pytest.raises(RuntimeError, match="DROP TABLE"):
+        backend.drop()
+    # Every table was tried, and the source removed all the same.
+    assert len([s for s in recorder.ran if s.startswith("DROP")]) == len(live.SHOP)
+    assert backend.removed == ["source"]

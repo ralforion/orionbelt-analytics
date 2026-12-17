@@ -427,6 +427,8 @@ class Dremio(Backend):
         self.path = os.environ.get("OBA_LIVE_DREMIO_PATH") or "/oba_live"
         self.source = f"{self.schema}_src"
         self.source_id = ""
+        #: The tables this run wrote, which are all it drops.
+        self.created: list[str] = []
         self._token = ""
 
     @property
@@ -531,7 +533,6 @@ class Dremio(Backend):
     def create(self) -> None:
         self.add_source()
         self.owned = True
-        statements = []
         for table in SHOP:
             casts = ", ".join(
                 f"CAST({name} AS {self.types[kind]}) AS {name}"
@@ -541,20 +542,30 @@ class Dremio(Backend):
                 "(" + ", ".join(literal(v) for v in row) + ")" for row in table.rows
             )
             names = ", ".join(name for name, _ in table.columns)
-            statements.append(
-                f"CREATE TABLE {self.qualify(table.name)} AS SELECT {casts} "
-                f"FROM (VALUES {rows}) AS t({names})"
+            self.run(
+                [
+                    f"CREATE TABLE {self.qualify(table.name)} AS SELECT {casts} "
+                    f"FROM (VALUES {rows}) AS t({names})"
+                ]
             )
-        self.run(statements)
+            # The directory under a new source may hold a table already: only
+            # the ones this run wrote are its own.
+            self.created.append(table.name)
 
     def drop(self) -> None:
         if not self.owned:
             return
-        # The tables first: removing a source leaves its files behind.
-        try:
-            self.run([f"DROP TABLE IF EXISTS {self.qualify(t.name)}" for t in SHOP])
-        finally:
-            self.remove_source()
+        # The tables first: removing a source leaves its files behind. Each
+        # is tried, and the first failure is raised once the source is gone.
+        failures: list[Exception] = []
+        for name in self.created:
+            try:
+                self.run([f"DROP TABLE {self.qualify(name)}"])
+            except Exception as error:  # raised below
+                failures.append(error)
+        self.remove_source()
+        if failures:
+            raise failures[0]
 
     def connect(self, manager: Any) -> bool:
         return bool(manager.connect_dremio(uri=self.base, pat=self.token()))
