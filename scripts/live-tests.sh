@@ -42,19 +42,25 @@ running=" ${running_services//$'\n'/ } "
 # set before starting them, so a container that never turns healthy is
 # undone too.
 undo() {
-    local service
+    # Every service is tried; what could not be undone is named at the end,
+    # and the run fails for it even if the tests passed.
+    local status=$? service left failed=()
     for service in "${databases[@]}"; do
         if [[ "$existing" != *" $service "* ]]; then
-            "${compose[@]}" rm --force --stop --volumes "$service" >/dev/null 2>&1
+            "${compose[@]}" rm --force --stop --volumes "$service" >/dev/null 2>&1 ||
+                failed+=("$service")
         elif [[ "$running" != *" $service "* ]]; then
-            "${compose[@]}" stop "$service" >/dev/null 2>&1
+            "${compose[@]}" stop "$service" >/dev/null 2>&1 || failed+=("$service")
         fi
     done
     # The network goes when no container of the project is left -- known
     # for certain: a status query that fails says nothing about that.
-    local left
     if left="$("${compose[@]}" ps --all --quiet)" && [[ -z "$left" ]]; then
-        "${compose[@]}" down >/dev/null 2>&1
+        "${compose[@]}" down >/dev/null 2>&1 || failed+=("network")
+    fi
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        echo "live-tests: could not undo ${failed[*]}" >&2
+        exit $((status != 0 ? status : 1))
     fi
 }
 if [[ -z "${KEEP:-}" ]]; then
