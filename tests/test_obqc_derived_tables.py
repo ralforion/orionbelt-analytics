@@ -498,3 +498,30 @@ def test_writing_ctes_in_has_a_budget(validator: OBQCValidator) -> None:
     # Within the budget, the same shape is written in and judged.
     result = validator.validate(_chain(2), dialect="duckdb")
     assert not result.is_valid and result.fan_trap_blocking
+
+
+def test_a_relation_that_only_filters_a_table_keeps_its_join() -> None:
+    """Written in where it stands: same join, same method, filter in its ON."""
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM order_items i "
+        "ASOF JOIN (SELECT * FROM orders WHERE total > 0) o "
+        "ON o.id = i.order_id AND o.id <= i.order_id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    (join,) = merged.args["joins"]
+    assert join.args.get("method") == "ASOF"
+    assert isinstance(join.this, sqlglot.exp.Table)
+    assert (join.this.name, join.this.alias) == ("orders", "o")
+    assert "o.total > 0" in join.args["on"].sql()
+
+
+def test_a_subquery_in_a_filter_leaves_the_rows_as_they_are() -> None:
+    from src.derived_inlining import keeps_rows
+
+    assert keeps_rows(
+        sqlglot.parse_one(
+            "SELECT * FROM order_items WHERE qty >= (SELECT MAX(qty) FROM order_items)"
+        )
+    )
+    assert not keeps_rows(sqlglot.parse_one("SELECT MAX(qty) FROM order_items"))

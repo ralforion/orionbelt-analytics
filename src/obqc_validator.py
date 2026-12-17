@@ -25,7 +25,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
-from .derived_inlining import Schema, inlined, keeps_rows, worth_inlining
+from .derived_inlining import Schema, inlined, worth_inlining
 from .fan_trap_examples import (
     SHAPE_LEGS,
     SHAPE_SEMI_JOIN,
@@ -2343,17 +2343,9 @@ class OBQCValidator:
         # EXISTS overwrite the outer "FROM users u", so the outer join's ON
         # condition resolved to order_items and its fan-out was judged against
         # the wrong table -- silently dropping a fan-trap warning.
-        # The CTE references the fan-out rules leave alone: rows the query
-        # makes, whatever their name -- all but a CTE that only filters the
-        # rows of the table it is named after, which reads that table.
-        relations = cte_refs - {
-            id(table)
-            for table in parsed.find_all(exp.Table)
-            if self._copies_its_table(table, cte_refs)
-        }
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
-            references = self._scope_references(select, relations)
+            references = self._scope_references(select, cte_refs)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2389,7 +2381,7 @@ class OBQCValidator:
                             for t in select.find_all(exp.Table)
                             if t.name
                             and t.find_ancestor(exp.Select) is select
-                            and not self._is_cte_reference(t, relations)
+                            and not self._is_cte_reference(t, cte_refs)
                             and id(t) not in held
                         )
                     )
@@ -2491,9 +2483,6 @@ class OBQCValidator:
                     # CTE, but the same name may be a real table elsewhere.
                     join_info["table_is_cte"] = self._is_cte_reference(
                         join.this, cte_refs
-                    )
-                    join_info["table_is_relation"] = self._is_cte_reference(
-                        join.this, relations
                     )
 
                 # Whether the join is conditioned at all -- by ON, by USING or
@@ -4861,13 +4850,13 @@ class OBQCValidator:
 
         Those its condition names, but not the joined table itself, nor a
         table named only through a CTE or derived table -- rows the query
-        makes, whatever their name; a CTE that keeps a table's rows is
-        judged once written into its reader. None at all when the joined
-        table is such a relation. Which way a join can repeat rows is
+        makes, whatever their name; one that keeps a table's rows is judged
+        once written into its reader (:mod:`src.derived_inlining`). None at
+        all when the joined table is such a relation. Which way a join can repeat rows is
         ``join_info["repeats"]`` (:meth:`_repeated_sides`).
         """
         join_table = (join_info.get("table") or "").lower()
-        if not join_table or join_info.get("table_is_relation"):
+        if not join_table or join_info.get("table_is_cte"):
             return []
         relations = join_info.get("cte_anchors") or set()
         return [
@@ -4899,78 +4888,6 @@ class OBQCValidator:
         if side == "RIGHT":
             return True, False
         return False, True
-
-    def _copies_its_table(self, table: exp.Table, cte_refs: set[int]) -> bool:
-        """Whether *table* names a CTE that only filters the table of its name.
-
-        ``WITH order_items AS (SELECT * FROM main.order_items WHERE amount >
-        0)`` keeps the order lines it reads, each once, so a join to it
-        repeats orders as the table does. A CTE that groups, de-duplicates,
-        joins or reads another table makes rows of its own.
-
-        Args:
-            table: A table reference.
-            cte_refs: The ids :meth:`_extract_ctes` collected for this query.
-        """
-        if self._schema_cache is None or not self._is_cte_reference(table, cte_refs):
-            return False
-        name = table.name.lower()
-        cte = self._visible_cte(table, name)
-        body = cte.this if cte is not None else None
-        if (
-            not isinstance(body, exp.Select)
-            or body.args.get("joins")
-            or not keeps_rows(body)
-            or any(isinstance(v, exp.With) for v in body.args.values())
-        ):
-            return False
-        from_ = body.args.get("from_") or body.args.get("from")
-        source = from_.this if from_ is not None else None
-        return (
-            isinstance(source, exp.Table)
-            and source.name.lower() == name
-            and not self._is_cte_reference(source, cte_refs)
-            and name in self._schema_cache.tables
-        )
-
-    @staticmethod
-    def _visible_cte(node: exp.Expr, name: str) -> exp.CTE | None:
-        """The CTE called *name* that a reference at *node* reads, if any.
-
-        The innermost in scope, by the rules :meth:`_visible_ctes` follows.
-        """
-
-        def named(ctes: list[exp.Expr]) -> exp.CTE | None:
-            found = [
-                cte
-                for cte in ctes
-                if isinstance(cte, exp.CTE) and cte.alias_or_name.lower() == name
-            ]
-            return found[-1] if found else None
-
-        previous: exp.Expr | None = None
-        current: exp.Expr | None = node
-        while current is not None:
-            if isinstance(current, exp.With):
-                siblings = list(current.expressions)
-                if previous is not None and any(cte is previous for cte in siblings):
-                    index = next(i for i, cte in enumerate(siblings) if cte is previous)
-                    end = index + 1 if current.args.get("recursive") else index
-                    siblings = siblings[:end]
-                if (cte := named(siblings)) is not None:
-                    return cte
-            else:
-                for value in current.args.values():
-                    for item in value if isinstance(value, list) else [value]:
-                        if (
-                            isinstance(item, exp.With)
-                            and item is not previous
-                            and (cte := named(list(item.expressions))) is not None
-                        ):
-                            return cte
-            previous = current
-            current = current.parent
-        return None
 
     @staticmethod
     def _relation_named_tables(

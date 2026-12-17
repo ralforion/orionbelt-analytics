@@ -1181,6 +1181,20 @@ def test_a_right_join_fixes_its_other_side_as_a_left_join_does(condition: str) -
     assert "orders" not in _kept(sql)
 
 
+def test_a_filter_written_into_its_join_still_pins_one_row(
+    school: OBQCValidator,
+) -> None:
+    """Across a LEFT JOIN the relation is written in, its filter in the ON."""
+    pinned = (
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN (SELECT * FROM order_items WHERE id = 5) i ON i.order_id = o.id"
+    )
+    assert school.validate(pinned, dialect="duckdb").is_valid
+    # Filtered on another column, each order is repeated once per line.
+    filtered = pinned.replace("WHERE id = 5", "WHERE qty > 5")
+    assert not school.validate(filtered, dialect="duckdb").is_valid
+
+
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
 
 BIG_KEYS = {

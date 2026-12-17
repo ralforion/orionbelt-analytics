@@ -2323,6 +2323,41 @@ class TestCommonTableExpressions(unittest.TestCase):
             [f["fan_out_table"] for f in result.fan_trap_findings], ["order_items"]
         )
 
+    def test_a_relation_that_only_filters_a_table_is_judged_where_it_is_joined(
+        self,
+    ):
+        """Across an outer, ASOF or SEMI join the relation is not moved.
+
+        It is that table under its name, filtered: each order is repeated
+        once per line it keeps, whatever filters the lines.
+        """
+        lines = "SELECT * FROM public.order_items"
+        for sql in (
+            # A filter reading an aggregate of its own subquery.
+            f"WITH x AS ({lines} WHERE quantity >= "
+            "(SELECT MAX(quantity) - 5 FROM public.order_items)) "
+            "SELECT SUM(o.total) FROM orders o LEFT JOIN x ON x.order_id = o.id",
+            # A SEMI join only tests for shipments.
+            "WITH x AS (SELECT oi.* FROM public.order_items oi "
+            "SEMI JOIN public.shipments s ON s.order_id = oi.order_id) "
+            "SELECT SUM(o.total) FROM orders o LEFT JOIN x ON x.order_id = o.id",
+            # Each line meets one order across ASOF; an order meets every line.
+            "SELECT SUM(o.total) FROM order_items "
+            "ASOF JOIN (SELECT * FROM public.orders) o "
+            "ON o.id = order_items.order_id AND o.id <= order_items.order_id",
+            # The side a RIGHT join keeps.
+            "SELECT SUM(o.total) FROM order_items i "
+            "RIGHT JOIN (SELECT * FROM public.orders WHERE total > 0) o "
+            "ON o.id = i.order_id",
+        ):
+            with self.subTest(sql=sql):
+                result = self.validator.validate(sql, dialect="duckdb")
+                self.assertFalse(result.is_valid, sql)
+                self.assertEqual(
+                    [f["kind"] for f in result.fan_trap_findings],
+                    ["measure_across_fan_out"],
+                )
+
     def test_a_table_beside_a_cte_of_its_name_is_still_judged(self):
         result = self.validator.validate(
             "WITH orders AS (SELECT id FROM public.orders) "

@@ -34,8 +34,11 @@ brings the relations to where it can:
   the first join that has every relation it reads, since the columns a join
   compares say which relationship it uses.
 
-A derived table on either side of an outer join is left where it is, and so
-is a union that limits its rows (``LIMIT``, ``OFFSET``, ``FETCH``). Copying
+A relation joined otherwise -- outer, ASOF, SEMI, ANTI -- is written in where
+it stands only when it does no more than filter one table: that table takes
+its place under its name, the join keeps its method, and the filter goes to
+the join's condition. Any other is left where it is, and so is a union that
+limits its rows (``LIMIT``, ``OFFSET``, ``FETCH``). Copying
 CTE bodies has a budget (:data:`MAX_GROWTH`, :data:`MAX_NODES`): a chain of
 CTEs each reading its predecessor twice doubles at every stage, and past the
 budget the query is judged as written.
@@ -131,6 +134,7 @@ def inlined(
         # Taken one at a time: each variant is a copy of the whole query.
         for variant in islice(_union_variants(tree), MAX_VARIANTS):
             for select in list(variant.find_all(exp.Select)):
+                _copies_in_place(select)
                 _derived_to_from(select)
             merged.append(merge_subqueries(variant))
         return merged
@@ -340,7 +344,11 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
 
 
 def keeps_rows(query: exp.Expr) -> bool:
-    """Whether *query* passes on every row its joins produce, once each."""
+    """Whether *query* passes on every row its joins produce, once each.
+
+    Its own aggregates and windows decide, not a subquery's: ``WHERE
+    added_at >= (SELECT MAX(added_at) ...)`` filters rows and merges none.
+    """
     if not isinstance(query, exp.Select):
         return False
     return not (
@@ -349,8 +357,106 @@ def keeps_rows(query: exp.Expr) -> bool:
         or query.args.get("limit")
         or query.args.get("having")
         or query.args.get("qualify")
-        or next(query.find_all(exp.AggFunc, exp.Window), None) is not None
+        or any(
+            node.find_ancestor(exp.Select) is query
+            for node in query.find_all(exp.AggFunc, exp.Window)
+        )
     )
+
+
+#: Joins that keep one side's rows once each and only test the other's.
+_TESTS = frozenset({"SEMI", "ANTI"})
+
+
+def _filtered_table(query: exp.Expr) -> tuple[exp.Table, exp.Expr | None] | None:
+    """The table *query* reads and the filter it applies, if that is all it does.
+
+    A SELECT of one table's columns under their own names (or its star),
+    keeping its rows (:func:`keeps_rows`), narrowed at most by ``WHERE`` and
+    by SEMI and ANTI joins, which only test for rows elsewhere -- they are
+    left out, a filter being no fan-out. None for anything else.
+    """
+    if not isinstance(query, exp.Select) or not keeps_rows(query):
+        return None
+    if _arg(query, "with") is not None:
+        return None
+    from_ = _arg(query, "from")
+    table = from_.this if from_ is not None else None
+    if not isinstance(table, exp.Table) or not table.name:
+        return None
+    for join in query.args.get("joins") or []:
+        if (
+            (join.kind or "").upper() not in _TESTS
+            or (join.side or "").upper() not in ("", "LEFT")
+            or join.args.get("method")
+        ):
+            return None
+    name = table.alias_or_name.lower()
+    for projection in query.expressions:
+        column = projection.this if isinstance(projection, exp.Alias) else projection
+        if isinstance(column, exp.Star):
+            continue
+        if not isinstance(column, exp.Column) or column.table.lower() not in ("", name):
+            return None
+        if not isinstance(column.this, exp.Star) and (
+            projection.alias_or_name.lower() != column.name.lower()
+        ):
+            return None
+    where = query.args.get("where")
+    return table, (where.this if where is not None else None)
+
+
+def _copies_in_place(select: exp.Select) -> None:
+    """Write a relation that only filters one table in where its join stands.
+
+    sqlglot writes a relation in from ``FROM`` alone, and
+    :func:`_derived_to_from` moves one there only across inner joins, whose
+    order does not matter. An outer, ASOF, SEMI or ANTI join means what it
+    does by its place and its method, so a relation joined that way stayed --
+    and the rows it repeats went unjudged. One that only filters a table
+    (:func:`_filtered_table`) is that table under the relation's name: the
+    table takes its place in the same join, and the filter goes to the
+    ``ON``, which narrows the joined side alone as the relation did -- to
+    ``WHERE`` for the side a RIGHT join keeps. A FULL join, and one that
+    joins by USING, stay as written.
+    """
+    for join in select.args.get("joins") or []:
+        node = join.this
+        side = (join.side or "").upper()
+        kind = (join.kind or "").upper()
+        if not isinstance(node, exp.Subquery) or not node.alias:
+            continue
+        if not side and kind in ("", "INNER", "CROSS") and not join.args.get("method"):
+            continue
+        if side == "FULL" or join.args.get("using"):
+            continue
+        found = _filtered_table(node.this)
+        if found is None:
+            continue
+        table, condition = found
+        alias = node.alias
+        inner = table.alias_or_name.lower()
+        written = table.copy()
+        written.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
+        if condition is not None:
+            condition = condition.copy()
+            for column in condition.find_all(exp.Column):
+                # The filter's own columns, not a subquery's of the same name;
+                # unqualified, they are the table's, as a SEMI or ANTI join
+                # shows none of its own.
+                if (
+                    column.table.lower() in ("", inner)
+                    and column.find_ancestor(exp.Select) is None
+                ):
+                    column.set("table", exp.to_identifier(alias))
+        join.set("this", written)
+        if condition is None:
+            continue
+        if side == "RIGHT":
+            select.where(condition, copy=False)
+        else:
+            on = join.args.get("on")
+            join.set("on", exp.and_(on, condition) if on is not None else condition)
 
 
 def _derived_to_from(select: exp.Select) -> None:

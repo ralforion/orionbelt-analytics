@@ -43,9 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after
   a table of the schema (`WITH order_items AS (SELECT DISTINCT order_id
   ...)`) was taken for that table, and a total joined to it was blocked. A
-  CTE that only filters the rows of the table it is named after is judged as
-  that table, any other CTE that keeps a table's rows once written into the
-  query that reads it, and a table beside a CTE of its name as before.
+  CTE that keeps a table's rows is judged once written into the query that
+  reads it, and a table beside a CTE of its name as before.
+- **OBQC judges a relation that only filters a table across any join.** A
+  CTE or derived table joined by an outer, `ASOF`, `SEMI` or `ANTI` join was
+  never written into its reader, so `LEFT JOIN (SELECT * FROM order_items
+  WHERE amount > 0) i` repeated each order once per line unseen. One that
+  does no more than filter one table is now written in where it stands, the
+  join keeping its method and the filter going to its condition. A scalar
+  subquery's aggregate in a relation's filter no longer counts as the
+  relation's own.
 - **OBQC no longer blocks a join narrowed to one row per key.** The latest
   payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
   o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no
