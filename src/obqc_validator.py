@@ -2350,7 +2350,6 @@ class OBQCValidator:
         # the wrong table -- silently dropping a fan-trap warning.
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
-            references = self._scope_references(select, cte_refs)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2406,10 +2405,10 @@ class OBQCValidator:
             for position, join in enumerate(select.args.get("joins") or []):
                 # An unqualified column is read among the relations its
                 # condition can see (_visible_references).
-                owner = partial(
-                    self._sole_owner,
-                    references=self._visible_references(select, position, references),
-                )
+                visible = self._visible_references(select, position, cte_refs)
+                owner = partial(self._sole_owner, references=visible)
+                # The names its condition reads by: those it sees first.
+                seen_as = {**alias_map, **{n: t for n, t in visible.items() if t}}
                 join_info: dict[str, Any] = {
                     "type": join.kind or "INNER",
                     "table": None,
@@ -2501,10 +2500,10 @@ class OBQCValidator:
                         on_clause, alias_map
                     )
                     join_info["on_comparisons"] = self._column_comparisons(
-                        on_clause, alias_map, owner
+                        on_clause, seen_as, owner
                     )
                     join_info["compared_tables"] = self._compared_tables(
-                        on_clause, select, references, join.this, owner=owner
+                        on_clause, select, visible, join.this, owner=owner
                     )
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
@@ -2519,19 +2518,19 @@ class OBQCValidator:
                     where = select.args.get("where")
                     if where is not None:
                         # WHERE sees every relation of the SELECT.
-                        owner = partial(
-                            self._sole_owner,
-                            references=self._visible_references(
-                                select, None, references
-                            ),
-                        )
+                        visible = self._visible_references(select, None, cte_refs)
+                        owner = partial(self._sole_owner, references=visible)
+                        seen_as = {
+                            **alias_map,
+                            **{n: t for n, t in visible.items() if t},
+                        }
                         join_info["compared_tables"] = self._compared_tables(
-                            where, select, references, join.this, True, owner
+                            where, select, visible, join.this, True, owner
                         )
                         # Which keys the WHERE compares, for the COUNT(*)
                         # rule; the others judge a comma join by its tables.
                         join_info["where_comparisons"] = self._column_comparisons(
-                            where.this, alias_map, owner
+                            where.this, seen_as, owner
                         )
 
                 result.parsed_joins.append(join_info)
@@ -2568,26 +2567,29 @@ class OBQCValidator:
                 references[derived.alias.lower()] = None
         return references
 
-    @staticmethod
     def _visible_references(
+        self,
         select: exp.Select,
         position: int | None,
-        references: dict[str, str | None],
+        cte_refs: set[int],
     ) -> dict[str, str | None]:
-        """The names and aliases a join's ON condition can read.
+        """The names and aliases a join's ON condition can read, resolved.
 
         The ``FROM`` relation and the joins up to the one at *position*, the
         way SQL resolves them: in ``FROM orders o JOIN order_items i ON
         order_id = id JOIN users u ...`` the ``id`` is the order's, since
         users is joined later. A SEMI or ANTI join before it only tests for
-        its table, whose columns are not read after it. With *position*
-        None, what ``WHERE`` reads: every relation but those.
+        its table, whose columns are not read after it -- and whose alias
+        may be taken again (``SEMI JOIN users x ... JOIN order_items x``).
+        With *position* None, what ``WHERE`` reads: every relation but
+        those. Each name reads a table of the schema, or None for a CTE or
+        derived table, as in :meth:`_scope_references`; two readings of one
+        name among them, neither.
 
         Args:
             select: The SELECT owning the joins.
             position: The join's index among them, or None for WHERE.
-            references: The SELECT's names and aliases, resolved
-                (:meth:`_scope_references`).
+            cte_refs: The ids :meth:`_extract_ctes` collected for this query.
         """
         joins = select.args.get("joins") or []
         from_ = select.args.get("from_") or select.args.get("from")
@@ -2598,8 +2600,20 @@ class OBQCValidator:
             if tested and (position is None or index < position):
                 continue
             nodes.append(join.this)
-        names = {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
-        return {name: table for name, table in references.items() if name in names}
+        visible: dict[str, str | None] = {}
+        for node in nodes:
+            name = (node.alias_or_name or "").lower()
+            if not name:
+                continue
+            read = (
+                node.name
+                if isinstance(node, exp.Table)
+                and node.name
+                and not self._is_cte_reference(node, cte_refs)
+                else None
+            )
+            visible[name] = read if visible.get(name, read) == read else None
+        return visible
 
     def _sole_owner(self, column: str, references: dict[str, str | None]) -> str | None:
         """The name or alias an unqualified *column* is read through.

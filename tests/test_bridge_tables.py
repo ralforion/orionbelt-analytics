@@ -2065,3 +2065,15 @@ def test_an_unqualified_column_is_read_among_the_relations_its_join_sees(
     shop: OBQCValidator, sql: str
 ) -> None:
     assert _row_counts(shop, sql) == ["order_lines"]
+
+
+@pytest.mark.parametrize("condition", ["order_id = o.id", "x.order_id = o.id"])
+def test_an_alias_a_semi_join_used_can_be_taken_again(
+    shop: OBQCValidator, condition: str
+) -> None:
+    """After a SEMI join its alias is free: x is the order lines here."""
+    sql = (
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        f"JOIN order_items x ON {condition}"
+    )
+    assert _row_counts(shop, sql) == ["order_items"]
