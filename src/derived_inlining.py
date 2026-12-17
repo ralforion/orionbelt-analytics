@@ -234,10 +234,12 @@ def _qualified(
     so a reader's column of a struct's field resolves.
     """
     spread = _spread(parsed.copy(), dialect)
-    for attempt in (schema, None) if schema else (None,):
+    attempts = (schema, None) if schema else (None,)
+    for number, attempt in enumerate(attempts, 1):
         try:
             qualified: exp.Expr = qualify(
-                spread.copy(),
+                # The last attempt may have the copy itself: one copy each.
+                spread if number == len(attempts) else spread.copy(),
                 dialect=dialect,
                 schema=dict(attempt) if attempt else None,
                 validate_qualify_columns=False,
