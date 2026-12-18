@@ -37,6 +37,7 @@ from .fan_trap_examples import (
 )
 from .group_grain import (
     Keyed,
+    Merged,
     folded,
     kept_once,
     one_row_per_group,
@@ -384,6 +385,13 @@ _BOUNDED_METHODS = frozenset({"ASOF", "POSITIONAL"})
 #: (``single_join_prefer_left_table``), so ``SUM(total)`` over ``orders o
 #: JOIN order_items i`` sums ``o.total``, and refuses it with more.
 _FROM_FIRST = frozenset({"clickhouse"})
+
+#: Dialects that read an unqualified name a USING or NATURAL join folded
+#: into one column as that column, though a later relation has one of that
+#: name too: DuckDB does (``JOIN order_items i ON i.order_id = order_id``
+#: after ``orders o JOIN order_meta m USING (order_id)`` compares with the
+#: orders'); PostgreSQL, MySQL and ClickHouse refuse it as ambiguous.
+_USING_FIRST = frozenset({"duckdb"})
 
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
@@ -2395,6 +2403,12 @@ class OBQCValidator:
                 ],
             )
             first = self._first_read(select, cte_refs, dialect)
+            # What each USING or NATURAL join compares, and the columns
+            # they fold into one, which a bare name reads.
+            folds = folded(
+                select, partial(self._known_columns, cte_refs=cte_refs), dialect
+            )
+            merged = self._merged_tables(folds.read_at(), read_map, dialect)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2406,7 +2420,7 @@ class OBQCValidator:
             scope_sensitive = bool(self._duplication_sensitive_aggregates(select))
             # Tables whose columns this SELECT adds up. A join can only report
             # a wrong number if it multiplies rows a measure is taken from.
-            measure_tables = self._measure_tables(select, read_map, first)
+            measure_tables = self._measure_tables(select, read_map, first, merged)
             if scope_sensitive:
                 # The tables whose rows this SELECT may repeat: not a CTE,
                 # whatever its name, nor one joined so that its rows stay
@@ -2442,13 +2456,15 @@ class OBQCValidator:
 
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
-            counted_tables = self._counted_tables(select, read_map, first)
+            counted_tables = self._counted_tables(select, read_map, first, merged)
             # The FROM table an unconditional COUNT(*) of this SELECT counts.
             row_counted = self._row_counted_table(select, cte_refs)
             # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
             # row changes those, but equal values of two rows count once.
             distinct_tables = (
-                self._distinct_measure_tables(select, read_map, cte_refs, dialect)
+                self._distinct_measure_tables(
+                    select, read_map, cte_refs, dialect, merged
+                )
                 if scope_aggregates and select.args.get("joins")
                 else set()
             )
@@ -2464,22 +2480,17 @@ class OBQCValidator:
             grouped = select.args.get("group") is not None
             group_tables = self._group_tables(select, read_map) if grouped else set()
             outer_tables = self._outer_tables(select, read_map, group_tables)
-            # What each USING or NATURAL join compares.
-            shared = (
-                folded(select, partial(self._known_columns, cte_refs=cte_refs), dialect)
-                if any(
-                    join.args.get("using")
-                    or (join.args.get("method") or "").upper() == "NATURAL"
-                    for join in select.args.get("joins") or []
-                )
-                else {}
-            )
 
             for position, join in enumerate(select.args.get("joins") or []):
                 # An unqualified column is read among the relations its
                 # condition can see (_visible_references).
                 visible = self._visible_references(select, position, cte_refs, dialect)
-                owner = partial(self._sole_owner, references=visible, dialect=dialect)
+                owner = partial(
+                    self._sole_owner,
+                    references=visible,
+                    dialect=dialect,
+                    merged=folds.read_at(position),
+                )
                 # The names its condition reads by: those it sees first.
                 seen_as = {**alias_map, **{n: t for n, t in visible.items() if t}}
                 join_info: dict[str, Any] = {
@@ -2589,7 +2600,7 @@ class OBQCValidator:
                     or (join.args.get("method") or "").upper() == "NATURAL"
                 ):
                     self._read_named_columns(
-                        join, join_info, visible, shared.get(position, {})
+                        join, join_info, visible, folds.held.get(position, {})
                     )
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
@@ -2605,7 +2616,10 @@ class OBQCValidator:
                             select, None, cte_refs, dialect
                         )
                         owner = partial(
-                            self._sole_owner, references=visible, dialect=dialect
+                            self._sole_owner,
+                            references=visible,
+                            dialect=dialect,
+                            merged=folds.read_at(),
                         )
                         join_info["on_tables"] = self._where_anchors(
                             select, join.this, alias_map, owner, visible
@@ -2746,7 +2760,11 @@ class OBQCValidator:
         return visible
 
     def _sole_owner(
-        self, column: str, references: dict[str, str | None], dialect: str = ""
+        self,
+        column: str,
+        references: dict[str, str | None],
+        dialect: str = "",
+        merged: Merged | None = None,
     ) -> str | None:
         """The name or alias an unqualified *column* is read through.
 
@@ -2754,16 +2772,21 @@ class OBQCValidator:
         as the column of the one table in scope that has it, and refuses the
         query if two have. The one table of the schema in scope declaring
         it, then; None when none or several do -- but in ClickHouse, which
-        reads a name of two from the ``FROM`` relation (:data:`_FROM_FIRST`).
-        A CTE's or derived table's columns are not known here: one holding
-        the column too makes the query ambiguous, so it fails before any
-        count is wrong.
+        reads a name of two from the ``FROM`` relation (:data:`_FROM_FIRST`),
+        and a column USING or NATURAL folded those two into, read from the
+        one :func:`src.group_grain.folded` says -- in DuckDB though a later
+        relation has one of that name (:data:`_USING_FIRST`). A CTE's or
+        derived table's
+        columns are not known here: one holding the column too makes the
+        query ambiguous, so it fails before any count is wrong.
 
         Args:
             column: The column's name.
             references: The SELECT's names and aliases, resolved
                 (:meth:`_visible_references`), the ``FROM`` relation's first.
             dialect: The sqlglot dialect.
+            merged: The columns folded into one where it stands
+                (:meth:`src.group_grain.Folds.read_at`).
         """
         if self._schema_cache is None:
             return None
@@ -2775,6 +2798,11 @@ class OBQCValidator:
             and (schema := self._schema_cache.tables.get(table.lower())) is not None
             and key in schema.columns
         ]
+        if merged and key in merged:
+            members, readers = merged[key]
+            if dialect in _USING_FIRST or (owners and set(owners) <= members):
+                # COALESCE of two after a FULL join: neither's alone.
+                return readers[0] if len(readers) == 1 else None
         if len(owners) > 1 and dialect in _FROM_FIRST:
             return owners[0] if owners[0] == next(iter(references)) else None
         return owners[0] if len(owners) == 1 else None
@@ -3289,6 +3317,7 @@ class OBQCValidator:
         select: exp.Select,
         alias_map: dict[str, str],
         first: str | None = None,
+        merged: dict[str, list[str]] | None = None,
     ) -> set[str]:
         """Tables a constant-valued conditional aggregate counts rows by.
 
@@ -3314,6 +3343,8 @@ class OBQCValidator:
             alias_map: The alias -> table name map of what its outputs read.
             first: The table a name several declare is read from, if any
                 (:meth:`_first_read`).
+            merged: The tables a bare name of a column USING or NATURAL
+                folded reads (:meth:`_merged_tables`).
 
         Returns:
             Lower-cased table names such counts are conditioned on.
@@ -3335,6 +3366,10 @@ class OBQCValidator:
                 # only when a single table in scope declares the name. Reading
                 # qualified names alone missed the same risky query written
                 # without the prefix.
+                read = merged.get(column.name.lower()) if merged else None
+                if read:
+                    condition_tables.update(read)
+                    continue
                 owners = self._tables_declaring(column.name, alias_map, first)
                 if len(owners) == 1:
                     condition_tables.add(owners[0])
@@ -3349,6 +3384,7 @@ class OBQCValidator:
         select: exp.Select,
         alias_map: dict[str, str],
         first: str | None = None,
+        merged: dict[str, list[str]] | None = None,
     ) -> set[str]:
         """Tables whose columns this SELECT aggregates in a duplication-sensitive way.
 
@@ -3375,6 +3411,9 @@ class OBQCValidator:
             alias_map: The alias -> table name map of what its outputs read.
             first: The table a name several declare is read from, if any
                 (:meth:`_first_read`).
+            merged: The tables a bare name of a column USING or NATURAL
+                folded reads (:meth:`_merged_tables`): one table, or both
+                after a FULL join.
 
         Returns:
             Lower-cased table names whose columns are summed or averaged.
@@ -3392,7 +3431,13 @@ class OBQCValidator:
                 # Unqualified: attribute it only when exactly one table in
                 # scope declares the name. Spreading an ambiguous name over
                 # every candidate would blame tables the measure may not come
-                # from, and a fan-trap finding blocks the query.
+                # from, and a fan-trap finding blocks the query. A column
+                # USING folded is no such name: SQL reads it from one table,
+                # or from both after a FULL join.
+                read = merged.get(column.name.lower()) if merged else None
+                if read:
+                    tables.update(read)
+                    continue
                 owners = self._tables_declaring(column.name, alias_map, first)
                 if len(owners) == 1:
                     tables.add(owners[0])
@@ -3405,6 +3450,7 @@ class OBQCValidator:
         alias_map: dict[str, str],
         cte_refs: set[int],
         dialect: str = "",
+        merged: dict[str, list[str]] | None = None,
     ) -> set[str]:
         """Tables whose values a SUM or AVG of this SELECT adds up DISTINCT.
 
@@ -3422,6 +3468,8 @@ class OBQCValidator:
             alias_map: The alias -> table name map of what its outputs read.
             cte_refs: ids of the table references that name a CTE.
             dialect: The sqlglot dialect.
+            merged: The tables a bare name of a column USING or NATURAL
+                folded reads (:meth:`_merged_tables`).
 
         Returns:
             Lower-cased table names.
@@ -3443,7 +3491,9 @@ class OBQCValidator:
                     resolved = alias_map.get(column.table.lower())
                     owners = [resolved.lower()] if resolved else []
                 else:
-                    owners = self._tables_declaring(column.name, alias_map, first)
+                    owners = (
+                        merged.get(column.name.lower()) if merged else None
+                    ) or self._tables_declaring(column.name, alias_map, first)
                 if len(owners) != 1:
                     continue
                 table = tables.get(owners[0])
@@ -3619,6 +3669,40 @@ class OBQCValidator:
                 return None
             tables.add(owners[0])
         return tables
+
+    def _merged_tables(
+        self, merged: Merged, alias_map: dict[str, str], dialect: str = ""
+    ) -> dict[str, list[str]]:
+        """The tables a bare name of a column USING or NATURAL folded reads.
+
+        ``COUNT(order_id)`` over ``orders o LEFT JOIN order_items i USING
+        (order_id)`` counts the orders' ``order_id``, which the join repeats:
+        a name two tables declare, but folded into one column, which SQL
+        reads from the one :func:`src.group_grain.folded` says -- from both
+        after a FULL join, their COALESCE. Left out is a name a table not
+        folded into it declares too, which makes it ambiguous -- but in
+        DuckDB (:data:`_USING_FIRST`).
+
+        Args:
+            merged: The columns folded into one after the SELECT's joins
+                (:meth:`src.group_grain.Folds.read_at`).
+            alias_map: The alias -> table name map of what its outputs read.
+            dialect: The sqlglot dialect.
+
+        Returns:
+            Lower-cased column -> lower-cased table names.
+        """
+        found: dict[str, list[str]] = {}
+        for name, (members, readers) in merged.items():
+            folded_tables = {alias_map[m].lower() for m in members if m in alias_map}
+            if dialect not in _USING_FIRST and not (
+                set(self._tables_declaring(name, alias_map)) <= folded_tables
+            ):
+                continue
+            tables = sorted({alias_map[r].lower() for r in readers if r in alias_map})
+            if tables:
+                found[name] = tables
+        return found
 
     def _tables_declaring(
         self, column: str, alias_map: dict[str, str], first: str | None = None

@@ -28,7 +28,7 @@ import src.main as main_module
 import src.server_state as state_module
 from src.bridge_tables import MAX_LISTED_BRIDGES, find_bridges, listed_bridges
 from src.database_manager import ColumnInfo, TableInfo
-from src.group_grain import Keyed, folded, kept_once
+from src.group_grain import Folds, Keyed, folded, kept_once
 from src.handlers import connection as connection_handler
 from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
@@ -1285,6 +1285,16 @@ PINNED = "FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 
             f"SELECT arrayJoin([1, 1]) AS a, a + 1 AS b, SUM(o.total) {PINNED}",
             "clickhouse",
         ),
+        # A position before it, or past a star after it, is another output.
+        (
+            f"SELECT o.id, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 1",
+            "clickhouse",
+        ),
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, o.*, SUM(o.total) {PINNED} "
+            "GROUP BY o.id, 3",
+            "clickhouse",
+        ),
     ],
 )
 def test_a_generator_in_an_output_runs_after_the_aggregate(
@@ -1314,6 +1324,11 @@ def test_a_generator_in_an_output_runs_after_the_aggregate(
         "GROUP BY b",
         f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} AND a = 1",
         f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total * a) {PINNED}",
+        # Behind a star, which ClickHouse expands first, any later position
+        # may be it: 200 for 100.
+        f"SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY o.id, 6",
+        f"SELECT o.*, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} "
+        "GROUP BY o.id, 3",
     ],
 )
 def test_a_generator_the_aggregate_reads_repeats_its_rows(sql: str) -> None:
@@ -2300,6 +2315,8 @@ NAMED = [
         pk=["shipment_id"],
         fks=[_named_fk("order_id", "orders")],
     ),
+    # One row per order, by no declared relationship.
+    _table("order_meta", ["order_id", "note"], pk=["order_id"]),
 ]
 
 
@@ -2381,12 +2398,14 @@ def test_a_key_a_join_by_named_columns_compares_fixes_a_row_like_its_on(
             "JOIN order_items i ON i.order_id = o.order_id "
             "JOIN shipments s ON s.order_id = o.order_id",
         ),
-        # The column a RIGHT join folds is the joined table's.
+        # The column a RIGHT join folds is the joined table's -- and the
+        # orders', where an order matched.
         (
             "RIGHT JOIN order_items i USING (order_id) "
             "JOIN shipments s USING (order_id)",
             "RIGHT JOIN order_items i ON i.order_id = o.order_id "
-            "JOIN shipments s ON s.order_id = i.order_id",
+            "JOIN shipments s ON s.order_id = i.order_id "
+            "AND s.order_id = o.order_id",
         ),
     ],
 )
@@ -2396,7 +2415,8 @@ def test_a_join_by_a_column_folded_before_is_judged_like_its_on(
     """order_id of two tables, folded into one, still ties shipments to orders.
 
     Read as no table's, the shipments join went unjudged: with one line
-    fixed, only it repeats the order (700 for 600).
+    fixed, only it repeats the order (700 for 600). Like an ON stating every
+    equality the folded column carries.
     """
     for tail in ("", " WHERE i.item_id = 1"):
         found = _kinds(named, f"SELECT SUM(o.total) FROM orders o {joins}{tail}")
@@ -2404,6 +2424,71 @@ def test_a_join_by_a_column_folded_before_is_judged_like_its_on(
             named, f"SELECT SUM(o.total) FROM orders o {spelled}{tail}"
         )
         assert not found[0]
+
+
+@pytest.mark.parametrize(
+    "joins",
+    [
+        "JOIN orders o USING (order_id) LEFT JOIN order_items i USING (order_id)",
+        "NATURAL JOIN orders o NATURAL LEFT JOIN order_items i",
+    ],
+)
+def test_a_column_folded_first_into_an_unrelated_table_is_still_the_others(
+    named: OBQCValidator, joins: str
+) -> None:
+    """Read from order_meta, order_id is the orders' too: 700 for 600.
+
+    The lines were tied to order_meta alone, which no relationship joins,
+    and the query passed -- with orders first it was blocked.
+    """
+    sql = f"SELECT SUM(o.total) FROM order_meta m {joins}"
+    assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+@pytest.mark.parametrize(
+    "joins",
+    [
+        "orders o LEFT JOIN order_items i USING (order_id)",
+        "orders o NATURAL LEFT JOIN order_items i",
+        # Read from both, their COALESCE.
+        "orders o FULL JOIN order_items i USING (order_id)",
+        # Read from the joined orders.
+        "order_items i RIGHT JOIN orders o USING (order_id)",
+    ],
+)
+def test_a_bare_name_of_a_folded_column_is_read_from_its_table(
+    named: OBQCValidator, joins: str
+) -> None:
+    """COUNT(order_id) counts the orders' order_id, as COUNT(o.order_id) does.
+
+    A name of two tables, it was no table's: 4 for 3 orders, passed.
+    """
+    for aggregate in ("COUNT(order_id)", "COUNT(o.order_id)"):
+        sql = f"SELECT {aggregate} FROM {joins}"
+        assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+def test_a_bare_name_of_a_folded_column_from_the_many_side_counts_it(
+    named: OBQCValidator,
+) -> None:
+    sql = "SELECT COUNT(order_id) FROM order_items i JOIN orders o USING (order_id)"
+    assert _kinds(named, sql) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("dialect", "valid"),
+    # DuckDB reads it as the folded column: 400 for 300. PostgreSQL refuses
+    # the name as ambiguous, the line having one too.
+    [("duckdb", False), ("postgres", True)],
+)
+def test_duckdb_reads_a_bare_name_as_the_column_folded_before(
+    named: OBQCValidator, dialect: str, valid: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_meta m USING (order_id) "
+        "JOIN order_items i ON i.order_id = order_id"
+    )
+    assert named.validate(sql, dialect=dialect).is_valid is valid
 
 
 def test_a_chain_of_joins_by_named_columns_to_lookups_repeats_nothing(
@@ -2426,8 +2511,11 @@ def test_what_a_column_folded_into_one_is_compared_with() -> None:
     """The earlier one's; the joined one's after RIGHT; either after FULL."""
     columns = {"a": ("k", "x"), "b": ("k", "x"), "c": ("k",)}
 
-    def compared(sql: str) -> dict[int, dict[str, list[str]]]:
+    def folds(sql: str) -> Folds:
         return folded(_parsed(sql), lambda node: columns.get(node.name))
+
+    def compared(sql: str) -> dict[int, dict[str, list[str]]]:
+        return folds(sql).compared
 
     assert compared("SELECT 1 FROM a JOIN b USING (k) JOIN c USING (k)") == {
         0: {"k": ["a"]},
@@ -2448,6 +2536,31 @@ def test_what_a_column_folded_into_one_is_compared_with() -> None:
     assert compared("SELECT 1 FROM a NATURAL JOIN b") == {0: {"k": ["a"], "x": ["a"]}}
 
 
+def test_what_a_folded_column_holds_and_is_read_from() -> None:
+    """Every relation folded in holds it; a bare name reads the compared one."""
+    columns = {"a": ("k", "x"), "b": ("k", "x"), "c": ("k",)}
+    found = folded(
+        _parsed("SELECT 1 FROM a RIGHT JOIN b USING (k) JOIN c ON c.k = k"),
+        lambda node: columns.get(node.name),
+    )
+    assert found.held == {0: {"k": ["a"]}}
+    # The ON of the second join reads b's, as after it does the SELECT.
+    assert found.read_at(0) == {}
+    assert found.read_at(1) == {"k": (frozenset({"a", "b"}), ("b",))}
+    assert found.read_at() == found.read_at(1)
+    chain = folded(
+        _parsed("SELECT 1 FROM a JOIN b USING (k) JOIN c USING (k)"),
+        lambda node: columns.get(node.name),
+    )
+    assert chain.held == {0: {"k": ["a"]}, 1: {"k": ["a", "b"]}}
+    assert chain.read_at() == {"k": (frozenset({"a", "b", "c"}), ("a",))}
+    full = folded(
+        _parsed("SELECT 1 FROM a FULL JOIN b USING (k)"),
+        lambda node: columns.get(node.name),
+    )
+    assert full.read_at() == {"k": (frozenset({"a", "b"}), ("a", "b"))}
+
+
 # --- What a SEMI join leaves in sight, and ClickHouse's names ------------------------
 
 
@@ -2465,6 +2578,20 @@ def test_a_measure_is_not_read_from_a_table_a_semi_join_only_tests_for(
         "LEFT JOIN order_items i ON i.order_id = o.order_id"
     )
     assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+def test_clickhouse_expands_a_star_before_the_position_it_groups_by(
+    named: OBQCValidator,
+) -> None:
+    """Position 7 is the generator, after the star's six columns: 200 for 100."""
+    sql = (
+        "SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id WHERE i.item_id = 5 "
+        "GROUP BY o.order_id, o.customer_id, o.total, i.item_id, i.order_id, "
+        "i.qty, 7"
+    )
+    result = named.validate(sql, dialect="clickhouse")
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
 
 
 def test_clickhouse_reads_a_name_of_two_tables_from_the_first(

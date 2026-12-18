@@ -188,7 +188,7 @@ def _generator_repeats(select: exp.Select) -> bool:
             break
         generated |= more
     if group is not None and any(
-        _groups_by(group, select.expressions[i], i) for i in generated
+        _groups_by(group, select.expressions, i) for i in generated
     ):
         return True
     for column in select.find_all(exp.Column):
@@ -225,20 +225,32 @@ def _reads_name(node: exp.Expr, names: set[str], select: exp.Select) -> bool:
     )
 
 
-def _groups_by(group: exp.Group, output: exp.Expr, position: int) -> bool:
-    """Whether *group* reads *output*, the SELECT's output at *position*.
+def _groups_by(group: exp.Group, outputs: Sequence[exp.Expr], position: int) -> bool:
+    """Whether *group* reads the SELECT's output at *position* of *outputs*.
 
     By ALL, or by its position, also in parentheses; a key reading it by
-    its alias is a column of that name (:func:`_generator_repeats`).
+    its alias is a column of that name (:func:`_generator_repeats`). A star
+    before it (:func:`_expands`) leaves its place open: in ``SELECT *,
+    arrayJoin(...) AS a ... GROUP BY ..., 8`` ClickHouse counts the star's
+    columns first, so it may stand at any position from the lowest it could
+    have on.
     """
     if group.args.get("all"):
         return True
-    return any(
-        isinstance(key := _unwrapped(item), exp.Literal)
-        and not key.is_string
-        and key.this == str(position + 1)
-        for item in group.expressions
-    )
+    before = outputs[:position]
+    # The lowest place it may have: a star may stand for no column at all.
+    lowest = 1 + sum(not _expands(output) for output in before)
+    exact = lowest == position + 1
+    for item in group.expressions:
+        key = _unwrapped(item)
+        if not (
+            isinstance(key, exp.Literal) and not key.is_string and key.name.isdigit()
+        ):
+            continue
+        place = int(key.name)
+        if place == lowest if exact else place >= lowest:
+            return True
+    return False
 
 
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
@@ -264,12 +276,46 @@ def only_tests(join: exp.Join, dialect: str = "") -> bool:
     ) and dialect not in _TESTED_SHOWN
 
 
+#: Columns folded into one by USING or NATURAL joins, lower-cased: name ->
+#: (the relations folded into it, those the database reads it from).
+Merged = dict[str, tuple[frozenset[str], tuple[str, ...]]]
+
+
+@dataclass(frozen=True)
+class Folds:
+    """What the USING and NATURAL joins of a SELECT compare (:func:`folded`).
+
+    Columns and relations are lower-cased; a relation goes by its alias, or
+    its name when it has none.
+    """
+
+    #: Per USING or NATURAL join's index, each column it compares -> the
+    #: relations whose column of that name the database compares it with:
+    #: the one it is read from, two after a FULL join (their COALESCE).
+    compared: dict[int, dict[str, list[str]]]
+    #: The same, with every relation folded into that column before: each
+    #: holds its value wherever it has a row, so the joined rows pair with
+    #: each of theirs. In ``order_meta m JOIN orders o USING (order_id) LEFT
+    #: JOIN order_items i USING (order_id)`` the lines pair with the orders,
+    #: though ``order_id`` is read from ``order_meta``.
+    held: dict[int, dict[str, list[str]]]
+    #: Per join index, the columns folded before it, which its ``ON`` reads
+    #: unqualified; one more entry, after the last join, for what the
+    #: SELECT's outputs, WHERE and GROUP BY read. Column -> (the relations
+    #: folded into it, those the database reads it from).
+    read: list[Merged]
+
+    def read_at(self, position: int | None = None) -> Merged:
+        """The folded columns read at the join at *position*, or after all."""
+        return self.read[-1 if position is None else position]
+
+
 def folded(
     select: exp.Select,
     columns: Callable[[exp.Expr], Collection[str] | None],
     dialect: str = "",
-) -> dict[int, dict[str, list[str]]]:
-    """What each USING or NATURAL join of *select* compares, by its index.
+) -> Folds:
+    """What each USING or NATURAL join of *select* compares (:class:`Folds`).
 
     ``JOIN order_items i USING (order_id)`` compares its ``order_id`` with
     that of the one relation before it that has one; NATURAL, every column
@@ -287,11 +333,6 @@ def folded(
             known (a CTE, a derived table): such a relation holds none.
         dialect: The sqlglot dialect, which decides what a SEMI or ANTI
             join leaves in sight (:func:`only_tests`).
-
-    Returns:
-        Per USING or NATURAL join's index, each lower-cased column it
-        compares -> the lower-cased names or aliases of the relations whose
-        column of that name it is compared with.
     """
     from_ = select.args.get("from_") or select.args.get("from")
     seen: dict[str, Collection[str] | None] = {}
@@ -300,8 +341,13 @@ def folded(
     # A column folded into one: the relations holding it, and whose it is.
     members: dict[str, set[str]] = {}
     readers: dict[str, list[str]] = {}
-    found: dict[int, dict[str, list[str]]] = {}
+    compared: dict[int, dict[str, list[str]]] = {}
+    held: dict[int, dict[str, list[str]]] = {}
+    read: list[Merged] = []
     for index, join in enumerate(select.args.get("joins") or []):
+        read.append(
+            {name: (frozenset(members[name]), tuple(readers[name])) for name in readers}
+        )
         node = join.this
         joined = (node.alias_or_name or "").lower()
         own = columns(node)
@@ -313,44 +359,53 @@ def folded(
                 if isinstance(item, (exp.Identifier, exp.Column)) and item.name
             ]
         elif (join.args.get("method") or "").upper() == "NATURAL":
-            known = [held for held in seen.values() if held is not None]
+            known = [cols for cols in seen.values() if cols is not None]
             names = (
-                [c for c in own if any(c in held for held in known)]
+                [c for c in own if any(c in cols for cols in known)]
                 if own is not None and len(known) == len(seen)
                 else None
             )
         else:
             names = []
         if names:
-            compared: dict[str, list[str]] = {}
+            these: dict[str, list[str]] = {}
+            holding: dict[str, list[str]] = {}
             for name in names:
                 holders = {
                     alias
-                    for alias, held in seen.items()
-                    if held is not None and name in held
+                    for alias, cols in seen.items()
+                    if cols is not None and name in cols
                 }
                 if not holders or (own is not None and name not in own):
                     continue
                 if len(holders) == 1:
-                    compared[name] = sorted(holders)
+                    these[name] = sorted(holders)
                     members[name] = holders
                 elif name in readers and holders <= members[name]:
-                    compared[name] = list(readers[name])
+                    these[name] = list(readers[name])
                 else:
                     continue
+                holding[name] = [
+                    *these[name],
+                    *sorted(members[name] - set(these[name])),
+                ]
                 side = (join.args.get("side") or "").upper()
                 members[name] = members[name] | {joined}
                 if side == "RIGHT":
                     readers[name] = [joined]
                 elif side == "FULL":
-                    readers[name] = [*compared[name], joined]
+                    readers[name] = [*these[name], joined]
                 else:
-                    readers[name] = compared[name]
-            if compared:
-                found[index] = compared
+                    readers[name] = these[name]
+            if these:
+                compared[index] = these
+                held[index] = holding
         if not only_tests(join, dialect) and joined:
             seen[joined] = own
-    return found
+    read.append(
+        {name: (frozenset(members[name]), tuple(readers[name])) for name in readers}
+    )
+    return Folds(compared, held, read)
 
 
 def kept_once(select: exp.Select, catalog: Catalog, dialect: str = "") -> set[str]:
@@ -874,7 +929,7 @@ def _equalities(
         if side == "FULL":
             continue
         tests = list(_conjuncts(join.args.get("on")))
-        for name, readers in shared.get(index, {}).items():
+        for name, readers in shared.compared.get(index, {}).items():
             # A FULL join's column, the COALESCE of two, is neither's.
             if len(readers) == 1 and joined is not None:
                 tests.append(

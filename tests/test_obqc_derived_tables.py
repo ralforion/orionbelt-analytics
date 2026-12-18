@@ -633,17 +633,68 @@ def test_names_keep_reading_what_they_read_once_written_in(
 
 
 @pytest.mark.parametrize(
-    ("dialect", "written"), [("duckdb", True), ("clickhouse", False)]
+    ("dialect", "reader", "written"),
+    [
+        ("duckdb", "SUM(o.total)", True),
+        ("duckdb", "SUM(i.qty)", True),
+        ("clickhouse", "SUM(o.total)", True),
+        ("clickhouse", "SUM(i.qty)", False),
+    ],
 )
 def test_a_semi_join_narrows_a_relation_only_where_it_shows_nothing(
-    dialect: str, written: bool
+    dialect: str, reader: str, written: bool
 ) -> None:
-    """ClickHouse's SEMI join shows the shipments: qty may be one of theirs."""
+    """ClickHouse's SEMI join shows the shipments: qty may be one of theirs.
+
+    So it is written in only for a reader that reads no such output.
+    """
     parsed = sqlglot.parse_one(
-        "SELECT SUM(o.total) FROM orders o LEFT JOIN (SELECT r.order_id, qty "
+        f"SELECT {reader} FROM orders o LEFT JOIN (SELECT r.order_id, qty "
         "FROM order_items r SEMI JOIN shipments s ON s.order_id = r.order_id) i "
         "ON i.order_id = o.id",
         dialect=dialect,
     )
     (merged,) = inlined(parsed, dialect)
     assert ("LEFT JOIN order_items AS i" in merged.sql(dialect)) is written
+
+
+_SEMI_CTE = (
+    "WITH order_items AS (SELECT {outputs} FROM shop.order_items i "
+    "LEFT SEMI JOIN orders x ON x.id = i.order_id{where}) "
+    "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items i ON i.order_id = o.id"
+)
+
+
+@pytest.mark.parametrize(
+    "outputs", ["i.order_id", "order_id", "*", "i.order_id, x.total"]
+)
+def test_a_relation_a_clickhouse_semi_join_narrows_is_judged_in_its_reader(
+    outputs: str,
+) -> None:
+    """Each order once per line it has: 400 for 300 on ClickHouse.
+
+    Left unjudged, as a relation showing the orders it tests for, it
+    passed where the other dialects blocked it.
+    """
+    sql = _SEMI_CTE.format(outputs=outputs, where="")
+    result = _validator().validate(sql, dialect="clickhouse")
+    assert not result.is_valid
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+@pytest.mark.parametrize(
+    ("where", "valid"),
+    [
+        # One line, of one order.
+        (" WHERE i.id = 5", True),
+        # What reads the orders narrows nothing it proves; the rest still does.
+        (" WHERE x.total > 0 AND i.id = 5", True),
+        (" WHERE total > 0 AND i.id = 5", True),
+        (" WHERE x.total > 0", False),
+    ],
+)
+def test_a_clickhouse_semi_join_filter_keeps_only_what_reads_the_table(
+    where: str, valid: bool
+) -> None:
+    sql = _SEMI_CTE.format(outputs="i.order_id", where=where)
+    assert _validator().validate(sql, dialect="clickhouse").is_valid is valid

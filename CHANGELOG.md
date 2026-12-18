@@ -46,16 +46,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts, and
   so does one whose alias something before the aggregate reads, directly
   or through another alias: `GROUP BY (a)`, `GROUP BY a + 0`, `WHERE a =
-  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first.
+  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first -- and a
+  `GROUP BY` position behind a star (`SELECT *, arrayJoin(...) AS a ...
+  GROUP BY ..., 7`), which may be the generator's once the star expands.
 - **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
   `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
   `JOIN order_items USING (order_id)` passed where the `ON` spelling is
   blocked. Each named column is now compared with that of the one table
   before the join that has it, as the database reads it -- for a column
-  an earlier `USING` folded into one, the table that column is read from,
-  so a chain of such joins is followed too. A key compared that way fixes
-  a row as its `ON` spelling does: `USING (order_id) WHERE i.item_id = 1`
-  sums one order, and is no longer blocked.
+  an earlier `USING` folded into one, the table that column is read from
+  and every table folded into it, so a chain of such joins is followed
+  whichever table comes first. A key compared that way fixes a row as its
+  `ON` spelling does: `USING (order_id) WHERE i.item_id = 1` sums one
+  order, and is no longer blocked. A bare name of a folded column is read
+  from where the database reads it, in an aggregate too: `COUNT(order_id)`
+  over `orders LEFT JOIN order_items USING (order_id)` counts the orders'
+  key, which the join repeats, and is judged like `COUNT(o.order_id)`.
 - **OBQC reads an unqualified column in a join's condition as the
   database does.** `FROM order_items i JOIN orders o ON o.id = order_id`
   adds each order once per line, as `i.order_id` would, but the column
@@ -74,7 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tested table's columns after the join, and is read so; it also reads an
   unqualified name two tables of a one-join query have from the `FROM`
   table, so `SUM(total)` over `orders JOIN shipments` there is judged as
-  the orders' total.
+  the orders' total. A ClickHouse CTE narrowed by a `SEMI` join is still
+  written into its reader, as in the other dialects, so long as the reader
+  reads none of its outputs that may be the tested table's.
 - **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
   package declared but never ran: before 30.0 `src/result_lineage.py` does
   not import (`exp.Expr`), and older 30.x releases fail parts of the test

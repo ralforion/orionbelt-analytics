@@ -468,23 +468,32 @@ def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
 
 def _filtered_table(
     query: exp.Expr, dialect: str = ""
-) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr], bool] | None:
+) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr | None], bool] | None:
     """The table *query* reads and the filter it applies, if that is all it does.
 
     A SELECT of one table that keeps its rows (:func:`keeps_rows`), narrowed
     at most by ``WHERE`` and by SEMI and ANTI joins, which only test for rows
-    elsewhere -- they are left out, a filter being no fan-out -- where they
-    show none of the tested relation's columns (:func:`only_tests`): a
-    ClickHouse one may output them. Its outputs may rename the table's
-    columns or compute from them. None for anything else.
+    elsewhere -- they are left out, a filter being no fan-out. Its outputs
+    may rename the table's columns or compute from them. None for anything
+    else.
+
+    ClickHouse's SEMI and ANTI joins show the tested relation's columns after
+    them (:func:`only_tests`). There what may read one -- a column qualified
+    otherwise, or not at all, which qualify leaves so when the table has no
+    column of that name -- is no column of the table: such an output stands
+    for nothing the reader may read, and such a conjunct of WHERE is left
+    out of the filter, which only narrows what proves rows kept once. A
+    star or ``COLUMNS(...)`` there, which may stand for any of its columns,
+    makes it None.
 
     Returns:
         The table, the filter, what each output that is not a column of its
-        own name stands for (an expression over the table's columns), and
-        whether an output generates rows (:func:`_generates_rows`), so that
-        each of the table's rows comes several times. Of two outputs of one
-        name the first keeps it, as DuckDB names the second ``amount_1``;
-        after a star, which may hold a column of that name, none is read.
+        own name stands for (an expression over the table's columns, or None
+        for one the reader may not read), and whether an output generates
+        rows (:func:`_generates_rows`), so that each of the table's rows
+        comes several times. Of two outputs of one name the first keeps it,
+        as DuckDB names the second ``amount_1``; after a star, which may
+        hold a column of that name, none is read.
     """
     if not isinstance(query, exp.Select) or not keeps_rows(query, generating=True):
         return None
@@ -494,27 +503,43 @@ def _filtered_table(
     table = from_.this if from_ is not None else None
     if not isinstance(table, exp.Table) or not table.name:
         return None
-    marked = False
+    marked = shown = False
     for join in query.args.get("joins") or []:
         if _is_mark(join):
             # A relation it reads, written in, repeats the table's rows.
             marked = True
             continue
         if (
-            not only_tests(join, dialect)
+            (join.args.get("kind") or "").upper() not in ("SEMI", "ANTI")
             or (join.side or "").upper() not in ("", "LEFT")
             or join.args.get("method")
         ):
             return None
+        shown = shown or not only_tests(join, dialect)
     name = table.alias_or_name.lower()
-    outputs: dict[str, exp.Expr] = {}
+    where = query.args.get("where")
+    condition = where.this if where is not None else None
+    if shown and condition is not None:
+        conjuncts = (
+            list(condition.flatten()) if isinstance(condition, exp.And) else [condition]
+        )
+        kept = [c for c in conjuncts if not _may_read_another(c, query, name)]
+        condition = exp.and_(*kept) if kept else None
+    outputs: dict[str, exp.Expr | None] = {}
     seen: set[str] = set()
     starred = False
     for projection in query.expressions:
         value = projection.this if isinstance(projection, exp.Alias) else projection
+        if shown and any(
+            isinstance(node, exp.Columns) or not isinstance(node.parent, exp.Column)
+            for node in value.find_all(exp.Star, exp.Columns)
+            if node.find_ancestor(exp.Select) is query
+        ):
+            return None
         # Every column it reads is the table's: a SEMI or ANTI join shows
-        # none of its own.
-        if any(
+        # none of its own -- but ClickHouse's.
+        unread = shown and _may_read_another(value, query, name)
+        if not unread and any(
             column.table.lower() not in ("", name)
             for column in value.find_all(exp.Column)
             if column.find_ancestor(exp.Select) is query
@@ -536,14 +561,29 @@ def _filtered_table(
         if output in seen:
             continue
         seen.add(output)
+        if unread:
+            # After a star too: the table may have no column of its name.
+            outputs[output] = None
+            continue
         if starred or (isinstance(value, exp.Column) and value.name.lower() == output):
             continue
         # A generator's output too stands for the generator: read under its
         # name, a column of the table (UNNEST(x) AS item_id) would be a key.
         outputs[output] = value
-    where = query.args.get("where")
-    condition = where.this if where is not None else None
     return table, condition, outputs, marked or _generates_rows(query)
+
+
+def _may_read_another(node: exp.Expr, query: exp.Select, name: str) -> bool:
+    """Whether a column *node* reads in *query* may be another relation's.
+
+    Qualified by another name or by none: beside a relation ClickHouse's
+    SEMI join shows (:func:`_filtered_table`), its columns too.
+    """
+    return any(
+        column.table.lower() != name
+        for column in node.find_all(exp.Column)
+        if column.find_ancestor(exp.Select) is query
+    )
 
 
 def _relation_names(
@@ -714,6 +754,14 @@ def _write_in(
     inner = table.alias_or_name.lower()
     stands: dict[str, exp.Expr] = {}
     for name, value in outputs.items():
+        if value is None:
+            if any(
+                column.table.lower() == alias.lower() and column.name.lower() == name
+                for column in select.find_all(exp.Column)
+            ):
+                # It reads what is no column of the table.
+                return None
+            continue
         read = _requalified(value, inner, alias, dialect)
         if read is None:
             return None
