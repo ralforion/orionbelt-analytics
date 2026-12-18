@@ -38,6 +38,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **A row generator in a query's output no longer blocks its total.**
+  `SELECT SUM(o.total), UNNEST([1, 2]) ...` was blocked as if every row
+  were repeated before the sum; PostgreSQL, DuckDB and ClickHouse compute
+  the aggregate first and repeat the result. A generator the aggregate
+  reads -- ClickHouse's `arrayJoin` inside an aggregate, in `WHERE` or in
+  the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts, and
+  so does one whose alias something before the aggregate reads, directly
+  or through another alias: `GROUP BY (a)`, `GROUP BY a + 0`, `WHERE a =
+  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first -- and a
+  `GROUP BY` position behind a star (`SELECT *, arrayJoin(...) AS a ...
+  GROUP BY ..., 7`), which may be the generator's once the star expands.
+- **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
+  `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
+  `JOIN order_items USING (order_id)` passed where the `ON` spelling is
+  blocked. Each named column is now compared with that of the one table
+  before the join that has it, as the database reads it -- for a column
+  an earlier `USING` folded into one, the table that column is read from
+  and every table folded into it, so a chain of such joins is followed
+  whichever table comes first. A key compared that way fixes a row as its
+  `ON` spelling does: `USING (order_id) WHERE i.item_id = 1` sums one
+  order, and is no longer blocked. A bare name of a folded column is read
+  from where the database reads it, in an aggregate too: `COUNT(order_id)`
+  over `orders LEFT JOIN order_items USING (order_id)` counts the orders'
+  key, which the join repeats, and is judged like `COUNT(o.order_id)`.
+- **OBQC reads an unqualified column in a join's condition as the
+  database does.** `FROM order_items i JOIN orders o ON o.id = order_id`
+  adds each order once per line, as `i.order_id` would, but the column
+  named no table, so the join went unjudged and the inflated total
+  passed. It is now read as the column of the one table that has it among
+  those the condition can see, in an `ON` and in a comma join's `WHERE`.
+- **OBQC reads a column among the tables it can see.** `SEMI JOIN users x
+  ... JOIN order_items x ON x.order_id = o.id` reported `order_id` as no
+  column of `users`, and a table a `SEMI` join tested for, or one joined
+  after the `ON` that names the column, made it ambiguous. The column
+  check, a qualifier's table and the fan-trap rules now read a name as the
+  database does: a join's `ON` sees the tables before it, a `SEMI` or
+  `ANTI` join's table is seen in its own `ON` only -- so a measure is not
+  taken from it either: `SUM(total)` past `SEMI JOIN shipments` sums the
+  orders' totals, and is judged like `SUM(o.total)`. ClickHouse shows the
+  tested table's columns after the join, and is read so; it also reads an
+  unqualified name two tables of a one-join query have from the `FROM`
+  table, so `SUM(total)` over `orders JOIN shipments` there is judged as
+  the orders' total. A ClickHouse CTE narrowed by a `SEMI` join is still
+  written into its reader, as in the other dialects, so long as the reader
+  reads none of its outputs that may be the tested table's.
+- **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
+  package declared but never ran: before 30.0 `src/result_lineage.py` does
+  not import (`exp.Expr`), and older 30.x releases fail parts of the test
+  suite -- on 30.0, the read-only SQL gate's refusal of ClickHouse's
+  `file()` among them. The lock and the Docker image already used 30.40.
+- **OBQC no longer blocks a total across a join that repeats no row.**
+  `SUM(o.total)` across a `SEMI` or `ANTI` join was blocked as if each order
+  were repeated once per line; so were `ASOF`, `POSITIONAL` and ClickHouse
+  `ANY` joins, which match one row at most. These are now judged only in the
+  direction they can repeat rows: the joined table's rows may still repeat
+  (`SUM(o.total) FROM order_items i ASOF JOIN orders o ...` is blocked), and
+  `RIGHT` turns that round. The `DISTINCT` and conditional-count warnings,
+  two fan-out joins and disjoint facts judge joins the same way. An `ASOF`
+  join to a derived table is no longer rewritten as an ordinary join when
+  OBQC writes the relation into its reader.
+- **OBQC judges a CTE by what it reads, not by its name.** A CTE named after
+  a table of the schema (`WITH order_items AS (SELECT DISTINCT order_id
+  ...)`) was taken for that table, and a total joined to it was blocked. A
+  CTE that keeps a table's rows is judged once written into the query that
+  reads it, and a table beside a CTE of its name as before.
+- **OBQC judges a relation that only filters a table across any join.** A
+  CTE or derived table joined by an outer, `ASOF`, `SEMI` or `ANTI` join was
+  never written into its reader, so `LEFT JOIN (SELECT * FROM order_items
+  WHERE amount > 0) i` repeated each order once per line unseen. One that
+  does no more than filter one table is now written in where it stands, the
+  join keeping its method and the filter going to its condition -- in
+  `FROM` before a `RIGHT` or `FULL` join too, with renamed or computed
+  outputs read as what they stand for, and through nested relations. A scalar
+  subquery's aggregate in a relation's filter no longer counts as the
+  relation's own.
 - **OBQC no longer blocks a join narrowed to one row per key.** The latest
   payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
   o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no

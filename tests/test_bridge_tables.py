@@ -28,7 +28,7 @@ import src.main as main_module
 import src.server_state as state_module
 from src.bridge_tables import MAX_LISTED_BRIDGES, find_bridges, listed_bridges
 from src.database_manager import ColumnInfo, TableInfo
-from src.group_grain import Keyed, kept_once
+from src.group_grain import Folds, Keyed, folded, kept_once
 from src.handlers import connection as connection_handler
 from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
@@ -349,7 +349,7 @@ def test_a_total_grouped_so_that_nothing_repeats_passes(
         "SELECT s.id, SUM(c.credits) FROM students s "
         "JOIN student_courses sc ON sc.student_id = s.id "
         "JOIN courses c ON c.id = sc.course_id OR c.id = 0 GROUP BY s.id",
-        # USING folds columns without saying whose.
+        # USING by a column students lacks compares nothing.
         "SELECT s.id, SUM(c.credits) FROM students s "
         "JOIN student_courses sc USING (student_id) "
         "JOIN courses c ON c.id = sc.course_id GROUP BY s.id",
@@ -1179,6 +1179,160 @@ def test_a_right_join_fixes_its_other_side_as_a_left_join_does(condition: str) -
         "ON oi.order_id = o.id AND o.id = (SELECT MAX(id) FROM orders)"
     )
     assert "orders" not in _kept(sql)
+
+
+def test_a_filter_written_into_its_join_still_pins_one_row(
+    school: OBQCValidator,
+) -> None:
+    """Across a LEFT JOIN the relation is written in, its filter in the ON."""
+    pinned = (
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN (SELECT * FROM order_items WHERE id = 5) i ON i.order_id = o.id"
+    )
+    assert school.validate(pinned, dialect="duckdb").is_valid
+    # Filtered on another column, each order is repeated once per line.
+    filtered = pinned.replace("WHERE id = 5", "WHERE qty > 5")
+    assert not school.validate(filtered, dialect="duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        # A line correlated to itself, under the name the reader gives orders.
+        "SELECT * FROM order_items o WHERE o.id = "
+        "(SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.id)",
+        # ... and with a subquery relation under the reader's name for lines.
+        "SELECT * FROM order_items z WHERE z.id = "
+        "(SELECT MAX(i.id) FROM order_items i WHERE i.order_id = z.id)",
+    ],
+)
+def test_a_correlated_filter_written_in_reads_its_own_table(
+    school: OBQCValidator, inner: str
+) -> None:
+    """Read as the reader's o.id, the filter looked like one line per order."""
+    sql = (
+        f"WITH order_items AS ({inner}) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        # id is the lines' qty here: the column list renames by position.
+        "SELECT t.order_id FROM order_items AS t(real_id, order_id, id) "
+        "WHERE t.id = 10",
+        # The WHERE after a SEMI join reads the enclosing r, the line.
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x SEMI JOIN orders r ON r.id = x.order_id "
+        "WHERE x.qty = r.qty)",
+        # A LATERAL relation and an UNNEST read the r before them, the line.
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x JOIN LATERAL (SELECT r.qty AS qty) r "
+        "ON x.qty = r.qty)",
+        "SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+        "FROM order_items x JOIN UNNEST([r.qty]) AS r(qty) ON x.qty = r.qty)",
+    ],
+)
+def test_a_filter_written_in_keeps_what_its_names_read(
+    school: OBQCValidator, inner: str
+) -> None:
+    """Neither filter fixes one line per order; written in, both seemed to."""
+    sql = (
+        f"WITH order_items AS ({inner}) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
+@pytest.mark.parametrize("join", ["LEFT JOIN", "JOIN"])
+def test_a_relation_that_repeats_its_rows_proves_nothing_by_its_filter(
+    school: OBQCValidator, join: str
+) -> None:
+    """UNNEST in an output returns the one line twice: each order twice."""
+    sql = (
+        "WITH order_items AS (SELECT order_id, UNNEST([1, 2]) AS tag "
+        "FROM order_items WHERE id = 1) SELECT SUM(o.total) FROM orders o "
+        f"{join} order_items i ON i.order_id = o.id"
+    )
+    assert not school.validate(sql, dialect="duckdb").is_valid
+
+
+PINNED = "FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 5"
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        # Summed once, then emitted twice (ProjectSet above Aggregate).
+        (f"SELECT SUM(o.total), generate_series(1, 2) {PINNED}", "postgres"),
+        (f"SELECT SUM(o.total), UNNEST([1, 2]) {PINNED}", "duckdb"),
+        (
+            f"SELECT o.id, SUM(o.total), arrayJoin([1, 2]) {PINNED} GROUP BY o.id",
+            "clickhouse",
+        ),
+        # Read after the aggregate, by HAVING, ORDER BY or another output.
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} HAVING a = 1",
+            "clickhouse",
+        ),
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} ORDER BY a",
+            "clickhouse",
+        ),
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, a + 1 AS b, SUM(o.total) {PINNED}",
+            "clickhouse",
+        ),
+        # A position before it, or past a star after it, is another output.
+        (
+            f"SELECT o.id, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 1",
+            "clickhouse",
+        ),
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, o.*, SUM(o.total) {PINNED} "
+            "GROUP BY o.id, 3",
+            "clickhouse",
+        ),
+    ],
+)
+def test_a_generator_in_an_output_runs_after_the_aggregate(
+    sql: str, dialect: str
+) -> None:
+    assert "orders" in _kept(sql, dialect=dialect)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Inside an aggregate, every row of the query twice (6, not 3).
+        f"SELECT SUM(o.total), SUM(arrayJoin([1, 2])) {PINNED}",
+        # Grouped by its output: [1, 1] puts each row twice in one group.
+        f"SELECT SUM(o.total) {PINNED} GROUP BY arrayJoin([1, 1])",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY a",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 1",
+        f"SELECT SUM(o.total) {PINNED} AND arrayJoin([1, 2]) > 0",
+        # Read by its alias anywhere before the aggregate (ClickHouse 25.8:
+        # 600 for 300): in any grouping key, through another alias, in
+        # WHERE, inside an aggregate.
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY (a)",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY (1)",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY a + 0",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY (a, 1)",
+        f"SELECT arrayJoin([1, 1]) AS a, a + 1 AS b, SUM(o.total) {PINNED} "
+        "GROUP BY b",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} AND a = 1",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total * a) {PINNED}",
+        # Behind a star, which ClickHouse expands first, any later position
+        # may be it: 200 for 100.
+        f"SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY o.id, 6",
+        f"SELECT o.*, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} "
+        "GROUP BY o.id, 3",
+    ],
+)
+def test_a_generator_the_aggregate_reads_repeats_its_rows(sql: str) -> None:
+    assert _kept(sql, dialect="clickhouse") == set()
 
 
 # --- Review round 2: exact numbers, renamed columns, unknown kinds ---------------
@@ -2077,3 +2231,422 @@ def test_an_alias_a_semi_join_used_can_be_taken_again(
         f"JOIN order_items x ON {condition}"
     )
     assert _row_counts(shop, sql) == ["order_items"]
+
+
+def _column_issues(
+    validator: OBQCValidator, sql: str, dialect: str = "duckdb"
+) -> list[str]:
+    return [
+        issue.message
+        for issue in validator.validate(sql, dialect=dialect).issues
+        if issue.issue_type
+        in (OBQCIssueType.COLUMN_NOT_FOUND, OBQCIssueType.AMBIGUOUS_COLUMN)
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # x is taken again after the SEMI join: x.order_id is the lines'.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        "JOIN order_items x ON x.order_id = o.id",
+        # A table a SEMI join only tested for is not read after it.
+        "SELECT COUNT(*) FROM orders o SEMI JOIN order_items x "
+        "ON x.order_id = o.id JOIN order_lines l ON order_id = o.id",
+        "SELECT COUNT(*) FROM orders o SEMI JOIN order_items x "
+        "ON x.order_id = o.id JOIN order_lines l ON l.order_id = o.id "
+        "WHERE order_id > 0",
+        # users is joined after the ON that reads id.
+        "SELECT COUNT(*) FROM orders o JOIN order_lines l ON order_id = id "
+        "JOIN users u ON u.id = o.user_id",
+    ],
+)
+def test_a_column_is_checked_against_the_relations_it_can_read(
+    shop: OBQCValidator, sql: str
+) -> None:
+    assert _column_issues(shop, sql) == []
+
+
+def test_a_column_two_readable_tables_have_is_still_ambiguous(
+    shop: OBQCValidator,
+) -> None:
+    sql = (
+        "SELECT COUNT(*) FROM order_items i "
+        "JOIN order_lines l ON l.order_id = i.order_id WHERE order_id > 0"
+    )
+    assert _column_issues(shop, sql) == [
+        "Column 'order_id' is ambiguous - exists in: order_items, order_lines"
+    ]
+    # And an unknown column of a reused alias is still unknown.
+    reused = (
+        "SELECT COUNT(*) FROM orders o SEMI JOIN users x ON x.id = o.user_id "
+        "JOIN order_items x ON x.nope = o.id"
+    )
+    assert _column_issues(shop, reused) == [
+        "Column 'nope' not found in table 'order_items'"
+    ]
+
+
+# --- Joins by USING and NATURAL ------------------------------------------------------
+
+
+def _named_fk(column: str, table: str) -> dict[str, Any]:
+    return {"column": column, "referenced_table": table, "referenced_column": column}
+
+
+NAMED = [
+    _table("customers", ["customer_id", "name"], pk=["customer_id"]),
+    _table(
+        "orders",
+        ["order_id", "customer_id", "total"],
+        pk=["order_id"],
+        fks=[_named_fk("customer_id", "customers")],
+    ),
+    _table(
+        "order_items",
+        ["item_id", "order_id", "qty"],
+        pk=["item_id"],
+        fks=[_named_fk("order_id", "orders")],
+    ),
+    # A total of its own, as orders has.
+    _table(
+        "shipments",
+        ["shipment_id", "order_id", "total"],
+        pk=["shipment_id"],
+        fks=[_named_fk("order_id", "orders")],
+    ),
+    # One row per order, by no declared relationship.
+    _table("order_meta", ["order_id", "note"], pk=["order_id"]),
+]
+
+
+@pytest.fixture(scope="module")
+def named() -> OBQCValidator:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    return validator
+
+
+def _kinds(validator: OBQCValidator, sql: str) -> tuple[bool, list[str]]:
+    result = validator.validate(sql, dialect="duckdb")
+    return result.is_valid, [f["kind"] for f in result.fan_trap_findings]
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        "JOIN order_items i ON i.order_id = o.order_id",
+        "JOIN order_items i USING (order_id)",
+        "NATURAL JOIN order_items i",
+    ],
+)
+def test_a_join_by_named_columns_is_judged_like_its_on(
+    named: OBQCValidator, joined: str
+) -> None:
+    """Each order once per line, however the join names its column."""
+    assert _kinds(named, f"SELECT SUM(o.total) FROM orders o {joined}") == (
+        False,
+        ["measure_across_fan_out"],
+    )
+    assert _kinds(named, f"SELECT COUNT(*) FROM orders o {joined}") == (
+        True,
+        ["row_count_across_fan_out"],
+    )
+
+
+@pytest.mark.parametrize(
+    "joined",
+    ["JOIN orders o USING (order_id)", "NATURAL JOIN orders o"],
+)
+def test_a_join_by_named_columns_to_a_lookup_repeats_nothing(
+    named: OBQCValidator, joined: str
+) -> None:
+    assert _kinds(named, f"SELECT SUM(i.qty) FROM order_items i {joined}") == (
+        True,
+        [],
+    )
+    assert _kinds(named, f"SELECT COUNT(*) FROM order_items i {joined}") == (
+        True,
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        "JOIN order_items i ON i.order_id = o.order_id",
+        "JOIN order_items i USING (order_id)",
+        "NATURAL JOIN order_items i",
+    ],
+)
+def test_a_key_a_join_by_named_columns_compares_fixes_a_row_like_its_on(
+    named: OBQCValidator, joined: str
+) -> None:
+    """One line, and so one order: 100, not a total over the lines."""
+    for sql in (
+        f"SELECT SUM(o.total) FROM orders o {joined} WHERE i.item_id = 1",
+        f"SELECT i.item_id, SUM(o.total) FROM orders o {joined} GROUP BY i.item_id",
+    ):
+        assert _kinds(named, sql) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("joins", "spelled"),
+    [
+        (
+            "JOIN order_items i USING (order_id) JOIN shipments s USING (order_id)",
+            "JOIN order_items i ON i.order_id = o.order_id "
+            "JOIN shipments s ON s.order_id = o.order_id",
+        ),
+        # The column a RIGHT join folds is the joined table's -- and the
+        # orders', where an order matched.
+        (
+            "RIGHT JOIN order_items i USING (order_id) "
+            "JOIN shipments s USING (order_id)",
+            "RIGHT JOIN order_items i ON i.order_id = o.order_id "
+            "JOIN shipments s ON s.order_id = i.order_id "
+            "AND s.order_id = o.order_id",
+        ),
+    ],
+)
+def test_a_join_by_a_column_folded_before_is_judged_like_its_on(
+    named: OBQCValidator, joins: str, spelled: str
+) -> None:
+    """order_id of two tables, folded into one, still ties shipments to orders.
+
+    Read as no table's, the shipments join went unjudged: with one line
+    fixed, only it repeats the order (700 for 600). Like an ON stating every
+    equality the folded column carries.
+    """
+    for tail in ("", " WHERE i.item_id = 1"):
+        found = _kinds(named, f"SELECT SUM(o.total) FROM orders o {joins}{tail}")
+        assert found == _kinds(
+            named, f"SELECT SUM(o.total) FROM orders o {spelled}{tail}"
+        )
+        assert not found[0]
+
+
+@pytest.mark.parametrize(
+    "joins",
+    [
+        "JOIN orders o USING (order_id) LEFT JOIN order_items i USING (order_id)",
+        "NATURAL JOIN orders o NATURAL LEFT JOIN order_items i",
+    ],
+)
+def test_a_column_folded_first_into_an_unrelated_table_is_still_the_others(
+    named: OBQCValidator, joins: str
+) -> None:
+    """Read from order_meta, order_id is the orders' too: 700 for 600.
+
+    The lines were tied to order_meta alone, which no relationship joins,
+    and the query passed -- with orders first it was blocked.
+    """
+    sql = f"SELECT SUM(o.total) FROM order_meta m {joins}"
+    assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+@pytest.mark.parametrize(
+    "joins",
+    [
+        "orders o LEFT JOIN order_items i USING (order_id)",
+        "orders o NATURAL LEFT JOIN order_items i",
+        # Read from both, their COALESCE.
+        "orders o FULL JOIN order_items i USING (order_id)",
+        # Read from the joined orders.
+        "order_items i RIGHT JOIN orders o USING (order_id)",
+    ],
+)
+def test_a_bare_name_of_a_folded_column_is_read_from_its_table(
+    named: OBQCValidator, joins: str
+) -> None:
+    """COUNT(order_id) counts the orders' order_id, as COUNT(o.order_id) does.
+
+    A name of two tables, it was no table's: 4 for 3 orders, passed.
+    """
+    for aggregate in ("COUNT(order_id)", "COUNT(o.order_id)"):
+        sql = f"SELECT {aggregate} FROM {joins}"
+        assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+def test_a_bare_name_of_a_folded_column_from_the_many_side_counts_it(
+    named: OBQCValidator,
+) -> None:
+    sql = "SELECT COUNT(order_id) FROM order_items i JOIN orders o USING (order_id)"
+    assert _kinds(named, sql) == (True, [])
+
+
+@pytest.mark.parametrize(
+    ("dialect", "valid"),
+    # DuckDB reads it as the folded column: 400 for 300. PostgreSQL refuses
+    # the name as ambiguous, the line having one too.
+    [("duckdb", False), ("postgres", True)],
+)
+def test_duckdb_reads_a_bare_name_as_the_column_folded_before(
+    named: OBQCValidator, dialect: str, valid: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN order_meta m USING (order_id) "
+        "JOIN order_items i ON i.order_id = order_id"
+    )
+    assert named.validate(sql, dialect=dialect).is_valid is valid
+
+
+def test_a_chain_of_joins_by_named_columns_to_lookups_repeats_nothing(
+    named: OBQCValidator,
+) -> None:
+    sql = (
+        "SELECT SUM(s.total) FROM shipments s JOIN orders o USING (order_id) "
+        "JOIN customers c USING (customer_id)"
+    )
+    assert _kinds(named, sql) == (True, [])
+
+
+def _parsed(sql: str) -> sqlglot.exp.Select:
+    select = sqlglot.parse_one(sql, dialect="duckdb")
+    assert isinstance(select, sqlglot.exp.Select)
+    return select
+
+
+def test_what_a_column_folded_into_one_is_compared_with() -> None:
+    """The earlier one's; the joined one's after RIGHT; either after FULL."""
+    columns = {"a": ("k", "x"), "b": ("k", "x"), "c": ("k",)}
+
+    def folds(sql: str) -> Folds:
+        return folded(_parsed(sql), lambda node: columns.get(node.name))
+
+    def compared(sql: str) -> dict[int, dict[str, list[str]]]:
+        return folds(sql).compared
+
+    assert compared("SELECT 1 FROM a JOIN b USING (k) JOIN c USING (k)") == {
+        0: {"k": ["a"]},
+        1: {"k": ["a"]},
+    }
+    assert compared("SELECT 1 FROM a RIGHT JOIN b USING (k) JOIN c USING (k)") == {
+        0: {"k": ["a"]},
+        1: {"k": ["b"]},
+    }
+    assert compared("SELECT 1 FROM a FULL JOIN b USING (k) JOIN c USING (k)") == {
+        0: {"k": ["a"]},
+        1: {"k": ["a", "b"]},
+    }
+    # Not folded into one, the name of two is neither's.
+    assert compared("SELECT 1 FROM a JOIN b ON b.x = a.x JOIN c USING (k)") == {}
+    # NATURAL beside a relation of unknown columns compares nothing.
+    assert compared("SELECT 1 FROM a JOIN d ON TRUE NATURAL JOIN c") == {}
+    assert compared("SELECT 1 FROM a NATURAL JOIN b") == {0: {"k": ["a"], "x": ["a"]}}
+
+
+def test_what_a_folded_column_holds_and_is_read_from() -> None:
+    """Every relation folded in holds it; a bare name reads the compared one."""
+    columns = {"a": ("k", "x"), "b": ("k", "x"), "c": ("k",)}
+    found = folded(
+        _parsed("SELECT 1 FROM a RIGHT JOIN b USING (k) JOIN c ON c.k = k"),
+        lambda node: columns.get(node.name),
+    )
+    assert found.held == {0: {"k": ["a"]}}
+    # The ON of the second join reads b's, as after it does the SELECT.
+    assert found.read_at(0) == {}
+    assert found.read_at(1) == {"k": (frozenset({"a", "b"}), ("b",))}
+    assert found.read_at() == found.read_at(1)
+    chain = folded(
+        _parsed("SELECT 1 FROM a JOIN b USING (k) JOIN c USING (k)"),
+        lambda node: columns.get(node.name),
+    )
+    assert chain.held == {0: {"k": ["a"]}, 1: {"k": ["a", "b"]}}
+    assert chain.read_at() == {"k": (frozenset({"a", "b", "c"}), ("a",))}
+    full = folded(
+        _parsed("SELECT 1 FROM a FULL JOIN b USING (k)"),
+        lambda node: columns.get(node.name),
+    )
+    assert full.read_at() == {"k": (frozenset({"a", "b"}), ("a", "b"))}
+
+
+# --- What a SEMI join leaves in sight, and ClickHouse's names ------------------------
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    ["SUM(total)", "SUM(o.total)"],
+)
+def test_a_measure_is_not_read_from_a_table_a_semi_join_only_tests_for(
+    named: OBQCValidator, aggregate: str
+) -> None:
+    """DuckDB reads total as the order's: 400 for 300, unqualified or not."""
+    sql = (
+        f"SELECT {aggregate} FROM orders o "
+        "SEMI JOIN shipments s ON s.order_id = o.order_id "
+        "LEFT JOIN order_items i ON i.order_id = o.order_id"
+    )
+    assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+def test_clickhouse_expands_a_star_before_the_position_it_groups_by(
+    named: OBQCValidator,
+) -> None:
+    """Position 7 is the generator, after the star's six columns: 200 for 100."""
+    sql = (
+        "SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id WHERE i.item_id = 5 "
+        "GROUP BY o.order_id, o.customer_id, o.total, i.item_id, i.order_id, "
+        "i.qty, 7"
+    )
+    result = named.validate(sql, dialect="clickhouse")
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+def test_clickhouse_reads_a_name_of_two_tables_from_the_first(
+    named: OBQCValidator,
+) -> None:
+    """ClickHouse sums o.total over one join (single_join_prefer_left_table)."""
+    over = "SELECT SUM(total) FROM orders o JOIN shipments s ON s.order_id = o.order_id"
+    assert _blocked_on_clickhouse(named, over)
+    # Elsewhere the name is refused: no total is wrong.
+    assert named.validate(over, dialect="duckdb").fan_trap_findings == []
+    # Read from the shipments, each once.
+    lines = (
+        "SELECT SUM(total) FROM shipments s JOIN orders o ON o.order_id = s.order_id"
+    )
+    assert not _blocked_on_clickhouse(named, lines)
+    # In a join's ON as well: order_id is the order's.
+    on = (
+        "SELECT SUM(o.total) FROM orders o " "JOIN shipments s ON s.order_id = order_id"
+    )
+    assert _blocked_on_clickhouse(named, on)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT qty, o.total FROM orders o "
+        "LEFT SEMI JOIN order_items i ON i.order_id = o.order_id",
+        "SELECT o.total FROM orders o "
+        "SEMI JOIN order_items i ON i.order_id = o.order_id WHERE i.qty > 1",
+        "SELECT qty FROM orders o ANTI JOIN order_items i ON i.order_id = o.order_id",
+    ],
+)
+def test_clickhouse_reads_the_table_a_semi_join_tests_for(
+    named: OBQCValidator, sql: str
+) -> None:
+    """ClickHouse 25.8 shows its columns, a match's or an ANTI join's defaults."""
+    assert named.validate(sql, dialect="clickhouse").is_valid
+    if "qty," in sql or "SELECT qty" in sql:
+        # DuckDB shows none of them.
+        assert _column_issues(named, sql) == [
+            "Column 'qty' not found in any referenced table"
+        ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT SUM(o.total) FROM order_items i JOIN orders o ON o.id = order_id",
+        "SELECT SUM(o.total) FROM order_items i, orders o WHERE o.id = order_id",
+    ],
+)
+def test_an_unqualified_column_ties_a_join_to_its_table(
+    school: OBQCValidator, sql: str
+) -> None:
+    """order_id is the line's: each order once per line, as with i.order_id."""
+    result = school.validate(sql, dialect="duckdb")
+    assert not result.is_valid
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]

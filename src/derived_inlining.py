@@ -34,8 +34,11 @@ brings the relations to where it can:
   the first join that has every relation it reads, since the columns a join
   compares say which relationship it uses.
 
-A derived table on either side of an outer join is left where it is, and so
-is a union that limits its rows (``LIMIT``, ``OFFSET``, ``FETCH``). Copying
+A relation joined otherwise -- outer, ASOF, SEMI, ANTI -- is written in where
+it stands only when it does no more than filter one table: that table takes
+its place under its name, the join keeps its method, and the filter goes to
+the join's condition. Any other is left where it is, and so is a union that
+limits its rows (``LIMIT``, ``OFFSET``, ``FETCH``). Copying
 CTE bodies has a budget (:data:`MAX_GROWTH`, :data:`MAX_NODES`): a chain of
 CTEs each reading its predecessor twice doubles at every stage, and past the
 budget the query is judged as written.
@@ -54,10 +57,16 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
 
+from .group_grain import ROW_GENERATORS, only_tests
+
 logger = logging.getLogger(__name__)
 
 #: Most queries built from one: one per choice of UNION ALL branches.
 MAX_VARIANTS = 32
+
+#: The alias of the UNNEST a rewrite joins where it wrote in a relation that
+#: repeats its table's rows (:func:`_copies_in_place`).
+REPEATS = "_oba_repeats"
 
 #: {schema: {table: {column: type}}}, as sqlglot's MappingSchema reads it.
 Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
@@ -130,7 +139,15 @@ def inlined(
         merged = []
         # Taken one at a time: each variant is a copy of the whole query.
         for variant in islice(_union_variants(tree), MAX_VARIANTS):
-            for select in list(variant.find_all(exp.Select)):
+            # Relations nested in relations first: a CTE filtering one that
+            # filters a table is then one filter of that table.
+            variant = merge_subqueries(variant)
+            selects = list(variant.find_all(exp.Select))
+            # Innermost first: a relation filtering one that repeats rows
+            # then reads the repeats (_mark_repeats) and passes them on.
+            for select in reversed(selects):
+                _copies_in_place(select, dialect)
+            for select in selects:
                 _derived_to_from(select)
             merged.append(merge_subqueries(variant))
         return merged
@@ -139,14 +156,80 @@ def inlined(
         return []
 
 
+def _spread(tree: exp.Expr, dialect: str) -> exp.Expr:
+    """*tree* with every output that generates one row written as what it is.
+
+    An UNNEST of a list of one element (no list or query in it) is that
+    element, one row: ``UNNEST([amount]) AS item_id`` is ``amount AS
+    item_id``. DuckDB's UNNEST of a struct spreads its fields over columns:
+    ``UNNEST({'val': amount})`` is ``amount AS val``. With a named argument
+    (``recursive := true``, ``max_depth := 2``), an alias on a struct, or
+    anything else, the generator stays, and counts as repeating rows.
+    """
+    for select in tree.find_all(exp.Select):
+        spread: list[exp.Expr] = []
+        changed = False
+        for projection in select.expressions:
+            outputs = _one_row_outputs(projection, dialect)
+            if outputs is None:
+                spread.append(projection)
+            else:
+                spread += outputs
+                changed = True
+        if changed:
+            select.set("expressions", spread)
+    return tree
+
+
+def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | None:
+    """What *projection* is, if it generates one row (:func:`_spread`)."""
+    alias = projection.alias if isinstance(projection, exp.Alias) else ""
+    value = projection.this if isinstance(projection, exp.Alias) else projection
+    if isinstance(value, exp.Explode) and type(value) is exp.Explode:
+        argument, named = value.this, value.expressions
+    elif isinstance(value, exp.Unnest) and len(value.expressions) == 1:
+        argument, named = value.expressions[0], []
+    else:
+        return None
+    if named or argument is None or argument.find(exp.Query) is not None:
+        return None
+    if isinstance(argument, exp.Array) and len(argument.expressions) == 1:
+        (element,) = argument.expressions
+        if isinstance(element, exp.Array):
+            return None
+        return [exp.alias_(element.copy(), alias or "unnest")]
+    if (
+        dialect == "duckdb"
+        and isinstance(argument, exp.Struct)
+        and not alias
+        and argument.expressions
+        and all(
+            isinstance(field, exp.PropertyEQ) and isinstance(field.this, exp.Identifier)
+            for field in argument.expressions
+        )
+    ):
+        return [
+            exp.alias_(field.expression.copy(), field.this.name)
+            for field in argument.expressions
+        ]
+    return None
+
+
 def _qualified(
     parsed: exp.Expr, dialect: str, schema: Schema | None
 ) -> exp.Expr | None:
-    """*parsed* with every column qualified by its relation, or None."""
-    for attempt in (schema, None) if schema else (None,):
+    """*parsed* with every column qualified by its relation, or None.
+
+    The outputs that generate one row are written out first (:func:`_spread`),
+    so a reader's column of a struct's field resolves.
+    """
+    spread = _spread(parsed.copy(), dialect)
+    attempts = (schema, None) if schema else (None,)
+    for number, attempt in enumerate(attempts, 1):
         try:
             qualified: exp.Expr = qualify(
-                parsed.copy(),
+                # The last attempt may have the copy itself: one copy each.
+                spread if number == len(attempts) else spread.copy(),
                 dialect=dialect,
                 schema=dict(attempt) if attempt else None,
                 validate_qualify_columns=False,
@@ -339,9 +422,36 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     return [query] if isinstance(query, exp.Select) else []
 
 
-def _keeps_rows(query: exp.Expr) -> bool:
-    """Whether *query* passes on every row its joins produce, once each."""
+def _generates_rows(query: exp.Select) -> bool:
+    """Whether an output of *query* turns each of its rows into several.
+
+    ``SELECT order_id, UNNEST([1, 2]) AS tag`` returns every row twice. The
+    forms that return it once are written out before this is asked
+    (:func:`_spread`), so any generator left counts.
+    """
+    return any(
+        node.find_ancestor(exp.Select) is query
+        for projection in query.expressions
+        for node in projection.find_all(*ROW_GENERATORS)
+    )
+
+
+def _is_mark(join: exp.Join) -> bool:
+    """Whether *join* is the UNNEST :func:`_mark_repeats` adds."""
+    return isinstance(join.this, exp.Unnest) and join.this.alias_or_name == REPEATS
+
+
+def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
+    """Whether *query* passes on every row its joins produce, once each.
+
+    Its own aggregates and windows decide, not a subquery's: ``WHERE
+    added_at >= (SELECT MAX(added_at) ...)`` filters rows and merges none.
+    An output that generates rows (:func:`_generates_rows`) repeats them,
+    unless *generating* lets it.
+    """
     if not isinstance(query, exp.Select):
+        return False
+    if not generating and _generates_rows(query):
         return False
     return not (
         query.args.get("group")
@@ -349,8 +459,441 @@ def _keeps_rows(query: exp.Expr) -> bool:
         or query.args.get("limit")
         or query.args.get("having")
         or query.args.get("qualify")
-        or next(query.find_all(exp.AggFunc, exp.Window), None) is not None
+        or any(
+            node.find_ancestor(exp.Select) is query
+            for node in query.find_all(exp.AggFunc, exp.Window)
+        )
     )
+
+
+def _filtered_table(
+    query: exp.Expr, dialect: str = ""
+) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr | None], bool] | None:
+    """The table *query* reads and the filter it applies, if that is all it does.
+
+    A SELECT of one table that keeps its rows (:func:`keeps_rows`), narrowed
+    at most by ``WHERE`` and by SEMI and ANTI joins, which only test for rows
+    elsewhere -- they are left out, a filter being no fan-out. Its outputs
+    may rename the table's columns or compute from them. None for anything
+    else.
+
+    ClickHouse's SEMI and ANTI joins show the tested relation's columns after
+    them (:func:`only_tests`). There what may read one -- a column qualified
+    otherwise, or not at all, which qualify leaves so when the table has no
+    column of that name -- is no column of the table: such an output stands
+    for nothing the reader may read, and such a conjunct of WHERE is left
+    out of the filter, which only narrows what proves rows kept once. A
+    star or ``COLUMNS(...)`` there, which may stand for any of its columns,
+    makes it None.
+
+    Returns:
+        The table, the filter, what each output that is not a column of its
+        own name stands for (an expression over the table's columns, or None
+        for one the reader may not read), and whether an output generates
+        rows (:func:`_generates_rows`), so that each of the table's rows
+        comes several times. Of two outputs of one name the first keeps it,
+        as DuckDB names the second ``amount_1``; after a star, which may
+        hold a column of that name, none is read.
+    """
+    if not isinstance(query, exp.Select) or not keeps_rows(query, generating=True):
+        return None
+    if _arg(query, "with") is not None:
+        return None
+    from_ = _arg(query, "from")
+    table = from_.this if from_ is not None else None
+    if not isinstance(table, exp.Table) or not table.name:
+        return None
+    marked = shown = False
+    for join in query.args.get("joins") or []:
+        if _is_mark(join):
+            # A relation it reads, written in, repeats the table's rows.
+            marked = True
+            continue
+        if (
+            (join.args.get("kind") or "").upper() not in ("SEMI", "ANTI")
+            or (join.side or "").upper() not in ("", "LEFT")
+            or join.args.get("method")
+        ):
+            return None
+        shown = shown or not only_tests(join, dialect)
+    name = table.alias_or_name.lower()
+    where = query.args.get("where")
+    condition = where.this if where is not None else None
+    if shown and condition is not None:
+        conjuncts = (
+            list(condition.flatten()) if isinstance(condition, exp.And) else [condition]
+        )
+        kept = [c for c in conjuncts if not _may_read_another(c, query, name)]
+        condition = exp.and_(*kept) if kept else None
+    outputs: dict[str, exp.Expr | None] = {}
+    seen: set[str] = set()
+    starred = False
+    for projection in query.expressions:
+        value = projection.this if isinstance(projection, exp.Alias) else projection
+        if shown and any(
+            isinstance(node, exp.Columns) or not isinstance(node.parent, exp.Column)
+            for node in value.find_all(exp.Star, exp.Columns)
+            if node.find_ancestor(exp.Select) is query
+        ):
+            return None
+        # Every column it reads is the table's: a SEMI or ANTI join shows
+        # none of its own -- but ClickHouse's.
+        unread = shown and _may_read_another(value, query, name)
+        if not unread and any(
+            column.table.lower() not in ("", name)
+            for column in value.find_all(exp.Column)
+            if column.find_ancestor(exp.Select) is query
+        ):
+            return None
+        if isinstance(value, exp.Star) or (
+            isinstance(value, exp.Column) and isinstance(value.this, exp.Star)
+        ):
+            starred = True
+            continue
+        generator = next(value.find_all(*ROW_GENERATORS), None)
+        output = projection.alias_or_name.lower() if projection.alias else ""
+        if generator is not None and not output:
+            # Unnamed, its output is read under no name of the table's.
+            continue
+        output = output or projection.alias_or_name.lower()
+        if not output:
+            return None
+        if output in seen:
+            continue
+        seen.add(output)
+        if unread:
+            # After a star too: the table may have no column of its name.
+            outputs[output] = None
+            continue
+        if starred or (isinstance(value, exp.Column) and value.name.lower() == output):
+            continue
+        # A generator's output too stands for the generator: read under its
+        # name, a column of the table (UNNEST(x) AS item_id) would be a key.
+        outputs[output] = value
+    return table, condition, outputs, marked or _generates_rows(query)
+
+
+def _may_read_another(node: exp.Expr, query: exp.Select, name: str) -> bool:
+    """Whether a column *node* reads in *query* may be another relation's.
+
+    Qualified by another name or by none: beside a relation ClickHouse's
+    SEMI join shows (:func:`_filtered_table`), its columns too.
+    """
+    return any(
+        column.table.lower() != name
+        for column in node.find_all(exp.Column)
+        if column.find_ancestor(exp.Select) is query
+    )
+
+
+def _relation_names(
+    select: exp.Select, at: exp.Expr | None = None, dialect: str = ""
+) -> set[str]:
+    """The names *select*'s relations go by where *at* stands, lower-cased.
+
+    In a join's ``ON``, ``FROM`` and the joins up to that one; inside a
+    joined relation itself -- a LATERAL subquery or an UNNEST, which may
+    read the relations before it -- ``FROM`` and the joins before it, not
+    the relation being defined nor any after it; inside the ``FROM``
+    relation, none; anywhere else, all of them. A relation a SEMI or ANTI
+    join tests for is seen in that join's ``ON`` only: DuckDB reads
+    ``r.user_id`` in the ``WHERE`` after ``SEMI JOIN orders r`` as an
+    enclosing query's ``r`` -- ClickHouse as the join's (:func:`only_tests`).
+    With *at* None, every relation *select* declares.
+    """
+    joins = select.args.get("joins") or []
+    from_ = _arg(select, "from")
+    nodes = [from_.this] if from_ is not None else []
+    if at is None:
+        nodes += [join.this for join in joins]
+        return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
+    position = None
+    inside = None
+    child, parent = at, at.parent
+    while parent is not None and parent is not select:
+        if isinstance(parent, exp.Join):
+            index = next((i for i, j in enumerate(joins) if j is parent), None)
+            if index is not None and child is parent.args.get("on"):
+                position = index
+            elif index is not None and child is parent.this:
+                inside = index
+        elif parent is from_ and from_ is not None and child is from_.this:
+            return set()
+        child, parent = parent, parent.parent
+    if inside is not None:
+        last, position = inside - 1, inside
+    else:
+        last = len(joins) - 1 if position is None else position
+    for index, join in enumerate(joins[: last + 1]):
+        if only_tests(join, dialect) and (position is None or index < position):
+            continue
+        nodes.append(join.this)
+    return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
+
+
+def _call(relation: exp.Expr, name: str) -> None:
+    """Give *relation* the alias *name*, keeping a column alias list it has."""
+    alias = relation.args.get("alias")
+    if isinstance(alias, exp.TableAlias):
+        alias.set("this", exp.to_identifier(name))
+    else:
+        relation.set("alias", exp.TableAlias(this=exp.to_identifier(name)))
+
+
+def _free_alias(node: exp.Expr, target: str, dialect: str = "") -> None:
+    """Rename, in *node*, every subquery relation called *target*.
+
+    The relation's columns, once called *target* where the filter goes,
+    must not be read from a subquery's own relation of that name: ``(SELECT
+    MAX(i.id) FROM order_items i WHERE i.product_id = z.product_id)`` keeps
+    its ``i`` as ``i_1``, with every column it binds.
+    """
+    taken = {identifier.name.lower() for identifier in node.find_all(exp.Identifier)}
+    for scope in list(node.find_all(exp.Select)):
+        if target not in _relation_names(scope, dialect=dialect):
+            continue
+        number = 1
+        while f"{target}_{number}" in taken:
+            number += 1
+        fresh = f"{target}_{number}"
+        taken.add(fresh)
+        for column in list(scope.find_all(exp.Column)):
+            if column.table.lower() != target:
+                continue
+            owner = column.find_ancestor(exp.Select)
+            while owner is not None and target not in _relation_names(
+                owner, column, dialect
+            ):
+                owner = owner.find_ancestor(exp.Select)
+            if owner is scope:
+                column.set("table", exp.to_identifier(fresh))
+        from_ = _arg(scope, "from")
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in scope.args.get("joins") or []]
+        for relation in relations:
+            if (relation.alias_or_name or "").lower() == target:
+                _call(relation, fresh)
+
+
+def _requalified(
+    node: exp.Expr, inner: str, alias: str, dialect: str = ""
+) -> exp.Expr | None:
+    """A copy of *node* that reads the relation's table as *alias*, or None.
+
+    A column of *inner* is the table's wherever no SELECT between it and
+    *node* shows it a relation of that name (:func:`_relation_names`) -- a
+    subquery's correlated
+    ``o.user_id`` too, which, left as it was, would read whatever the reader
+    calls ``o``. Unqualified at the top it is the table's as well, a SEMI or
+    ANTI join showing no columns of its own; in a subquery, the subquery's.
+    None when the copy could not say the same: a column that reads another
+    relation of the body, or one a subquery would read from a relation of
+    its own called *alias*.
+    """
+    node = node.copy()
+    target = alias.lower()
+    _free_alias(node, target, dialect)
+    for column in list(node.find_all(exp.Column)):
+        scopes = []
+        scope = column.find_ancestor(exp.Select)
+        while scope is not None:
+            scopes.append(_relation_names(scope, column, dialect))
+            scope = scope.find_ancestor(exp.Select)
+        qualifier = column.table.lower()
+        if not qualifier:
+            if scopes:
+                continue
+        elif qualifier != inner:
+            if any(qualifier in names for names in scopes):
+                continue
+            return None
+        elif any(inner in names for names in scopes):
+            continue
+        if any(target in names for names in scopes):
+            return None
+        column.set("table", exp.to_identifier(alias))
+    return node
+
+
+def _write_in(
+    select: exp.Select, node: exp.Expr, dialect: str = ""
+) -> tuple[exp.Table, exp.Expr | None, bool] | None:
+    """*node*, a relation that only filters a table, as that table.
+
+    The table under the relation's name, and its filter over it -- none for
+    a relation that repeats the table's rows, which no filter makes one per
+    key. The
+    SELECT's references to an output that renames or computes are written
+    as what it stands for: ``x.amt`` as ``x.amount``, and a column list on
+    the relation names its outputs by position. A column list on the table
+    (``order_items AS t(real_id, amount)``) stays with it. None, and nothing
+    changed, when *node* does more than filter a table, or when its filter
+    or outputs cannot be read in the SELECT (:func:`_requalified`).
+    """
+    if not isinstance(node, exp.Subquery) or not node.alias:
+        return None
+    body = node.this
+    listed = node.args["alias"].columns
+    if listed:
+        # The relation's column list names its outputs by position.
+        body = body.copy()
+        try:
+            _rename_outputs(body, [column.name for column in listed])
+        except _Abandon:
+            return None
+    found = _filtered_table(body, dialect)
+    if found is None:
+        return None
+    table, condition, outputs, repeats = found
+    if repeats:
+        # Each of the table's rows comes several times: a filter fixing one
+        # per key would prove what is not so, and left out it narrows
+        # nothing the verdict needs.
+        condition = None
+    alias = node.alias
+    inner = table.alias_or_name.lower()
+    stands: dict[str, exp.Expr] = {}
+    for name, value in outputs.items():
+        if value is None:
+            if any(
+                column.table.lower() == alias.lower() and column.name.lower() == name
+                for column in select.find_all(exp.Column)
+            ):
+                # It reads what is no column of the table.
+                return None
+            continue
+        read = _requalified(value, inner, alias, dialect)
+        if read is None:
+            return None
+        stands[name] = read
+    filter_ = None
+    if condition is not None:
+        filter_ = _requalified(condition, inner, alias, dialect)
+        if filter_ is None:
+            return None
+    for column in list(select.find_all(exp.Column)):
+        if (
+            column.table.lower() == alias.lower()
+            and column.name.lower() in stands
+            and column.find_ancestor(exp.Select) is select
+        ):
+            value = stands[column.name.lower()].copy()
+            column.replace(value if isinstance(value, exp.Column) else exp.paren(value))
+    # The table's own column list, if it has one, still names its columns.
+    written = table.copy()
+    _call(written, alias)
+    return written, filter_, repeats
+
+
+def _mark_repeats(select: exp.Select, repeated: bool) -> None:
+    """Join *select* to an UNNEST of two rows, if a relation repeated rows.
+
+    Written in as its table, a relation that repeats the table's rows would
+    look like the table, and a key compared in the reader (``ON ... AND
+    i.item_id = 1``) like one row per key. Beside an UNNEST the SELECT
+    proves no table kept once; the relationships still judge the joins.
+    """
+    if not repeated or any(_is_mark(j) for j in select.args.get("joins") or []):
+        return
+    rows = exp.Unnest(
+        expressions=[
+            exp.Array(expressions=[exp.Literal.number(1), exp.Literal.number(2)])
+        ],
+        alias=exp.TableAlias(this=exp.to_identifier(REPEATS)),
+    )
+    select.append("joins", exp.Join(this=rows, kind="CROSS"))
+
+
+def marks_repeats(tree: exp.Expr) -> bool:
+    """Whether a rewrite marked a relation of *tree* as repeating rows."""
+    return any(node.alias_or_name == REPEATS for node in tree.find_all(exp.Unnest))
+
+
+def _repeats(node: exp.Expr, dialect: str = "") -> bool:
+    """Whether *node* is a relation of one table that repeats its rows.
+
+    sqlglot would write it in across an inner join, or from ``FROM``, and
+    drop an unused output that generates rows -- and with it the repeats.
+    """
+    if not isinstance(node, exp.Subquery):
+        return False
+    found = _filtered_table(node.this, dialect)
+    return found is not None and found[3]
+
+
+def _plain(join: exp.Join) -> bool:
+    """Whether *join* is an inner or cross join by its condition alone."""
+    return (
+        not join.side
+        and (join.kind or "").upper() in ("", "INNER", "CROSS")
+        and not join.args.get("method")
+    )
+
+
+def _copies_in_place(select: exp.Select, dialect: str = "") -> None:
+    """Write a relation that only filters one table in where it stands.
+
+    sqlglot writes a relation in from ``FROM`` alone, and not across an
+    outer join, and :func:`_derived_to_from` moves one to ``FROM`` only
+    across inner joins, whose order does not matter. An outer, ASOF, SEMI or
+    ANTI join means what it does by its place and its method, so a relation
+    joined that way stayed -- and the rows it repeats went unjudged. One
+    that only filters a table (:func:`_filtered_table`) is that table under
+    the relation's name: the table takes its place, in the same join, and
+    the filter goes to that join's ``ON``, which narrows the relation's side
+    alone as the relation did -- to ``WHERE`` for the side a RIGHT join
+    keeps. In ``FROM``, before such a join, it goes to ``WHERE``, or to the
+    first join's ``ON`` when that join may fill it with NULLs (RIGHT,
+    FULL). A join by USING or NATURAL stays as written, naming columns by
+    the relation's outputs. A relation that repeats its table's rows by an
+    output (:func:`_generates_rows`) is written in this way across any join,
+    an inner one too, without its filter, and the SELECT is marked as
+    repeating rows (:func:`_mark_repeats`).
+    """
+    joins = select.args.get("joins") or []
+    if any(
+        join.args.get("using") or join.args.get("method") == "NATURAL" for join in joins
+    ):
+        return
+    outer = not all(_plain(join) for join in joins)
+    repeated = False
+    for join in joins:
+        if _plain(join) and not _repeats(join.this, dialect):
+            continue
+        found = _write_in(select, join.this, dialect)
+        if found is None:
+            continue
+        written, filter_, repeats = found
+        repeated = repeated or repeats
+        join.set("this", written)
+        if filter_ is None:
+            continue
+        if (join.side or "").upper() == "RIGHT":
+            select.where(filter_, copy=False)
+        else:
+            on = join.args.get("on")
+            join.set("on", exp.and_(on, filter_) if on is not None else filter_)
+    from_ = _arg(select, "from")
+    found = (
+        _write_in(select, from_.this, dialect)
+        if from_ is not None and (outer or _repeats(from_.this, dialect))
+        else None
+    )
+    if found is None:
+        _mark_repeats(select, repeated)
+        return
+    written, filter_, repeats = found
+    _mark_repeats(select, repeated or repeats)
+    assert from_ is not None
+    from_.set("this", written)
+    if filter_ is None:
+        return
+    first = joins[0] if joins else None
+    if first is not None and (first.side or "").upper() in ("RIGHT", "FULL"):
+        on = first.args.get("on")
+        first.set("on", exp.and_(on, filter_) if on is not None else filter_)
+    else:
+        select.where(filter_, copy=False)
 
 
 def _derived_to_from(select: exp.Select) -> None:
@@ -371,12 +914,16 @@ def _derived_to_from(select: exp.Select) -> None:
     from_ = _arg(select, "from")
     if not joins or from_ is None:
         return
-    if isinstance(from_.this, exp.Subquery) and _keeps_rows(from_.this.this):
+    if isinstance(from_.this, exp.Subquery) and keeps_rows(from_.this.this):
         return
     if any(
         j.side
         or (j.kind or "").upper() not in ("", "INNER", "CROSS")
         or j.args.get("using")
+        # ASOF and POSITIONAL pair rows otherwise than by their conditions,
+        # and NATURAL by columns it does not name: rebuilt as plain joins,
+        # they would match rows the query does not.
+        or j.args.get("method")
         for j in joins
     ):
         return
@@ -384,7 +931,7 @@ def _derived_to_from(select: exp.Select) -> None:
         (
             i + 1
             for i, j in enumerate(joins)
-            if isinstance(j.this, exp.Subquery) and _keeps_rows(j.this.this)
+            if isinstance(j.this, exp.Subquery) and keeps_rows(j.this.this)
         ),
         None,
     )
