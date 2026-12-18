@@ -57,7 +57,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
 
-from .group_grain import ROW_GENERATORS
+from .group_grain import ROW_GENERATORS, only_tests
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +146,7 @@ def inlined(
             # Innermost first: a relation filtering one that repeats rows
             # then reads the repeats (_mark_repeats) and passes them on.
             for select in reversed(selects):
-                _copies_in_place(select)
+                _copies_in_place(select, dialect)
             for select in selects:
                 _derived_to_from(select)
             merged.append(merge_subqueries(variant))
@@ -466,20 +466,17 @@ def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
     )
 
 
-#: Joins that keep one side's rows once each and only test the other's.
-_TESTS = frozenset({"SEMI", "ANTI"})
-
-
 def _filtered_table(
-    query: exp.Expr,
+    query: exp.Expr, dialect: str = ""
 ) -> tuple[exp.Table, exp.Expr | None, dict[str, exp.Expr], bool] | None:
     """The table *query* reads and the filter it applies, if that is all it does.
 
     A SELECT of one table that keeps its rows (:func:`keeps_rows`), narrowed
     at most by ``WHERE`` and by SEMI and ANTI joins, which only test for rows
-    elsewhere -- they are left out, a filter being no fan-out. Its outputs
-    may rename the table's columns or compute from them. None for anything
-    else.
+    elsewhere -- they are left out, a filter being no fan-out -- where they
+    show none of the tested relation's columns (:func:`only_tests`): a
+    ClickHouse one may output them. Its outputs may rename the table's
+    columns or compute from them. None for anything else.
 
     Returns:
         The table, the filter, what each output that is not a column of its
@@ -504,7 +501,7 @@ def _filtered_table(
             marked = True
             continue
         if (
-            (join.kind or "").upper() not in _TESTS
+            not only_tests(join, dialect)
             or (join.side or "").upper() not in ("", "LEFT")
             or join.args.get("method")
         ):
@@ -549,7 +546,9 @@ def _filtered_table(
     return table, condition, outputs, marked or _generates_rows(query)
 
 
-def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
+def _relation_names(
+    select: exp.Select, at: exp.Expr | None = None, dialect: str = ""
+) -> set[str]:
     """The names *select*'s relations go by where *at* stands, lower-cased.
 
     In a join's ``ON``, ``FROM`` and the joins up to that one; inside a
@@ -559,8 +558,8 @@ def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
     relation, none; anywhere else, all of them. A relation a SEMI or ANTI
     join tests for is seen in that join's ``ON`` only: DuckDB reads
     ``r.user_id`` in the ``WHERE`` after ``SEMI JOIN orders r`` as an
-    enclosing query's ``r``. With *at* None, every relation *select*
-    declares.
+    enclosing query's ``r`` -- ClickHouse as the join's (:func:`only_tests`).
+    With *at* None, every relation *select* declares.
     """
     joins = select.args.get("joins") or []
     from_ = _arg(select, "from")
@@ -586,8 +585,7 @@ def _relation_names(select: exp.Select, at: exp.Expr | None = None) -> set[str]:
     else:
         last = len(joins) - 1 if position is None else position
     for index, join in enumerate(joins[: last + 1]):
-        tested = (join.kind or "").upper() in _TESTS
-        if tested and (position is None or index < position):
+        if only_tests(join, dialect) and (position is None or index < position):
             continue
         nodes.append(join.this)
     return {node.alias_or_name.lower() for node in nodes if node.alias_or_name}
@@ -602,7 +600,7 @@ def _call(relation: exp.Expr, name: str) -> None:
         relation.set("alias", exp.TableAlias(this=exp.to_identifier(name)))
 
 
-def _free_alias(node: exp.Expr, target: str) -> None:
+def _free_alias(node: exp.Expr, target: str, dialect: str = "") -> None:
     """Rename, in *node*, every subquery relation called *target*.
 
     The relation's columns, once called *target* where the filter goes,
@@ -612,7 +610,7 @@ def _free_alias(node: exp.Expr, target: str) -> None:
     """
     taken = {identifier.name.lower() for identifier in node.find_all(exp.Identifier)}
     for scope in list(node.find_all(exp.Select)):
-        if target not in _relation_names(scope):
+        if target not in _relation_names(scope, dialect=dialect):
             continue
         number = 1
         while f"{target}_{number}" in taken:
@@ -623,7 +621,9 @@ def _free_alias(node: exp.Expr, target: str) -> None:
             if column.table.lower() != target:
                 continue
             owner = column.find_ancestor(exp.Select)
-            while owner is not None and target not in _relation_names(owner, column):
+            while owner is not None and target not in _relation_names(
+                owner, column, dialect
+            ):
                 owner = owner.find_ancestor(exp.Select)
             if owner is scope:
                 column.set("table", exp.to_identifier(fresh))
@@ -635,7 +635,9 @@ def _free_alias(node: exp.Expr, target: str) -> None:
                 _call(relation, fresh)
 
 
-def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
+def _requalified(
+    node: exp.Expr, inner: str, alias: str, dialect: str = ""
+) -> exp.Expr | None:
     """A copy of *node* that reads the relation's table as *alias*, or None.
 
     A column of *inner* is the table's wherever no SELECT between it and
@@ -650,12 +652,12 @@ def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
     """
     node = node.copy()
     target = alias.lower()
-    _free_alias(node, target)
+    _free_alias(node, target, dialect)
     for column in list(node.find_all(exp.Column)):
         scopes = []
         scope = column.find_ancestor(exp.Select)
         while scope is not None:
-            scopes.append(_relation_names(scope, column))
+            scopes.append(_relation_names(scope, column, dialect))
             scope = scope.find_ancestor(exp.Select)
         qualifier = column.table.lower()
         if not qualifier:
@@ -674,7 +676,7 @@ def _requalified(node: exp.Expr, inner: str, alias: str) -> exp.Expr | None:
 
 
 def _write_in(
-    select: exp.Select, node: exp.Expr
+    select: exp.Select, node: exp.Expr, dialect: str = ""
 ) -> tuple[exp.Table, exp.Expr | None, bool] | None:
     """*node*, a relation that only filters a table, as that table.
 
@@ -699,7 +701,7 @@ def _write_in(
             _rename_outputs(body, [column.name for column in listed])
         except _Abandon:
             return None
-    found = _filtered_table(body)
+    found = _filtered_table(body, dialect)
     if found is None:
         return None
     table, condition, outputs, repeats = found
@@ -712,13 +714,13 @@ def _write_in(
     inner = table.alias_or_name.lower()
     stands: dict[str, exp.Expr] = {}
     for name, value in outputs.items():
-        read = _requalified(value, inner, alias)
+        read = _requalified(value, inner, alias, dialect)
         if read is None:
             return None
         stands[name] = read
     filter_ = None
     if condition is not None:
-        filter_ = _requalified(condition, inner, alias)
+        filter_ = _requalified(condition, inner, alias, dialect)
         if filter_ is None:
             return None
     for column in list(select.find_all(exp.Column)):
@@ -759,7 +761,7 @@ def marks_repeats(tree: exp.Expr) -> bool:
     return any(node.alias_or_name == REPEATS for node in tree.find_all(exp.Unnest))
 
 
-def _repeats(node: exp.Expr) -> bool:
+def _repeats(node: exp.Expr, dialect: str = "") -> bool:
     """Whether *node* is a relation of one table that repeats its rows.
 
     sqlglot would write it in across an inner join, or from ``FROM``, and
@@ -767,7 +769,7 @@ def _repeats(node: exp.Expr) -> bool:
     """
     if not isinstance(node, exp.Subquery):
         return False
-    found = _filtered_table(node.this)
+    found = _filtered_table(node.this, dialect)
     return found is not None and found[3]
 
 
@@ -780,7 +782,7 @@ def _plain(join: exp.Join) -> bool:
     )
 
 
-def _copies_in_place(select: exp.Select) -> None:
+def _copies_in_place(select: exp.Select, dialect: str = "") -> None:
     """Write a relation that only filters one table in where it stands.
 
     sqlglot writes a relation in from ``FROM`` alone, and not across an
@@ -808,9 +810,9 @@ def _copies_in_place(select: exp.Select) -> None:
     outer = not all(_plain(join) for join in joins)
     repeated = False
     for join in joins:
-        if _plain(join) and not _repeats(join.this):
+        if _plain(join) and not _repeats(join.this, dialect):
             continue
-        found = _write_in(select, join.this)
+        found = _write_in(select, join.this, dialect)
         if found is None:
             continue
         written, filter_, repeats = found
@@ -825,8 +827,8 @@ def _copies_in_place(select: exp.Select) -> None:
             join.set("on", exp.and_(on, filter_) if on is not None else filter_)
     from_ = _arg(select, "from")
     found = (
-        _write_in(select, from_.this)
-        if from_ is not None and (outer or _repeats(from_.this))
+        _write_in(select, from_.this, dialect)
+        if from_ is not None and (outer or _repeats(from_.this, dialect))
         else None
     )
     if found is None:

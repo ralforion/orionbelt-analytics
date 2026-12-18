@@ -630,3 +630,20 @@ def test_names_keep_reading_what_they_read_once_written_in(
     )
     (merged,) = inlined(parsed, "duckdb")
     assert written in merged.sql("duckdb")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "written"), [("duckdb", True), ("clickhouse", False)]
+)
+def test_a_semi_join_narrows_a_relation_only_where_it_shows_nothing(
+    dialect: str, written: bool
+) -> None:
+    """ClickHouse's SEMI join shows the shipments: qty may be one of theirs."""
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN (SELECT r.order_id, qty "
+        "FROM order_items r SEMI JOIN shipments s ON s.order_id = r.order_id) i "
+        "ON i.order_id = o.id",
+        dialect=dialect,
+    )
+    (merged,) = inlined(parsed, dialect)
+    assert ("LEFT JOIN order_items AS i" in merged.sql(dialect)) is written

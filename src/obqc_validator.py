@@ -35,7 +35,14 @@ from .fan_trap_examples import (
     semi_join,
     union_all_legs,
 )
-from .group_grain import Keyed, kept_once, one_row_per_group, output_at
+from .group_grain import (
+    Keyed,
+    folded,
+    kept_once,
+    one_row_per_group,
+    only_tests,
+    output_at,
+)
 from .name_suggestions import (
     LIMIT,
     Match,
@@ -371,6 +378,12 @@ _PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL
 #: most: ASOF with the nearest match, POSITIONAL with the row in the same
 #: place. NATURAL is an ordinary join on the columns of the same name.
 _BOUNDED_METHODS = frozenset({"ASOF", "POSITIONAL"})
+
+#: Dialects that read an unqualified name two relations have from the
+#: ``FROM`` relation rather than refuse it: ClickHouse does with one join
+#: (``single_join_prefer_left_table``), so ``SUM(total)`` over ``orders o
+#: JOIN order_items i`` sums ``o.total``, and refuses it with more.
+_FROM_FIRST = frozenset({"clickhouse"})
 
 
 def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
@@ -1742,7 +1755,9 @@ class OBQCValidator:
             # form the rules consume is resolved.
             scoped_ref = col_ref
             if column.table:
-                source = self._resolve_qualifier_table(owner, column.table, column)
+                source = self._resolve_qualifier_table(
+                    owner, column.table, column, sqlglot_dialect
+                )
                 if self._is_cte_reference(source, cte_refs):
                     # The qualifier names a CTE here, so its columns come from
                     # that CTE's select list and the ontology cannot judge
@@ -1771,7 +1786,9 @@ class OBQCValidator:
             # quantity FROM users WHERE id IN (SELECT order_id FROM
             # order_items)" found quantity in order_items and reported nothing.
             scope = (
-                self._scope_tables(owner, scope_cache, cte_refs, column)
+                self._scope_tables(
+                    owner, scope_cache, cte_refs, column, sqlglot_dialect
+                )
                 if owner
                 else ()
             )
@@ -2145,6 +2162,7 @@ class OBQCValidator:
         cache: dict[Any, tuple[tuple[tuple[str, bool], ...], ...]],
         cte_refs: set[int],
         at: exp.Expr | None = None,
+        dialect: str = "",
     ) -> tuple[tuple[tuple[str, bool], ...], ...]:
         """Tables a name in *select* may resolve against, innermost level first.
 
@@ -2163,12 +2181,13 @@ class OBQCValidator:
             at: Where the column stands: only the relations it can read count
                 (:meth:`_hidden_relations`) -- not a table joined later, nor
                 one a SEMI join before it only tested for.
+            dialect: The sqlglot dialect.
 
         Returns:
             One tuple per scope level, innermost first, each holding
             ``(table name, is a CTE reference)`` pairs.
         """
-        hidden = self._hidden_relations(select, at)
+        hidden = self._hidden_relations(select, at, dialect)
         key = (id(select), frozenset(id(relation) for relation in hidden))
         cached = cache.get(key)
         if cached is not None:
@@ -2191,7 +2210,7 @@ class OBQCValidator:
         # It does see what encloses that query (_enclosing_select).
         parent = self._enclosing_select(select)
         outer = (
-            self._scope_tables(parent, cache, cte_refs, select)
+            self._scope_tables(parent, cache, cte_refs, select, dialect)
             if parent is not None
             else ()
         )
@@ -2364,6 +2383,18 @@ class OBQCValidator:
         # the wrong table -- silently dropping a fan-trap warning.
         for scope_index, select in enumerate(parsed.find_all(exp.Select)):
             alias_map = self._build_alias_map(select)
+            # What its outputs, WHERE and GROUP BY read by: not a relation
+            # a SEMI or ANTI join only tests for (only_tests), whose alias
+            # a later join may even take again.
+            read_map = self._build_alias_map(
+                select,
+                [
+                    join.this
+                    for join in select.args.get("joins") or []
+                    if only_tests(join, dialect)
+                ],
+            )
+            first = self._first_read(select, cte_refs, dialect)
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2375,7 +2406,7 @@ class OBQCValidator:
             scope_sensitive = bool(self._duplication_sensitive_aggregates(select))
             # Tables whose columns this SELECT adds up. A join can only report
             # a wrong number if it multiplies rows a measure is taken from.
-            measure_tables = self._measure_tables(select, alias_map)
+            measure_tables = self._measure_tables(select, read_map, first)
             if scope_sensitive:
                 # The tables whose rows this SELECT may repeat: not a CTE,
                 # whatever its name, nor one joined so that its rows stay
@@ -2411,13 +2442,13 @@ class OBQCValidator:
 
             # Tables a constant-valued conditional aggregate counts by. Judged
             # separately: those are ambiguous rather than provably wrong.
-            counted_tables = self._counted_tables(select, alias_map)
+            counted_tables = self._counted_tables(select, read_map, first)
             # The FROM table an unconditional COUNT(*) of this SELECT counts.
             row_counted = self._row_counted_table(select, cte_refs)
             # Tables whose values a SUM or AVG adds up DISTINCT: no repeat of a
             # row changes those, but equal values of two rows count once.
             distinct_tables = (
-                self._distinct_measure_tables(select, alias_map, cte_refs, dialect)
+                self._distinct_measure_tables(select, read_map, cte_refs, dialect)
                 if scope_aggregates and select.args.get("joins")
                 else set()
             )
@@ -2431,14 +2462,24 @@ class OBQCValidator:
             # What a fan-trap sketch needs to know of the grouping: whether
             # there is one, and which tables its keys come from.
             grouped = select.args.get("group") is not None
-            group_tables = self._group_tables(select, alias_map) if grouped else set()
-            outer_tables = self._outer_tables(select, alias_map, group_tables)
+            group_tables = self._group_tables(select, read_map) if grouped else set()
+            outer_tables = self._outer_tables(select, read_map, group_tables)
+            # What each USING or NATURAL join compares.
+            shared = (
+                folded(select, partial(self._known_columns, cte_refs=cte_refs), dialect)
+                if any(
+                    join.args.get("using")
+                    or (join.args.get("method") or "").upper() == "NATURAL"
+                    for join in select.args.get("joins") or []
+                )
+                else {}
+            )
 
             for position, join in enumerate(select.args.get("joins") or []):
                 # An unqualified column is read among the relations its
                 # condition can see (_visible_references).
-                visible = self._visible_references(select, position, cte_refs)
-                owner = partial(self._sole_owner, references=visible)
+                visible = self._visible_references(select, position, cte_refs, dialect)
+                owner = partial(self._sole_owner, references=visible, dialect=dialect)
                 # The names its condition reads by: those it sees first.
                 seen_as = {**alias_map, **{n: t for n, t in visible.items() if t}}
                 join_info: dict[str, Any] = {
@@ -2532,7 +2573,7 @@ class OBQCValidator:
                     join_info["on_condition"] = on_clause.sql()
                     join_info["on_node"] = on_clause
                     join_info["on_tables"] = self._condition_tables(
-                        on_clause, alias_map
+                        on_clause, alias_map, select, owner, visible
                     )
                     join_info["cte_anchors"] = self._relation_named_tables(
                         on_clause, alias_map, visible
@@ -2547,7 +2588,9 @@ class OBQCValidator:
                     join.args.get("using")
                     or (join.args.get("method") or "").upper() == "NATURAL"
                 ):
-                    self._read_named_columns(join, join_info, visible)
+                    self._read_named_columns(
+                        join, join_info, visible, shared.get(position, {})
+                    )
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
                     # Reading anchors only from ON let the identical query
@@ -2555,17 +2598,21 @@ class OBQCValidator:
                     # "FROM orders o, order_items i WHERE i.order_id = o.id"
                     # inflates SUM(o.total) exactly as the JOIN ... ON spelling
                     # does, and returned fan_trap_risk=False.
-                    join_info["on_tables"] = self._where_anchors(
-                        select, join.this, alias_map
-                    )
                     where = select.args.get("where")
                     if where is not None:
                         # WHERE sees every relation of the SELECT.
-                        visible = self._visible_references(select, None, cte_refs)
+                        visible = self._visible_references(
+                            select, None, cte_refs, dialect
+                        )
+                        owner = partial(
+                            self._sole_owner, references=visible, dialect=dialect
+                        )
+                        join_info["on_tables"] = self._where_anchors(
+                            select, join.this, alias_map, owner, visible
+                        )
                         join_info["cte_anchors"] = self._relation_named_tables(
                             where, alias_map, visible
                         )
-                        owner = partial(self._sole_owner, references=visible)
                         seen_as = {
                             **alias_map,
                             **{n: t for n, t in visible.items() if t},
@@ -2586,77 +2633,75 @@ class OBQCValidator:
         join: exp.Join,
         join_info: dict[str, Any],
         visible: dict[str, str | None],
+        compared: dict[str, list[str]],
     ) -> None:
         """What a join by USING or NATURAL compares, as an ON would state it.
 
         ``JOIN order_items i USING (order_id)`` compares each column it names
         with the column of that name of the one table before it that has one
-        -- the table SQL reads it from; NATURAL names every column the joined
-        table shares with them. Recorded as the ON's tables, compared pairs
-        and column equalities, so the fan-trap rules judge the join like
-        its ON spelling. A column no table before it has, or several do, or
-        a joined CTE, states nothing.
+        -- or, folded into one by an earlier USING, the table it is read
+        from; NATURAL names every column the joined table shares with them
+        (:func:`src.group_grain.folded`). Recorded as the ON's tables,
+        compared pairs and column equalities, so the fan-trap rules judge
+        the join like its ON spelling. A column no table before it has, or
+        several do, or a joined CTE, states nothing.
 
         Args:
             join: The join.
             join_info: Its record, completed in place.
             visible: The names and aliases its condition can read
                 (:meth:`_visible_references`).
+            compared: Each column it compares -> the names or aliases of the
+                relations whose column it is compared with.
         """
-        if self._schema_cache is None:
-            return
         node = join.this
         if not isinstance(node, exp.Table) or join_info.get("table_is_cte"):
             return
-        joined_key = (node.alias or node.name).lower()
-        joined = visible.get(joined_key)
-        joined_schema = self._schema_cache.tables.get((joined or "").lower())
-        if joined is None or joined_schema is None:
+        joined = visible.get((node.alias or node.name).lower())
+        if joined is None:
             return
-        before = {k: t for k, t in visible.items() if k != joined_key}
-        using = join.args.get("using") or []
-        if using:
-            names = [
-                (item.name if isinstance(item, (exp.Identifier, exp.Column)) else "")
-                for item in using
-            ]
-        else:
-            names = [
-                column
-                for column in joined_schema.columns
-                if any(
-                    (schema := self._schema_cache.tables.get(table.lower())) is not None
-                    and column in schema.columns
-                    for table in before.values()
-                    if table is not None
-                )
-            ]
         tables: list[str] = []
         comparisons = set()
-        for name in names:
-            owner = self._sole_owner(name, before) if name else None
-            table = before.get(owner) if owner else None
-            if table is None or name.lower() not in joined_schema.columns:
-                continue
-            if table not in tables:
-                tables.append(table)
-            comparisons.add(
-                frozenset(
-                    {(table.lower(), name.lower()), (joined.lower(), name.lower())}
+        for name, readers in compared.items():
+            for reader in readers:
+                table = visible.get(reader)
+                if table is None:
+                    continue
+                if table not in tables:
+                    tables.append(table)
+                comparisons.add(
+                    frozenset({(table.lower(), name), (joined.lower(), name)})
                 )
-            )
         if not comparisons:
             return
-        join_info["named_columns"] = [n for n in names if n]
+        join_info["named_columns"] = list(compared)
         join_info["on_tables"] = [*tables, joined]
         join_info["on_comparisons"] = frozenset(comparisons)
         join_info["compared_tables"] = [(table, joined) for table in tables]
+
+    def _known_columns(
+        self, node: exp.Expr, cte_refs: set[int]
+    ) -> frozenset[str] | None:
+        """The lower-cased columns of *node*, a relation; None if not known.
+
+        Known for a table of the schema, not for a CTE named like one.
+        """
+        if (
+            self._schema_cache is None
+            or not isinstance(node, exp.Table)
+            or not node.name
+            or self._is_cte_reference(node, cte_refs)
+        ):
+            return None
+        schema = self._schema_cache.tables.get(node.name.lower())
+        return frozenset(schema.columns) if schema is not None else None
 
     def _visible_references(
         self,
         select: exp.Select,
         position: int | None,
         cte_refs: set[int],
+        dialect: str = "",
     ) -> dict[str, str | None]:
         """The names and aliases a join's ON condition can read, resolved.
 
@@ -2665,9 +2710,9 @@ class OBQCValidator:
         order_id = id JOIN users u ...`` the ``id`` is the order's, since
         users is joined later. A SEMI or ANTI join before it only tests for
         its table, whose columns are not read after it -- and whose alias
-        may be taken again (``SEMI JOIN users x ... JOIN order_items x``).
-        With *position* None, what ``WHERE`` reads: every relation but
-        those. Each name reads a table of the schema, or None for a CTE or
+        may be taken again (``SEMI JOIN users x ... JOIN order_items x``) --
+        but in ClickHouse (:func:`only_tests`). With *position* None, what
+        ``WHERE`` and the outputs read: every relation but those. Each name reads a table of the schema, or None for a CTE or
         derived table -- rows the query makes, named like a table or not.
         Two readings of one name among them give neither.
 
@@ -2675,14 +2720,14 @@ class OBQCValidator:
             select: The SELECT owning the joins.
             position: The join's index among them, or None for WHERE.
             cte_refs: The ids :meth:`_extract_ctes` collected for this query.
+            dialect: The sqlglot dialect.
         """
         joins = select.args.get("joins") or []
         from_ = select.args.get("from_") or select.args.get("from")
         nodes = [from_.this] if from_ is not None else []
         last = len(joins) - 1 if position is None else position
         for index, join in enumerate(joins[: last + 1]):
-            tested = (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
-            if tested and (position is None or index < position):
+            if only_tests(join, dialect) and (position is None or index < position):
                 continue
             nodes.append(join.this)
         visible: dict[str, str | None] = {}
@@ -2700,20 +2745,25 @@ class OBQCValidator:
             visible[name] = read if visible.get(name, read) == read else None
         return visible
 
-    def _sole_owner(self, column: str, references: dict[str, str | None]) -> str | None:
+    def _sole_owner(
+        self, column: str, references: dict[str, str | None], dialect: str = ""
+    ) -> str | None:
         """The name or alias an unqualified *column* is read through.
 
         SQL reads ``order_id`` in ``JOIN order_items i ON order_id = o.id``
         as the column of the one table in scope that has it, and refuses the
         query if two have. The one table of the schema in scope declaring
-        it, then; None when none or several do. A CTE's or derived table's
-        columns are not known here: one holding the column too makes the
-        query ambiguous, so it fails before any count is wrong.
+        it, then; None when none or several do -- but in ClickHouse, which
+        reads a name of two from the ``FROM`` relation (:data:`_FROM_FIRST`).
+        A CTE's or derived table's columns are not known here: one holding
+        the column too makes the query ambiguous, so it fails before any
+        count is wrong.
 
         Args:
             column: The column's name.
             references: The SELECT's names and aliases, resolved
-                (:meth:`_visible_references`).
+                (:meth:`_visible_references`), the ``FROM`` relation's first.
+            dialect: The sqlglot dialect.
         """
         if self._schema_cache is None:
             return None
@@ -2725,6 +2775,8 @@ class OBQCValidator:
             and (schema := self._schema_cache.tables.get(table.lower())) is not None
             and key in schema.columns
         ]
+        if len(owners) > 1 and dialect in _FROM_FIRST:
+            return owners[0] if owners[0] == next(iter(references)) else None
         return owners[0] if len(owners) == 1 else None
 
     @staticmethod
@@ -3037,12 +3089,29 @@ class OBQCValidator:
         return frozenset(comparisons)
 
     @staticmethod
-    def _condition_tables(condition: exp.Expr, alias_map: dict[str, str]) -> list[str]:
+    def _condition_tables(
+        condition: exp.Expr,
+        alias_map: dict[str, str],
+        select: exp.Select | None = None,
+        owner: Callable[[str], str | None] | None = None,
+        references: dict[str, str | None] | None = None,
+    ) -> list[str]:
         """Real table names a join condition refers to.
+
+        An unqualified column names the table SQL reads it from: ``o.id =
+        order_id`` after ``FROM order_items i`` ties the join to the lines,
+        as ``i.order_id`` does -- read as no table's, it let the orders
+        each line repeats go unjudged.
 
         Args:
             condition: An ON clause, or a WHERE predicate acting as one.
             alias_map: The owning scope's alias -> table name map.
+            select: The SELECT owning it; a column of a subquery in it is
+                the subquery's.
+            owner: The name or alias an unqualified column is read through
+                (:meth:`_sole_owner`); without it such a column names none.
+            references: What each such name or alias reads
+                (:meth:`_visible_references`).
 
         Returns:
             Distinct table names, in the order the condition names them.
@@ -3050,16 +3119,33 @@ class OBQCValidator:
         tables: list[str] = []
         for column in condition.find_all(exp.Column):
             if not column.table:
-                continue
-            # Columns are qualified by alias far more often than by table
-            # name, so resolve through the alias map.
-            resolved = alias_map.get(column.table.lower(), column.table)
+                if (
+                    owner is None
+                    or references is None
+                    or column.find_ancestor(exp.Select) is not select
+                    or isinstance(column.this, exp.Star)
+                ):
+                    continue
+                name = owner(column.name)
+                found = references.get(name) if name else None
+                if found is None:
+                    continue
+                resolved = found
+            else:
+                # Columns are qualified by alias far more often than by table
+                # name, so resolve through the alias map.
+                resolved = alias_map.get(column.table.lower(), column.table)
             if resolved not in tables:
                 tables.append(resolved)
         return tables
 
     def _where_anchors(
-        self, select: exp.Select, joined: exp.Expr, alias_map: dict[str, str]
+        self,
+        select: exp.Select,
+        joined: exp.Expr,
+        alias_map: dict[str, str],
+        owner: Callable[[str], str | None] | None = None,
+        references: dict[str, str | None] | None = None,
     ) -> list[str]:
         """Tables that *joined* is tied to by an equality in this SELECT's WHERE.
 
@@ -3069,6 +3155,9 @@ class OBQCValidator:
             select: The SELECT owning the join and the WHERE.
             joined: The table introduced by the comma join.
             alias_map: The scope's alias -> table name map.
+            owner: The name or alias an unqualified column is read through
+                (:meth:`_sole_owner`).
+            references: What each such name or alias reads.
 
         Returns:
             Table names the join attaches to, including the joined table
@@ -3092,10 +3181,15 @@ class OBQCValidator:
             left, right = eq.this.unnest(), eq.expression.unnest()
             if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
                 continue
-            qualifiers = {side.table.lower() for side in (left, right) if side.table}
+            qualifiers = {
+                (side.table.lower() if side.table else (owner and owner(side.name)))
+                for side in (left, right)
+            } - {None, ""}
             if key not in qualifiers or len(qualifiers) < 2:
                 continue
-            for name in self._condition_tables(eq, alias_map):
+            for name in self._condition_tables(
+                eq, alias_map, select, owner, references
+            ):
                 if name not in anchors:
                     anchors.append(name)
 
@@ -3191,7 +3285,10 @@ class OBQCValidator:
         return columns
 
     def _counted_tables(
-        self, select: exp.Select, alias_map: dict[str, str]
+        self,
+        select: exp.Select,
+        alias_map: dict[str, str],
+        first: str | None = None,
     ) -> set[str]:
         """Tables a constant-valued conditional aggregate counts rows by.
 
@@ -3214,7 +3311,9 @@ class OBQCValidator:
 
         Args:
             select: The SELECT to inspect.
-            alias_map: This scope's alias -> table name map.
+            alias_map: The alias -> table name map of what its outputs read.
+            first: The table a name several declare is read from, if any
+                (:meth:`_first_read`).
 
         Returns:
             Lower-cased table names such counts are conditioned on.
@@ -3236,7 +3335,7 @@ class OBQCValidator:
                 # only when a single table in scope declares the name. Reading
                 # qualified names alone missed the same risky query written
                 # without the prefix.
-                owners = self._tables_declaring(column.name, alias_map)
+                owners = self._tables_declaring(column.name, alias_map, first)
                 if len(owners) == 1:
                     condition_tables.add(owners[0])
 
@@ -3246,7 +3345,10 @@ class OBQCValidator:
         return counted
 
     def _measure_tables(
-        self, select: exp.Select, alias_map: dict[str, str]
+        self,
+        select: exp.Select,
+        alias_map: dict[str, str],
+        first: str | None = None,
     ) -> set[str]:
         """Tables whose columns this SELECT aggregates in a duplication-sensitive way.
 
@@ -3270,7 +3372,9 @@ class OBQCValidator:
 
         Args:
             select: The SELECT to inspect.
-            alias_map: This scope's alias -> table name map.
+            alias_map: The alias -> table name map of what its outputs read.
+            first: The table a name several declare is read from, if any
+                (:meth:`_first_read`).
 
         Returns:
             Lower-cased table names whose columns are summed or averaged.
@@ -3289,7 +3393,7 @@ class OBQCValidator:
                 # scope declares the name. Spreading an ambiguous name over
                 # every candidate would blame tables the measure may not come
                 # from, and a fan-trap finding blocks the query.
-                owners = self._tables_declaring(column.name, alias_map)
+                owners = self._tables_declaring(column.name, alias_map, first)
                 if len(owners) == 1:
                     tables.add(owners[0])
 
@@ -3315,7 +3419,7 @@ class OBQCValidator:
 
         Args:
             select: The SELECT to inspect.
-            alias_map: This scope's alias -> table name map.
+            alias_map: The alias -> table name map of what its outputs read.
             cte_refs: ids of the table references that name a CTE.
             dialect: The sqlglot dialect.
 
@@ -3325,6 +3429,7 @@ class OBQCValidator:
         if self._schema_cache is None:
             return set()
         tables = self._schema_cache.tables
+        first = self._first_read(select, cte_refs, dialect)
         found: set[str] = set()
         for agg in self._own_aggregates(select):
             if not (
@@ -3338,7 +3443,7 @@ class OBQCValidator:
                     resolved = alias_map.get(column.table.lower())
                     owners = [resolved.lower()] if resolved else []
                 else:
-                    owners = self._tables_declaring(column.name, alias_map)
+                    owners = self._tables_declaring(column.name, alias_map, first)
                 if len(owners) != 1:
                     continue
                 table = tables.get(owners[0])
@@ -3515,12 +3620,16 @@ class OBQCValidator:
             tables.add(owners[0])
         return tables
 
-    def _tables_declaring(self, column: str, alias_map: dict[str, str]) -> list[str]:
+    def _tables_declaring(
+        self, column: str, alias_map: dict[str, str], first: str | None = None
+    ) -> list[str]:
         """In-scope tables that declare *column*, lower-cased.
 
         Args:
             column: Unqualified column name.
             alias_map: This scope's alias -> table name map.
+            first: The table a name several declare is read from, if the
+                dialect reads it from one (:meth:`_first_read`).
 
         Returns:
             Distinct lower-cased table names owning the column.
@@ -3534,7 +3643,28 @@ class OBQCValidator:
             schema = self._schema_cache.tables.get(table.lower())
             if schema and key in schema.columns:
                 owners.add(table.lower())
+        if len(owners) > 1 and first in owners:
+            return [first]
         return sorted(owners)
+
+    def _first_read(
+        self, select: exp.Select, cte_refs: set[int], dialect: str
+    ) -> str | None:
+        """The table *select* reads a name of two tables from, lower-cased.
+
+        Its ``FROM`` table, in a dialect that reads the name from there
+        (:data:`_FROM_FIRST`); None elsewhere, where such a name is refused.
+        """
+        from_ = select.args.get("from_") or select.args.get("from")
+        node = from_.this if from_ is not None else None
+        if (
+            dialect in _FROM_FIRST
+            and isinstance(node, exp.Table)
+            and node.name
+            and not self._is_cte_reference(node, cte_refs)
+        ):
+            return node.name.lower()
+        return None
 
     def _resolve_qualifier(
         self, select: exp.Select | None, qualifier: str, at: exp.Expr | None = None
@@ -3563,7 +3693,9 @@ class OBQCValidator:
         return source.name if source is not None and source.name else None
 
     @staticmethod
-    def _hidden_relations(select: exp.Select, at: exp.Expr | None) -> list[exp.Expr]:
+    def _hidden_relations(
+        select: exp.Select, at: exp.Expr | None, dialect: str = ""
+    ) -> list[exp.Expr]:
         """The relations of *select* a name standing at *at* cannot read.
 
         In a join's ``ON``, the joins after it; inside a joined relation itself
@@ -3571,8 +3703,9 @@ class OBQCValidator:
         inside the ``FROM`` relation, every join. A relation a SEMI or ANTI join
         tests for is read in that join's ``ON`` only: DuckDB lets a later join
         take its alias again (``SEMI JOIN users x ... JOIN order_items x``) and
-        reads a name in ``WHERE`` past it. Nothing, with *at* None or outside
-        *select*'s clauses.
+        reads a name in ``WHERE`` past it -- ClickHouse reads it everywhere
+        (:func:`only_tests`). Nothing, with *at* None or outside *select*'s
+        clauses.
         """
         if at is None:
             return []
@@ -3599,7 +3732,7 @@ class OBQCValidator:
             last = len(joins) - 1 if position is None else position
         hidden = []
         for index, join in enumerate(joins):
-            tested = (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+            tested = only_tests(join, dialect)
             if index > last or (tested and (position is None or index < position)):
                 hidden.append(join.this)
         return hidden
@@ -3615,7 +3748,11 @@ class OBQCValidator:
         return False
 
     def _resolve_qualifier_table(
-        self, select: exp.Select | None, qualifier: str, at: exp.Expr | None = None
+        self,
+        select: exp.Select | None,
+        qualifier: str,
+        at: exp.Expr | None = None,
+        dialect: str = "",
     ) -> exp.Table | None:
         """The table node a column's qualifier names.
 
@@ -3629,6 +3766,7 @@ class OBQCValidator:
             qualifier: The alias or table name written before the dot.
             at: Where the reference stands, so that only the relations it can
                 read answer (:meth:`_hidden_relations`).
+            dialect: The sqlglot dialect.
 
         Returns:
             The table node, or None when the qualifier names something else
@@ -3638,7 +3776,7 @@ class OBQCValidator:
         node = select
         here = at
         while node is not None:
-            hidden = self._hidden_relations(node, here)
+            hidden = self._hidden_relations(node, here, dialect)
             for table in node.find_all(exp.Table):
                 if not table.name or table.find_ancestor(exp.Select) is not node:
                     continue
@@ -3650,7 +3788,9 @@ class OBQCValidator:
             node = self._enclosing_select(node)
         return None
 
-    def _build_alias_map(self, select: exp.Expr) -> dict[str, str]:
+    def _build_alias_map(
+        self, select: exp.Expr, hidden: list[exp.Expr] | None = None
+    ) -> dict[str, str]:
         """Map one SELECT's table aliases (and bare names) to real table names.
 
         Tables belonging to a nested subquery are excluded: their aliases live
@@ -3659,6 +3799,9 @@ class OBQCValidator:
 
         Args:
             select: The SELECT whose scope to map.
+            hidden: Relations of it to leave out: those a SEMI or ANTI join
+                only tests for, which its outputs and ``WHERE`` cannot read
+                (:func:`only_tests`).
 
         Returns:
             Lower-cased alias -> table name. Bare names map to themselves so
@@ -3669,6 +3812,8 @@ class OBQCValidator:
             if not table.name:
                 continue
             if table.find_ancestor(exp.Select) is not select:
+                continue
+            if hidden and self._within(table, hidden):
                 continue
             alias_map[table.name.lower()] = table.name
             if table.alias:

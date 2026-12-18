@@ -78,7 +78,7 @@ p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import product
 from math import prod
@@ -142,13 +142,19 @@ def _generator_repeats(select: exp.Select) -> bool:
 
     One in an output, outside any aggregate, runs after the aggregate:
     PostgreSQL, DuckDB and ClickHouse sum once and repeat the sum, grouped
-    or not. Unless the GROUP BY reads it -- ``arrayJoin([1, 1]) AS a ...
-    GROUP BY a`` counts each row twice in ClickHouse -- or it stands
-    anywhere else: inside an aggregate, in WHERE or the GROUP BY, or as a
-    joined relation (``CROSS JOIN UNNEST(...)``), where every row is
-    repeated before it is aggregated.
+    or not. Unless something before the aggregate reads it -- or an output
+    built on it (``a + 1 AS b``): the GROUP BY by ALL, by its position or
+    in any key (``GROUP BY (a)``, ``GROUP BY a + 0``), WHERE, a join, an
+    aggregate (``SUM(total * a)``), where ClickHouse expands the rows
+    first, counting each twice for ``arrayJoin([1, 1]) AS a``. HAVING,
+    ORDER BY and other outputs read it after. One that stands anywhere
+    else -- inside an aggregate, in WHERE or the GROUP BY, as a joined
+    relation (``CROSS JOIN UNNEST(...)``) -- repeats every row before it
+    is aggregated.
     """
     group = select.args.get("group")
+    # The outputs a generator stands in, by position.
+    generated: set[int] = set()
     for node in select.find_all(*ROW_GENERATORS):
         if node.find_ancestor(exp.Select) is not select:
             continue
@@ -162,31 +168,189 @@ def _generator_repeats(select: exp.Select) -> bool:
         )
         if position is None:
             return True
-        if group is not None and _groups_by(group, child, position):
+        generated.add(position)
+    if not generated:
+        return False
+    # And those reading one by its alias, however many aliases away.
+    names: set[str] = set()
+    while True:
+        names |= {
+            select.expressions[i].alias.lower()
+            for i in generated
+            if isinstance(select.expressions[i], exp.Alias)
+        }
+        more = {
+            i
+            for i, p in enumerate(select.expressions)
+            if i not in generated and _reads_name(p, names, select)
+        }
+        if not more:
+            break
+        generated |= more
+    if group is not None and any(
+        _groups_by(group, select.expressions[i], i) for i in generated
+    ):
+        return True
+    for column in select.find_all(exp.Column):
+        if (
+            column.table
+            or column.name.lower() not in names
+            or column.find_ancestor(exp.Select) is not select
+        ):
+            continue
+        child, parent = column, column.parent
+        while parent is not None and parent is not select:
+            if isinstance(parent, exp.AggFunc):
+                return True
+            child, parent = parent, parent.parent
+        if child.arg_key in _BEFORE_AGGREGATE:
             return True
     return False
+
+
+#: The clauses of a SELECT whose values are read before it aggregates.
+_BEFORE_AGGREGATE = frozenset(
+    {"from", "from_", "joins", "laterals", "where", "prewhere", "group"}
+)
+
+
+def _reads_name(node: exp.Expr, names: set[str], select: exp.Select) -> bool:
+    """Whether *node* reads one of *names* unqualified, in *select* itself."""
+    value = node.this if isinstance(node, exp.Alias) else node
+    return any(
+        not column.table
+        and column.name.lower() in names
+        and column.find_ancestor(exp.Select) is select
+        for column in value.find_all(exp.Column)
+    )
 
 
 def _groups_by(group: exp.Group, output: exp.Expr, position: int) -> bool:
-    """Whether *group* reads *output*, the SELECT's output at *position*."""
+    """Whether *group* reads *output*, the SELECT's output at *position*.
+
+    By ALL, or by its position, also in parentheses; a key reading it by
+    its alias is a column of that name (:func:`_generator_repeats`).
+    """
     if group.args.get("all"):
         return True
-    name = output.alias.lower() if isinstance(output, exp.Alias) else ""
-    for key in group.expressions:
-        if isinstance(key, exp.Literal) and not key.is_string:
-            if key.this == str(position + 1):
-                return True
-        elif (
-            isinstance(key, exp.Column)
-            and not key.table
-            and name
-            and key.name.lower() == name
-        ):
-            return True
-    return False
+    return any(
+        isinstance(key := _unwrapped(item), exp.Literal)
+        and not key.is_string
+        and key.this == str(position + 1)
+        for item in group.expressions
+    )
 
 
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
+
+#: Dialects whose SEMI and ANTI joins show the relation they test for after
+#: the join: ClickHouse reads its columns -- a match's values, an ANTI
+#: join's defaults -- in WHERE, the outputs and ``*``.
+_TESTED_SHOWN = frozenset({"clickhouse"})
+
+
+def only_tests(join: exp.Join, dialect: str = "") -> bool:
+    """Whether *join* only tests for its relation, read in its ``ON`` alone.
+
+    A SEMI or ANTI join keeps or drops the rows before it. DuckDB, Spark and
+    Databricks show none of the tested relation's columns after it: a later
+    join may take its alias again (``SEMI JOIN users x ... JOIN order_items
+    x``), and ``WHERE`` reads a name of it as an enclosing query's.
+    ClickHouse shows them (:data:`_TESTED_SHOWN`).
+    """
+    return (join.args.get("kind") or "").upper() in (
+        "SEMI",
+        "ANTI",
+    ) and dialect not in _TESTED_SHOWN
+
+
+def folded(
+    select: exp.Select,
+    columns: Callable[[exp.Expr], Collection[str] | None],
+    dialect: str = "",
+) -> dict[int, dict[str, list[str]]]:
+    """What each USING or NATURAL join of *select* compares, by its index.
+
+    ``JOIN order_items i USING (order_id)`` compares its ``order_id`` with
+    that of the one relation before it that has one; NATURAL, every column
+    the joined relation shares with them. After it the two are one column,
+    which a later join by that name compares as SQL does: the earlier
+    one's after an inner, LEFT, SEMI or ANTI join, the joined one's after
+    a RIGHT join, either after a FULL join, whose column is their
+    COALESCE. A name two relations before it have, not folded into one, or
+    none has, compares nothing; so does a NATURAL join beside a relation
+    whose columns are not known.
+
+    Args:
+        select: The SELECT.
+        columns: The lower-cased columns of a relation, or None when not
+            known (a CTE, a derived table): such a relation holds none.
+        dialect: The sqlglot dialect, which decides what a SEMI or ANTI
+            join leaves in sight (:func:`only_tests`).
+
+    Returns:
+        Per USING or NATURAL join's index, each lower-cased column it
+        compares -> the lower-cased names or aliases of the relations whose
+        column of that name it is compared with.
+    """
+    from_ = select.args.get("from_") or select.args.get("from")
+    seen: dict[str, Collection[str] | None] = {}
+    if from_ is not None and from_.this.alias_or_name:
+        seen[from_.this.alias_or_name.lower()] = columns(from_.this)
+    # A column folded into one: the relations holding it, and whose it is.
+    members: dict[str, set[str]] = {}
+    readers: dict[str, list[str]] = {}
+    found: dict[int, dict[str, list[str]]] = {}
+    for index, join in enumerate(select.args.get("joins") or []):
+        node = join.this
+        joined = (node.alias_or_name or "").lower()
+        own = columns(node)
+        names: list[str] | None
+        if join.args.get("using"):
+            names = [
+                item.name.lower()
+                for item in join.args["using"]
+                if isinstance(item, (exp.Identifier, exp.Column)) and item.name
+            ]
+        elif (join.args.get("method") or "").upper() == "NATURAL":
+            known = [held for held in seen.values() if held is not None]
+            names = (
+                [c for c in own if any(c in held for held in known)]
+                if own is not None and len(known) == len(seen)
+                else None
+            )
+        else:
+            names = []
+        if names:
+            compared: dict[str, list[str]] = {}
+            for name in names:
+                holders = {
+                    alias
+                    for alias, held in seen.items()
+                    if held is not None and name in held
+                }
+                if not holders or (own is not None and name not in own):
+                    continue
+                if len(holders) == 1:
+                    compared[name] = sorted(holders)
+                    members[name] = holders
+                elif name in readers and holders <= members[name]:
+                    compared[name] = list(readers[name])
+                else:
+                    continue
+                side = (join.args.get("side") or "").upper()
+                members[name] = members[name] | {joined}
+                if side == "RIGHT":
+                    readers[name] = [joined]
+                elif side == "FULL":
+                    readers[name] = [*compared[name], joined]
+                else:
+                    readers[name] = compared[name]
+            if compared:
+                found[index] = compared
+        if not only_tests(join, dialect) and joined:
+            seen[joined] = own
+    return found
 
 
 def kept_once(select: exp.Select, catalog: Catalog, dialect: str = "") -> set[str]:
@@ -599,9 +763,9 @@ def _equalities(
 ) -> tuple[list[tuple[Ref, Ref, str]] | None, set[Ref]]:
     """The equalities that carry what is known, and the columns a constant fixes.
 
-    None for the edges when a join folds columns it does not say how
-    (``USING``, ``NATURAL``): which table's column it compares is unclear.
-    A name also read as an alias compares no certain column: ClickHouse
+    None for the edges when a join matches rows by no equality (ASOF,
+    POSITIONAL). A ``USING`` or ``NATURAL`` join compares what
+    :func:`folded` says, as its ``ON`` would. A name also read as an alias compares no certain column: ClickHouse
     reads ``WHERE student_id = 0`` beside ``0 AS student_id`` as ``0 = 0``.
 
     A column equal to a scalar subquery is one value per value of the outer
@@ -686,10 +850,19 @@ def _equalities(
                 pinned.add(ref)
             return
 
-    for join in select.args.get("joins") or []:
-        if join.args.get("using") or join.args.get("method"):
-            # USING and NATURAL fold columns without saying whose; ASOF and
-            # POSITIONAL match rows by no equality.
+    # What a USING or NATURAL join compares, as its ON would say it.
+    shared = folded(
+        select,
+        lambda node: (
+            names.tables[(node.alias or node.name).lower()][1].columns
+            if isinstance(node, exp.Table)
+            else None
+        ),
+        dialect,
+    )
+    for index, join in enumerate(select.args.get("joins") or []):
+        if (join.args.get("method") or "").upper() not in ("", "NATURAL"):
+            # ASOF and POSITIONAL match rows by no equality.
             return None, set()
         if (join.args.get("kind") or "").upper() not in _PLAIN_KINDS:
             return None, set()
@@ -700,7 +873,17 @@ def _equalities(
         side = (join.args.get("side") or "").upper()
         if side == "FULL":
             continue
-        for test in _conjuncts(join.args.get("on")):
+        tests = list(_conjuncts(join.args.get("on")))
+        for name, readers in shared.get(index, {}).items():
+            # A FULL join's column, the COALESCE of two, is neither's.
+            if len(readers) == 1 and joined is not None:
+                tests.append(
+                    exp.EQ(
+                        this=exp.column(name, table=readers[0]),
+                        expression=exp.column(name, table=joined),
+                    )
+                )
+        for test in tests:
             read(test, joined, side)
     where = select.args.get("where")
     # WHERE holds for every row it keeps, outer joins or not.

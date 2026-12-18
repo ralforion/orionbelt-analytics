@@ -43,19 +43,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were repeated before the sum; PostgreSQL, DuckDB and ClickHouse compute
   the aggregate first and repeat the result. A generator the aggregate
   reads -- ClickHouse's `arrayJoin` inside an aggregate, in `WHERE` or in
-  the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts.
+  the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts, and
+  so does one whose alias something before the aggregate reads, directly
+  or through another alias: `GROUP BY (a)`, `GROUP BY a + 0`, `WHERE a =
+  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first.
 - **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
   `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
   `JOIN order_items USING (order_id)` passed where the `ON` spelling is
   blocked. Each named column is now compared with that of the one table
-  before the join that has it, as the database reads it.
+  before the join that has it, as the database reads it -- for a column
+  an earlier `USING` folded into one, the table that column is read from,
+  so a chain of such joins is followed too. A key compared that way fixes
+  a row as its `ON` spelling does: `USING (order_id) WHERE i.item_id = 1`
+  sums one order, and is no longer blocked.
+- **OBQC reads an unqualified column in a join's condition as the
+  database does.** `FROM order_items i JOIN orders o ON o.id = order_id`
+  adds each order once per line, as `i.order_id` would, but the column
+  named no table, so the join went unjudged and the inflated total
+  passed. It is now read as the column of the one table that has it among
+  those the condition can see, in an `ON` and in a comma join's `WHERE`.
 - **OBQC reads a column among the tables it can see.** `SEMI JOIN users x
   ... JOIN order_items x ON x.order_id = o.id` reported `order_id` as no
   column of `users`, and a table a `SEMI` join tested for, or one joined
   after the `ON` that names the column, made it ambiguous. The column
   check, a qualifier's table and the fan-trap rules now read a name as the
   database does: a join's `ON` sees the tables before it, a `SEMI` or
-  `ANTI` join's table is seen in its own `ON` only.
+  `ANTI` join's table is seen in its own `ON` only -- so a measure is not
+  taken from it either: `SUM(total)` past `SEMI JOIN shipments` sums the
+  orders' totals, and is judged like `SUM(o.total)`. ClickHouse shows the
+  tested table's columns after the join, and is read so; it also reads an
+  unqualified name two tables of a one-join query have from the `FROM`
+  table, so `SUM(total)` over `orders JOIN shipments` there is judged as
+  the orders' total.
 - **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
   package declared but never ran: before 30.0 `src/result_lineage.py` does
   not import (`exp.Expr`), and older 30.x releases fail parts of the test
