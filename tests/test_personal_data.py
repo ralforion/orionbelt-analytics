@@ -17,7 +17,8 @@ from typing import Any
 
 import pytest
 from fastmcp import Client
-from rdflib import Graph
+from rdflib import Graph, Literal
+from rdflib.namespace import OWL, RDF
 
 import src.main as main_module
 import src.server_state as state_module
@@ -343,26 +344,87 @@ def test_the_ontology_records_each_columns_place() -> None:
     assert places == {"id": 1, "name": 2, "email": 3, "segment": 4, "created_at": 5}
 
 
-def _places(in_star: list[bool | None]) -> dict[str, int]:
+def _star(in_star: list[bool | None]) -> tuple[dict[str, int], list[int]]:
+    """The places an ontology gives *in_star*'s columns, and its count of *."""
     table = _table("events", ["id", "v", "m", "al"][: len(in_star)])
     for column, shown in zip(table.columns, in_star, strict=True):
         column.in_star = shown
     generator = _ontology([table])
     graph = generator.graph
-    return {
+    places = {
         str(graph.value(s, generator.oba_ns.columnName)): int(o)
         for s, o in graph.subject_objects(generator.oba_ns.columnOrdinal)
     }
+    counts = [int(o) for o in graph.objects(None, generator.oba_ns.starColumnCount)]
+    return places, counts
 
 
 def test_a_column_select_star_leaves_out_has_no_place() -> None:
     """ClickHouse's MATERIALIZED and ALIAS columns: * returns id and v only."""
-    assert _places([True, True, False, False]) == {"id": 1, "v": 2}
-    assert _places([True, False, True]) == {"id": 1, "m": 2}
+    assert _star([True, True, False, False]) == ({"id": 1, "v": 2}, [2])
+    assert _star([True, False, True]) == ({"id": 1, "m": 2}, [2])
+    assert _star([True, True]) == ({"id": 1, "v": 2}, [2])
 
 
 def test_no_column_has_a_place_where_one_is_not_known() -> None:
-    assert _places([True, None, True]) == {}
+    assert _star([True, None, True]) == ({}, [])
+
+
+@pytest.mark.parametrize(
+    ("in_star", "expected"),
+    # As discover_schema saved it; one saying nothing is from before it did.
+    [([True, False], ({"id": 1}, [1])), ([None, None], ({}, []))],
+)
+def test_a_schema_given_to_generate_ontology_keeps_what_star_returns(
+    in_star: list[bool | None], expected: tuple[dict[str, int], list[int]]
+) -> None:
+    from src.handlers.ontology_generation import tables_from_schema_info
+
+    columns: list[dict[str, Any]] = [
+        {"name": "id", "data_type": "UInt32"},
+        {"name": "m", "data_type": "UInt32"},
+    ]
+    for column, shown in zip(columns, in_star, strict=True):
+        if shown is not None:
+            column["in_star"] = shown
+    tables = tables_from_schema_info(
+        {"tables": [{"name": "t", "columns": columns}]}, None
+    )
+    generator = _ontology(tables)
+    graph, oba = generator.graph, generator.oba_ns
+    places = {
+        str(graph.value(s, oba.columnName)): int(o)
+        for s, o in graph.subject_objects(oba.columnOrdinal)
+    }
+    assert (places, [int(o) for o in graph.objects(None, oba.starColumnCount)]) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("count", "ordered"),
+    # An ontology from before the count numbered the columns * leaves out as
+    # well; one without it is not read by its ordinals.
+    [(5, True), (None, False), (4, False)],
+)
+def test_a_star_is_read_by_its_places_only_where_the_ontology_counts_it(
+    count: int | None, ordered: bool
+) -> None:
+    generator = _ontology(SHOP)
+    graph, oba = generator.graph, generator.oba_ns
+    graph.remove((None, oba.starColumnCount, None))
+    if count is not None:
+        (table,) = (
+            t
+            for t in graph.subjects(oba.tableName, Literal("customers"))
+            if (t, RDF.type, OWL.Class) in graph
+        )
+        graph.add((table, oba.starColumnCount, Literal(count)))
+    validator = OBQCValidator()
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    schema = validator._schema_cache
+    assert schema is not None
+    assert (schema.tables["customers"].star_width() == 5) is ordered
 
 
 @pytest.mark.parametrize(

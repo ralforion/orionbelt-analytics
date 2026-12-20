@@ -673,8 +673,57 @@ class TestClickHouseStarColumns(unittest.TestCase):
         )
 
     def test_not_known_when_the_catalog_cannot_say(self) -> None:
-        table = self._analyzed(SQLAlchemyError("no system.columns"))
-        self.assertEqual([c.in_star for c in table.columns], [None, None, None])
+        from clickhouse_sqlalchemy.exceptions import DatabaseException
+
+        # The dialect raises its own exception, no SQLAlchemyError; either
+        # way the table is kept, with no column's place known.
+        for error in (
+            SQLAlchemyError("no system.columns"),
+            DatabaseException("HTTP 403: Not enough privileges"),
+        ):
+            table = self._analyzed(error)
+            self.assertEqual(
+                [c.in_star for c in table.columns], [None, None, None], error
+            )
+
+
+class TestMySQLStarColumns(unittest.TestCase):
+    """SELECT * leaves out MySQL's and MariaDB's INVISIBLE columns."""
+
+    def _marked(self, rows: object) -> tuple[list[bool | None], MagicMock]:
+        from src.drivers.mysql import MySQLDriver
+
+        driver = MySQLDriver()
+        driver.engine = MagicMock()
+        conn = driver.engine.connect.return_value.__enter__.return_value
+        if isinstance(rows, Exception):
+            conn.execute.side_effect = rows
+        else:
+            conn.execute.return_value.fetchall.return_value = rows
+        table = TableInfo(
+            "t",
+            "shop",
+            [ColumnInfo(n, "INT", False, n == "id", False) for n in ("id", "H", "x")],
+            ["id"],
+            [],
+        )
+        driver._mark_star_columns([table], "shop", "t")
+        return [c.in_star for c in table.columns], conn
+
+    def test_an_invisible_column_is_marked(self) -> None:
+        marked, conn = self._marked(
+            [("t", "id", ""), ("t", "h", "VIRTUAL GENERATED INVISIBLE")]
+        )
+        # x the catalog did not list: not known.
+        self.assertEqual(marked, [True, False, None])
+        # Names go as bound values, not into the SQL.
+        self.assertEqual(
+            conn.execute.call_args.args[1], {"schema_name": "shop", "table_name": "t"}
+        )
+
+    def test_not_known_when_the_catalog_cannot_say(self) -> None:
+        marked, _ = self._marked(RuntimeError("no information_schema"))
+        self.assertEqual(marked, [None, None, None])
 
 
 if __name__ == "__main__":

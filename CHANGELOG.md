@@ -63,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ON` spelling does: `USING (order_id) WHERE i.item_id = 1` sums one
   order, and is no longer blocked. An `ON` or `WHERE` comparing a folded
   column, by a bare name or any table's, ties the join to every table
-  folded into it as well. A bare name of a folded column is read
+  folded into it as well, after a `FULL` join too. A bare name of a folded column is read
   from where the database reads it, in an aggregate too: `COUNT(order_id)`
   over `orders LEFT JOIN order_items USING (order_id)` counts the orders'
   key, which the join repeats, and is judged like `COUNT(o.order_id)`.
@@ -88,14 +88,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the orders' total. A ClickHouse CTE narrowed by a `SEMI` join is still
   written into its reader, as in the other dialects, so long as the reader
   reads none of its outputs that may be the tested table's.
-- **A ClickHouse column `SELECT *` leaves out has no place in the
-  ontology.** `MATERIALIZED`, `ALIAS` and `EPHEMERAL` columns got an
-  `oba:columnOrdinal` like any other, though `*` does not return them, so
-  each column after one was taken to stand a place later than it does --
-  in a `UNION` or a column alias list read by place, and now in a `GROUP
-  BY` position behind a star. Discovery asks `system.columns`; a table
-  with such a column, or one the catalog cannot tell about, has its star
-  places taken as unknown.
+- **A column `SELECT *` leaves out has no place in the ontology.**
+  ClickHouse's `MATERIALIZED`, `ALIAS` and `EPHEMERAL` columns, and MySQL's
+  and MariaDB's `INVISIBLE` ones, got an `oba:columnOrdinal` like any
+  other, though `*` does not return them, so each column after one was
+  taken to stand a place later than it does -- in a `UNION` or a column
+  alias list read by place, and now in a `GROUP BY` position behind a
+  star. Discovery asks `system.columns` and `information_schema.COLUMNS`;
+  a table's class now says how many columns `*` returns
+  (`oba:starColumnCount`), and star places are read only where it does.
+  An ontology generated before has no count, and its places are taken as
+  unknown: regenerate it to have them read. Whether `*` returns a column
+  is kept in the saved schema a workspace is restored from, and read from
+  a `schema_info` given to `generate_ontology`; where neither says, it is
+  not known.
+- **A workspace whose schema has a personal-data column is restored
+  again.** The saved schema reports what a column's name says it holds
+  (`personal_data`), which restoring passed on to a column that has no
+  such field, so the whole schema failed to restore.
 - **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
   package declared but never ran: before 30.0 `src/result_lineage.py` does
   not import (`exp.Expr`), and older 30.x releases fail parts of the test

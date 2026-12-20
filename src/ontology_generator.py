@@ -933,6 +933,10 @@ class OntologyGenerator:
                 place += 1
                 ordinal = place
             self._add_column_to_ontology(table_uri, column, table_info.name, ordinal)
+        # Said outright, so the places of an ontology from before it, which
+        # numbered columns * leaves out too, are not taken as known.
+        if known:
+            self.graph.add((table_uri, self.oba_ns.starColumnCount, Literal(place)))
 
         # Define relationships
         for key in foreign_keys(table_info.name, table_info.foreign_keys):

@@ -17,7 +17,7 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -64,9 +64,28 @@ class ColumnInfo:
     # dates, or they could not be read unambiguously. See date_formats.py.
     date_format: str | None = None
     # Whether SELECT * returns it: ClickHouse leaves out MATERIALIZED, ALIAS
-    # and EPHEMERAL columns. None when that is not known, which leaves where
-    # a star puts each of its table's columns unknown (oba:columnOrdinal).
+    # and EPHEMERAL columns, MySQL and MariaDB INVISIBLE ones. None when that
+    # is not known, which leaves where a star puts each of its table's
+    # columns unknown (oba:columnOrdinal, oba:starColumnCount).
     in_star: bool | None = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ColumnInfo":
+        """Deserialize a ColumnInfo from a dict (e.g. saved schema JSON).
+
+        Keys it has no field for are dropped: the saved schema also reports
+        what a column's name says (personal_data). A dict that does not say
+        whether SELECT * returns the column was saved before that was
+        recorded, so it is not known.
+
+        Args:
+            data: Dict with keys matching ColumnInfo fields.
+
+        Returns:
+            ColumnInfo instance
+        """
+        known = {f.name for f in fields(cls)}
+        return cls(**{"in_star": None, **{k: v for k, v in data.items() if k in known}})
 
 
 @dataclass
@@ -112,7 +131,7 @@ class ViewInfo:
             if isinstance(col, ColumnInfo):
                 columns.append(col)
             elif isinstance(col, dict):
-                columns.append(ColumnInfo(**col))
+                columns.append(ColumnInfo.from_dict(col))
 
         return cls(
             name=data["name"],
@@ -153,7 +172,7 @@ class TableInfo:
             if isinstance(col, ColumnInfo):
                 columns.append(col)
             elif isinstance(col, dict):
-                columns.append(ColumnInfo(**col))
+                columns.append(ColumnInfo.from_dict(col))
 
         return cls(
             name=data["name"],

@@ -2515,6 +2515,10 @@ def test_duckdb_reads_a_bare_name_as_the_column_folded_before(
         "JOIN orders o USING (order_id) LEFT JOIN order_items i "
         "ON i.order_id = m.order_id",
         "JOIN orders o USING (order_id), order_items i WHERE i.order_id = m.order_id",
+        # After FULL, the COALESCE of both, which equals the orders' key
+        # wherever an order has a row.
+        "FULL JOIN orders o USING (order_id) LEFT JOIN order_items i "
+        "ON i.order_id = order_id",
     ],
 )
 def test_a_condition_on_a_folded_column_compares_every_table_folded_in(
@@ -2529,11 +2533,18 @@ def test_a_condition_on_a_folded_column_compares_every_table_folded_in(
     assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
 
 
-def test_a_lookup_by_a_folded_column_repeats_nothing(named: OBQCValidator) -> None:
-    sql = (
+@pytest.mark.parametrize(
+    "sql",
+    [
         "SELECT SUM(i.qty) FROM order_items i JOIN orders o USING (order_id) "
-        "JOIN order_meta m ON m.order_id = i.order_id"
-    )
+        "JOIN order_meta m ON m.order_id = i.order_id",
+        "SELECT SUM(o.total) FROM order_meta m FULL JOIN orders o "
+        "USING (order_id) LEFT JOIN order_meta x ON x.order_id = order_id",
+    ],
+)
+def test_a_lookup_by_a_folded_column_repeats_nothing(
+    named: OBQCValidator, sql: str
+) -> None:
     assert _kinds(named, sql) == (True, [])
 
 
@@ -2666,6 +2677,56 @@ def test_a_star_of_columns_with_no_known_places_leaves_every_position_open() -> 
         "GROUP BY 1, 2, 3, 4, 5, 6"
     )
     assert not validator.validate(sql, dialect="clickhouse").is_valid
+
+
+STAR_THEN_GENERATOR = (
+    "SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) FROM orders o "
+    "JOIN order_items i ON i.order_id = o.order_id WHERE i.item_id = 5 "
+    "GROUP BY {}"
+)
+
+
+def _with_computed_column(in_star: bool) -> OntologyGenerator:
+    """NAMED, the orders with a fourth column, computed (MATERIALIZED)."""
+    orders = _table(
+        "orders",
+        ["order_id", "customer_id", "total", "doubled"],
+        pk=["order_id"],
+        fks=[_named_fk("customer_id", "customers")],
+    )
+    orders.columns[-1].in_star = in_star
+    return _ontology([orders if t.name == "orders" else t for t in NAMED])
+
+
+def test_a_column_the_star_leaves_out_takes_no_place() -> None:
+    """* returns six columns, not seven: 7 is the generator, which repeats."""
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _with_computed_column(False).graph, "http://example.com/ontology/"
+    )
+    six, seven = "1, 2, 3, 4, 5, 6", "1, 2, 3, 4, 5, 6, 7"
+    assert validator.validate(STAR_THEN_GENERATOR.format(six), "clickhouse").is_valid
+    assert not validator.validate(
+        STAR_THEN_GENERATOR.format(seven), "clickhouse"
+    ).is_valid
+
+
+def test_ordinals_without_a_count_of_the_star_are_not_trusted() -> None:
+    """An ontology from before oba:starColumnCount numbered a computed column too.
+
+    Read by its ordinals, * was seven columns wide and 7 one of them, so the
+    generator's repeats went unseen: 200 for 100.
+    """
+    generator = _with_computed_column(True)
+    seven = STAR_THEN_GENERATOR.format("1, 2, 3, 4, 5, 6, 7")
+    counted = OBQCValidator()
+    counted.load_ontology(generator.graph, "http://example.com/ontology/")
+    # Where * does return it, as the count says, 7 is its place.
+    assert counted.validate(seven, "clickhouse").is_valid
+    generator.graph.remove((None, generator.oba_ns.starColumnCount, None))
+    legacy = OBQCValidator()
+    legacy.load_ontology(generator.graph, "http://example.com/ontology/")
+    assert not legacy.validate(seven, "clickhouse").is_valid
 
 
 def test_clickhouse_reads_a_name_of_two_tables_from_the_first(

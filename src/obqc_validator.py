@@ -734,6 +734,28 @@ class TableSchema:
     bridge_between: tuple[str, ...] = ()
     # Its business name (rdfs:label), when that is more than the table name.
     label: str | None = None
+    # How many columns SELECT * returns from it, from oba:starColumnCount.
+    star_columns: int | None = None
+
+    def star_width(self) -> int | None:
+        """How many columns SELECT * returns, where their places are known.
+
+        Known where the ontology says how many (oba:starColumnCount) and the
+        columns with an ordinal hold exactly the places 1 to that many
+        (oba:columnOrdinal), the others none. Ordinals alone do not tell: an
+        ontology from before the count numbered ClickHouse's MATERIALIZED
+        and MySQL's INVISIBLE columns as well, which * leaves out.
+        """
+        if self.star_columns is None or self.star_columns < 0:
+            return None
+        placed = sorted(
+            c.ordinal for c in self.columns.values() if c.ordinal is not None
+        )
+        return (
+            self.star_columns
+            if placed == list(range(1, self.star_columns + 1))
+            else None
+        )
 
 
 # Column-to-column equalities of a join condition: pairs of (table, column).
@@ -1220,6 +1242,7 @@ class OBQCValidator:
                     schema_declared=bool(declared_schema),
                     family=self._get_literal(subject, self._oba_ns.tableFamily),
                     label=self._business_name(subject, table_name),
+                    star_columns=self._get_int(subject, self._oba_ns.starColumnCount),
                     bridge_between=tuple(
                         sorted(
                             str(o)
@@ -2844,8 +2867,10 @@ class OBQCValidator:
         reads a name of two from the ``FROM`` relation (:data:`_FROM_FIRST`),
         and a column USING or NATURAL folded those two into, read from the
         one :func:`src.group_grain.folded` says -- in DuckDB though a later
-        relation has one of that name (:data:`_USING_FIRST`). A CTE's or
-        derived table's
+        relation has one of that name (:data:`_USING_FIRST`). After a FULL
+        join that column is a COALESCE of the tables folded in, equal to each
+        where it has a row: the first stands in, and :meth:`_through_folds`
+        ties the others. A CTE's or derived table's
         columns are not known here: one holding the column too makes the
         query ambiguous, so it fails before any count is wrong.
 
@@ -2870,8 +2895,10 @@ class OBQCValidator:
         if merged and key in merged:
             members, readers = merged[key]
             if dialect in _USING_FIRST or (owners and set(owners) <= members):
-                # COALESCE of two after a FULL join: neither's alone.
-                return readers[0] if len(readers) == 1 else None
+                # After a FULL join, a COALESCE of the tables folded in:
+                # neither's alone, but equal to each where it has a row, so
+                # the first stands in and _through_folds ties the others.
+                return readers[0]
         if len(owners) > 1 and dialect in _FROM_FIRST:
             return owners[0] if owners[0] == next(iter(references)) else None
         return owners[0] if len(owners) == 1 else None
@@ -3114,15 +3141,11 @@ class OBQCValidator:
             if table is None:
                 return None
             name = node.name.lower()
-            # Where SELECT * puts each column is known only from ordinals
-            # 1..n: ClickHouse discovery gives none to a column * leaves out.
-            ordinals = sorted(c.ordinal or 0 for c in table.columns.values())
-            width = len(ordinals)
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
                 tuple(kind(name, c) for c in table.columns.values()),
-                width if ordinals == list(range(1, width + 1)) else None,
+                table.star_width(),
             )
 
         return catalog
@@ -4755,12 +4778,10 @@ class OBQCValidator:
             if table is None:
                 return None
             columns = list(table.columns.values())
-            # The ontology's own order is no database's: only ordinals 1..n
-            # say where SELECT * puts each column.
-            ordinals = [column.ordinal for column in columns]
-            ordered = sorted(o or 0 for o in ordinals) == list(
-                range(1, len(columns) + 1)
-            )
+            # The ontology's own order is no database's: only ordinals say
+            # where SELECT * puts each column, and only where * returns every
+            # one (TableSchema.star_width).
+            ordered = table.star_width() == len(columns)
             if ordered:
                 columns.sort(key=lambda column: column.ordinal or 0)
             return Known(tuple((table.name, c.name) for c in columns), ordered)

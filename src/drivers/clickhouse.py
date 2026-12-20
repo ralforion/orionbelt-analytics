@@ -230,7 +230,10 @@ class ClickHouseDriver(DatabaseDriver):
                 },
             )
             return {str(row[0]) for row in result.fetchall()}
-        except SQLAlchemyError as e:
+        except Exception as e:
+            # Any failure, not only SQLAlchemy's: clickhouse-sqlalchemy
+            # raises its own DatabaseException, and a table must not be lost
+            # over what * returns.
             logger.warning(
                 f"Could not tell which columns of {table_name} * returns: {e}"
             )
