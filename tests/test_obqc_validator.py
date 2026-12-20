@@ -2890,5 +2890,62 @@ class TestAliasQualifiedColumns(unittest.TestCase):
         self.assertIn("o.total", result.parsed_columns)
 
 
+class TestQualifiedStar(unittest.TestCase):
+    """t.* reads every column of t; it is no column named "*".
+
+    It was judged as one, so every t.* over a table of the ontology was
+    blocked with "Column '*' not found in table".
+    """
+
+    def setUp(self):
+        self.graph, self.base_uri = create_sample_ontology_graph()
+        self.validator = OBQCValidator()
+        self.validator.load_ontology(self.graph, self.base_uri)
+
+    def _errors(self, sql, dialect="duckdb"):
+        result = self.validator.validate(sql, dialect=dialect)
+        return [i.message for i in result.issues if i.severity == OBQCSeverity.ERROR]
+
+    def test_a_star_of_a_table_of_the_query_passes(self):
+        for dialect in ("duckdb", "postgres", "mysql", "clickhouse", "snowflake"):
+            for sql in (
+                "SELECT o.* FROM orders o",
+                "SELECT orders.* FROM orders",
+                "SELECT (o.*) FROM orders o",
+                "SELECT o.*, u.name FROM orders o JOIN users u ON u.id = o.user_id",
+                "SELECT o.* FROM orders o WHERE o.total > 0",
+                "SELECT COUNT(o.*) FROM orders o",
+            ):
+                self.assertEqual(self._errors(sql, dialect), [], (dialect, sql))
+        self.assertEqual(self._errors("SELECT o.* EXCLUDE (total) FROM orders o"), [])
+
+    def test_a_star_of_no_table_of_the_query_is_still_reported(self):
+        self.assertEqual(
+            self._errors("SELECT u.* FROM orders o"),
+            ["'u' in 'u.*' names no table or alias this part of the query reads"],
+        )
+
+    def test_the_star_hides_no_column_beside_it(self):
+        errors = self._errors("SELECT o.*, o.nonexistent FROM orders o")
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("nonexistent", errors[0])
+
+    def test_a_grouped_star_is_left_to_the_database_as_a_bare_one_is(self):
+        # Whether t.* is grouped depends on keys the check does not read
+        # (PostgreSQL and MySQL accept it grouped by the primary key), so it
+        # is judged as SELECT * is: not at all.
+        for star in ("*", "o.*"):
+            self.assertEqual(
+                self._errors(f"SELECT {star}, COUNT(*) FROM orders o GROUP BY o.id"),
+                [],
+                star,
+            )
+        # The columns written beside it still are.
+        self.assertEqual(
+            self._errors("SELECT o.*, o.total, COUNT(*) FROM orders o GROUP BY o.id"),
+            ["Column 'total' not in GROUP BY clause"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

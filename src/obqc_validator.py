@@ -1765,6 +1765,11 @@ class OBQCValidator:
                             result.stray_qualifiers.append(stray)
                         continue
 
+            # t.* reads every column of t, not one named "*". Its qualifier
+            # was judged above; there is no column name left to judge.
+            if isinstance(column.this, exp.Star):
+                continue
+
             # Which tables the name could resolve against, which is a property
             # of where it appears. Resolving against every table in the query
             # let a subquery's table answer for the outer SELECT: "SELECT
@@ -4879,6 +4884,10 @@ class OBQCValidator:
                 col_name: str | None = None
                 col_table: str | None = None
 
+                # t.* is left to the database, as a bare * is: whether its
+                # columns are grouped depends on keys this check does not read.
+                if isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star):
+                    continue
                 if isinstance(expr, exp.Column):
                     col_name = expr.name
                     col_table = expr.table
