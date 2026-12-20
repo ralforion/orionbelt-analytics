@@ -15,6 +15,7 @@ by.
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -2698,17 +2699,100 @@ def _with_computed_column(in_star: bool) -> OntologyGenerator:
     return _ontology([orders if t.name == "orders" else t for t in NAMED])
 
 
-def test_a_column_the_star_leaves_out_takes_no_place() -> None:
+# The orders read by name, through a CTE or a derived table: a star inside
+# one is written out for the fan-trap rules, from the places the ontology
+# records.
+_ORDERS_READ = [
+    lambda sql: sql,
+    lambda sql: "WITH oo AS (SELECT * FROM orders) "
+    + sql.replace("FROM orders o", "FROM oo o"),
+    lambda sql: sql.replace("FROM orders o", "FROM (SELECT * FROM orders) o"),
+]
+
+
+@pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
+def test_a_column_the_star_leaves_out_takes_no_place(
+    read: Callable[[str], str],
+) -> None:
     """* returns six columns, not seven: 7 is the generator, which repeats."""
     validator = OBQCValidator()
     validator.load_ontology(
         _with_computed_column(False).graph, "http://example.com/ontology/"
     )
     six, seven = "1, 2, 3, 4, 5, 6", "1, 2, 3, 4, 5, 6, 7"
-    assert validator.validate(STAR_THEN_GENERATOR.format(six), "clickhouse").is_valid
-    assert not validator.validate(
-        STAR_THEN_GENERATOR.format(seven), "clickhouse"
+    assert validator.validate(
+        read(STAR_THEN_GENERATOR.format(six)), "clickhouse"
     ).is_valid
+    assert not validator.validate(
+        read(STAR_THEN_GENERATOR.format(seven)), "clickhouse"
+    ).is_valid
+
+
+@pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
+def test_a_position_behind_a_star_of_unknown_width_may_be_any(
+    read: Callable[[str], str],
+) -> None:
+    """An ontology from before the count: 7 may be the generator, or not.
+
+    Written out from every column, the CTE's star would be seven wide and 7
+    a column -- where ClickHouse returns six and 7 is the generator: 200
+    for 100. Either query may repeat the orders, the CTE's as the table's.
+    """
+    generator = _with_computed_column(True)
+    generator.graph.remove((None, generator.oba_ns.starColumnCount, None))
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    for group in ("1, 2, 3, 4, 5, 6", "1, 2, 3, 4, 5, 6, 7"):
+        sql = read(STAR_THEN_GENERATOR.format(group))
+        assert not validator.validate(sql, "clickhouse").is_valid, sql
+
+
+@pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
+def test_a_query_changing_what_star_returns_has_no_place_known(
+    read: Callable[[str], str],
+) -> None:
+    """SETTINGS asterisk_include_materialized_columns = 1 returns doubled too.
+
+    Seven columns then, 7 the computed one and 8 the generator: the places
+    the ontology records are not this query's.
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _with_computed_column(False).graph, "http://example.com/ontology/"
+    )
+    six = read(STAR_THEN_GENERATOR.format("1, 2, 3, 4, 5, 6"))
+    assert validator.validate(six, "clickhouse").fan_trap_findings == []
+    for setting in ("materialized", "alias"):
+        changed = f"{six} SETTINGS asterisk_include_{setting}_columns = 1"
+        # The finding itself, not is_valid: a setting's name is also read
+        # as a column, which no table has.
+        assert validator.validate(changed, "clickhouse").fan_trap_findings, changed
+
+
+@pytest.mark.parametrize("key_in_star", [True, False])
+def test_group_by_all_groups_by_no_key_the_star_leaves_out(key_in_star: bool) -> None:
+    """* returns no item_id where ClickHouse computes it (MATERIALIZED).
+
+    GROUP BY ALL then groups by the order and qty: two items of an order
+    with the same qty are one group, and the order's total is summed twice.
+    """
+    items = _table(
+        "order_items",
+        ["item_id", "order_id", "qty"],
+        pk=["item_id"],
+        fks=[_named_fk("order_id", "orders")],
+    )
+    items.columns[0].in_star = key_in_star
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([items if t.name == "order_items" else t for t in NAMED]).graph,
+        "http://example.com/ontology/",
+    )
+    sql = (
+        "SELECT *, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id GROUP BY ALL"
+    )
+    assert validator.validate(sql, "clickhouse").is_valid is key_in_star
 
 
 def test_ordinals_without_a_count_of_the_star_are_not_trusted() -> None:

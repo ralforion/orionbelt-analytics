@@ -376,12 +376,12 @@ oba:bridgeBetween a owl:AnnotationProperty ;
 
 oba:columnOrdinal a owl:AnnotationProperty ;
     rdfs:label "column ordinal" ;
-    rdfs:comment "The column's place in its table, from 1, as SELECT * returns it. An ontology keeps no order of its own, so this is what says which column a star puts where: OBQC reads a UNION, a column alias list or a GROUP BY position by it. A column SELECT * does not return -- ClickHouse's MATERIALIZED, ALIAS and EPHEMERAL columns, MySQL's and MariaDB's INVISIBLE ones -- has none. The places are taken as known only where the table's class says how many columns * returns (oba:starColumnCount) and the ordinals run from 1 to that many without gaps; a UNION or column alias list further needs every column to have one." ;
+    rdfs:comment "The column's place in its table, from 1, as SELECT * returns it. An ontology keeps no order of its own, so this is what says which column a star puts where: OBQC reads a UNION, a column alias list or a GROUP BY position by it. A column SELECT * does not return -- ClickHouse's MATERIALIZED, ALIAS and EPHEMERAL columns, MySQL's and MariaDB's INVISIBLE ones -- has none, unless the connection discovering it has ClickHouse's asterisk_include_materialized_columns on. The places are taken as known only where the table's class says how many columns * returns (oba:starColumnCount) and the ordinals run from 1 to that many without gaps." ;
     rdfs:range xsd:integer .
 
 oba:starColumnCount a owl:AnnotationProperty ;
     rdfs:label "star column count" ;
-    rdfs:comment "On a table's class, how many columns SELECT * returns from it: those with an oba:columnOrdinal. Recorded only where discovery knew, of every column, whether * returns it. It is what makes the ordinals trusted: an ontology without it -- one generated before it was recorded, which numbered the columns * leaves out as well, or one written by hand -- leaves where a star puts each column unknown." ;
+    rdfs:comment "On a table's class, how many columns SELECT * returns from it: those with an oba:columnOrdinal. Recorded only where discovery knew, of every column, whether * returns it, and where: not where ClickHouse's asterisk_include_alias_columns puts the ALIAS columns after all others. As the discovering connection reads *: a query that changes what * returns for itself (ClickHouse's SETTINGS asterisk_include_...) has its stars read as unknown. It is what makes the ordinals trusted: an ontology without it -- one generated before it was recorded, which numbered the columns * leaves out as well, or one written by hand -- leaves where a star puts each column unknown." ;
     rdfs:range xsd:integer .
 
 oba:personalData a owl:AnnotationProperty ;

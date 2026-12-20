@@ -101,7 +101,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown: regenerate it to have them read. Whether `*` returns a column
   is kept in the saved schema a workspace is restored from, and read from
   a `schema_info` given to `generate_ontology`; where neither says, it is
-  not known.
+  not known. ClickHouse's `asterisk_include_materialized_columns` and
+  `asterisk_include_alias_columns` are read as the discovering connection
+  has them, and a query setting either for itself has no star's places
+  known. A star inside a CTE or derived table is written out for the
+  fan-trap rules the same way, so a `GROUP BY` position behind it names
+  the column it does in the database -- or, where the places are unknown,
+  any output. `GROUP BY ALL` over a star no longer groups by a left-out
+  column -- a ClickHouse sorting key may be one. And a left-out column no
+  longer comes back from a star in the personal-data check, while a query
+  naming it is still warned.
 - **A workspace whose schema has a personal-data column is restored
   again.** The saved schema reports what a column's name says it holds
   (`personal_data`), which restoring passed on to a column that has no

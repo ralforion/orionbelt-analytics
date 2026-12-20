@@ -43,6 +43,10 @@ class Known:
     #: Whether *columns* are in the database's order, as ``SELECT *`` returns
     #: them.
     ordered: bool
+    #: Columns a name reads but ``*`` does not return -- ClickHouse's
+    #: MATERIALIZED and ALIAS, MySQL's INVISIBLE -- where *columns* are what
+    #: it does.
+    hidden: tuple[Column, ...] = ()
 
 
 #: The columns of a table a query reads; None for a table not known.
@@ -63,12 +67,14 @@ class _Outputs:
     items: tuple[_Item, ...] = ()
     #: Whether each output is at its place: False once a star left that open.
     ordered: bool = True
+    #: A table's columns a name reads but no star returns (:attr:`Known.hidden`).
+    hidden: tuple[_Item, ...] = ()
 
     def everything(self) -> frozenset[Column]:
         return frozenset(c for _, found in self.items for c in found)
 
     def named(self, name: str) -> frozenset[Column] | None:
-        hits = [found for output, found in self.items if output == name]
+        hits = [found for output, found in self.items + self.hidden if output == name]
         return frozenset(c for found in hits for c in found) if hits else None
 
     def names(self) -> list[str]:
@@ -92,11 +98,16 @@ def _renamed(outputs: _Outputs, alias: exp.Expr | None) -> _Outputs:
             tuple(
                 (names[i] if i < len(names) else name, found)
                 for i, (name, found) in enumerate(outputs.items)
-            )
+            ),
+            hidden=outputs.hidden,
         )
     # Which output each name is given is open: each may be any.
     every = outputs.everything()
-    return _Outputs(tuple((n, every) for n in names) + outputs.items, ordered=False)
+    return _Outputs(
+        tuple((n, every) for n in names) + outputs.items,
+        ordered=False,
+        hidden=outputs.hidden,
+    )
 
 
 def _grown(before: _Outputs, after: _Outputs) -> _Outputs:
@@ -148,7 +159,7 @@ def _as_read(outputs: _Outputs) -> _Outputs:
         used.add(unique)
         named.append((unique, found))
     if outputs.ordered or len(used) == len(set(outputs.names())):
-        return _Outputs(tuple(named), outputs.ordered)
+        return _Outputs(tuple(named), outputs.ordered, outputs.hidden)
     # Which repeat came first is open: each of a name's repeats may be any.
     of_name: dict[str, frozenset[Column]] = {}
     for name, found in outputs.items:
@@ -159,6 +170,7 @@ def _as_read(outputs: _Outputs) -> _Outputs:
             for (name, _), (unique, _) in zip(outputs.items, named, strict=True)
         ),
         ordered=False,
+        hidden=outputs.hidden,
     )
 
 
@@ -499,6 +511,7 @@ class _Lineage:
                 _Outputs(
                     tuple((c.lower(), frozenset({(t, c)})) for t, c in known.columns),
                     known.ordered,
+                    tuple((c.lower(), frozenset({(t, c)})) for t, c in known.hidden),
                 )
                 if known is not None
                 else _Outputs(ordered=False)

@@ -560,6 +560,49 @@ def test_without_recorded_places_a_star_may_put_anything_anywhere() -> None:
     assert _returned(unknown, "SELECT segment FROM (SELECT * FROM customers) t") == []
 
 
+@pytest.fixture(scope="module")
+def email_left_out() -> OBQCValidator:
+    """SHOP with customers.email a column * leaves out: a ClickHouse ALIAS."""
+    customers = _table("customers", ["id", "name", "email", "segment", "created_at"])
+    customers.columns[2].in_star = False
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([customers, SHOP[1]]).graph, "http://example.com/ontology/"
+    )
+    return validator
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # No star returns it: not the union's id, nor its third output.
+        (
+            "SELECT id FROM (SELECT * FROM customers UNION ALL "
+            "SELECT * FROM customers) c",
+            [],
+        ),
+        ("SELECT * FROM customers", ["name"]),
+        ("SELECT c.* FROM customers c", ["name"]),
+        ("SELECT x.c3 FROM (SELECT * FROM customers) AS x(c1, c2, c3)", []),
+        # A name reads it all the same.
+        ("SELECT email FROM customers", ["email"]),
+        ("SELECT c.email FROM customers c", ["email"]),
+        ("SELECT x.email FROM (SELECT email FROM customers) x", ["email"]),
+        ("SELECT * FROM (SELECT *, email FROM customers) x", ["email", "name"]),
+    ],
+)
+def test_a_column_star_leaves_out_is_returned_by_name_only(
+    email_left_out: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    returned = [
+        e.split(".", 1)[1]
+        for i in email_left_out.validate(sql, dialect="clickhouse").issues
+        if i.issue_type == OBQCIssueType.PERSONAL_DATA
+        for e in i.related_entities
+    ]
+    assert returned == expected
+
+
 def test_a_replacement_in_a_table_the_ontology_lacks_is_still_returned(
     loaded: OBQCValidator,
 ) -> None:

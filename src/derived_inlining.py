@@ -43,21 +43,29 @@ CTE bodies has a budget (:data:`MAX_GROWTH`, :data:`MAX_NODES`): a chain of
 CTEs each reading its predecessor twice doubles at every stage, and past the
 budget the query is judged as written.
 
-No MCP or ontology dependency: the caller passes the tables' columns.
+No MCP or ontology dependency: the caller passes the tables' columns, and
+which of them a star returns.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from itertools import islice
 
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.schema import MappingSchema, normalize_name
 
-from .group_grain import ROW_GENERATORS, only_tests
+from .group_grain import (
+    ROW_GENERATORS,
+    expands,
+    grouping_position,
+    only_tests,
+    unplace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +78,14 @@ REPEATS = "_oba_repeats"
 
 #: {schema: {table: {column: type}}}, as sqlglot's MappingSchema reads it.
 Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
+
+#: {schema: {table: the columns its star returns}}, for the tables whose star
+#: is known: written out as these, in the schema's order of them. A star over
+#: any other table is written out as every column of it -- the names a reader
+#: takes from it are among them -- but a guess at their number, so a grouping
+#: key by position behind it is not taken to name the output it lands on
+#: (:func:`_unplace_positions`).
+Visible = Mapping[str, Mapping[str, Collection[str]]]
 
 #: How much larger than the query its CTEs written in may grow: each reference
 #: is a copy of a body, and a CTE that reads its predecessor twice doubles the
@@ -114,7 +130,10 @@ def worth_inlining(parsed: exp.Expr) -> bool:
 
 
 def inlined(
-    parsed: exp.Expr, dialect: str, schema: Schema | None = None
+    parsed: exp.Expr,
+    dialect: str,
+    schema: Schema | None = None,
+    visible: Visible | None = None,
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -124,6 +143,11 @@ def inlined(
         schema: The tables' columns, so that unqualified names and stars
             inside a relation resolve; without it, only what the query
             qualifies itself can be followed.
+        visible: Which of *schema*'s columns a star returns, where that is
+            known (:data:`Visible`); without it, every one, in *schema*'s
+            order. A column a star leaves out -- ClickHouse's MATERIALIZED,
+            MySQL's INVISIBLE -- written out would move every position after
+            it.
 
     Returns:
         The query with its relations written in: once, or -- when it reads
@@ -131,7 +155,7 @@ def inlined(
         :data:`MAX_VARIANTS`. Empty when the query cannot be rewritten, which
         only means nothing more is judged.
     """
-    tree = _qualified(parsed, dialect, schema)
+    tree = _qualified(parsed, dialect, schema, visible)
     if tree is None:
         return []
     try:
@@ -216,7 +240,10 @@ def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | Non
 
 
 def _qualified(
-    parsed: exp.Expr, dialect: str, schema: Schema | None
+    parsed: exp.Expr,
+    dialect: str,
+    schema: Schema | None,
+    visible: Visible | None = None,
 ) -> exp.Expr | None:
     """*parsed* with every column qualified by its relation, or None.
 
@@ -226,12 +253,14 @@ def _qualified(
     spread = _spread(parsed.copy(), dialect)
     attempts = (schema, None) if schema else (None,)
     for number, attempt in enumerate(attempts, 1):
+        # The last attempt may have the copy itself: one copy each.
+        tree = spread if number == len(attempts) else spread.copy()
         try:
+            _unplace_positions(tree, _star_known(attempt, visible))
             qualified: exp.Expr = qualify(
-                # The last attempt may have the copy itself: one copy each.
-                spread if number == len(attempts) else spread.copy(),
+                tree,
                 dialect=dialect,
-                schema=dict(attempt) if attempt else None,
+                schema=_sqlglot_schema(attempt, visible, dialect) if attempt else None,
                 validate_qualify_columns=False,
                 quote_identifiers=False,
                 identify=False,
@@ -240,6 +269,180 @@ def _qualified(
         except _FAILURES as error:
             logger.debug("Could not qualify the query: %s", error)
     return None
+
+
+def _sqlglot_schema(
+    schema: Schema, visible: Visible | None, dialect: str
+) -> MappingSchema:
+    """*schema* as sqlglot reads it, a star returning the columns it returns.
+
+    Those *visible* gives, and every column of a table it does not name
+    (:data:`Visible`). sqlglot finds them under its own spelling of the
+    names, so they are spelled as it spells the schema's
+    (``normalize_name``). And it finds them by the name the query writes:
+    ``FROM orders`` looks for ``orders`` at the top, where a schema's name is
+    -- so a table is listed there as well, under its own name, where that is
+    the name of one table and of no schema.
+    """
+    tables: dict[str, object] = {
+        db: {table: dict(columns) for table, columns in db_tables.items()}
+        for db, db_tables in schema.items()
+    }
+    if visible is None:
+        return MappingSchema(tables, dialect=dialect)
+
+    def spelled(name: str, is_table: bool = False) -> str:
+        return normalize_name(name, dialect=dialect, is_table=is_table).name
+
+    shown: dict[str, object] = {}
+    alone: dict[str, set[str] | None] = {}
+    for db, db_tables in schema.items():
+        known = visible.get(db) or {}
+        in_db: dict[str, set[str]] = {}
+        for table, columns in db_tables.items():
+            name = spelled(table, True)
+            star = known.get(table, columns)
+            in_db[name] = {spelled(column) for column in star}
+            alone[name] = in_db[name] if name not in alone else None
+        shown[spelled(db, True)] = in_db
+    for name, found in alone.items():
+        if found is not None and name not in shown:
+            shown[name] = found
+    return MappingSchema(tables, visible=shown, dialect=dialect)
+
+
+def _star_known(
+    schema: Schema | None, visible: Visible | None
+) -> Callable[[exp.Table], bool | None]:
+    """Whether a star over a table returns columns whose number is known.
+
+    Those of a table *visible* names (:data:`Visible`) -- or of any table of
+    *schema*, when it gives none -- and a table named without its schema
+    where every table of that name is one. None for a name no table of
+    *schema* has; without *schema* no star is written out.
+    """
+    full: dict[tuple[str, str], bool] = {}
+    alone: dict[str, bool] = {}
+    for db, tables in (schema or {}).items():
+        for table in tables:
+            known = visible is None or table in (visible.get(db) or {})
+            key = (db.lower(), table.lower())
+            full[key] = full.get(key, True) and known
+            alone[table.lower()] = alone.get(table.lower(), True) and known
+
+    def star_known(table: exp.Table) -> bool | None:
+        name = table.name.lower()
+        if table.db:
+            return full.get((table.db.lower(), name))
+        return alone.get(name)
+
+    return star_known
+
+
+def _unplace_positions(
+    tree: exp.Expr, star_known: Callable[[exp.Table], bool | None]
+) -> None:
+    """Mark the grouping keys by position behind a star of unknown width.
+
+    sqlglot writes a star out and reads ``GROUP BY 7`` as the seventh output
+    of what it wrote -- right only where it knows how many columns the star
+    returns. Where it does not (:func:`_star_known`), a key behind it may be
+    any output (:func:`src.group_grain.unplace`), as when the query is
+    judged as written: ``SELECT *, arrayJoin(...) AS a ... GROUP BY 1, ...,
+    7`` groups by the generator where ``*`` returns six columns, and by a
+    column where it returns seven.
+
+    A star returns a known number of columns where it is a plain ``*`` or
+    ``t.*`` over tables whose star is known, over CTEs and derived tables
+    whose own stars are, and joined without ``USING``, ``NATURAL`` or a
+    SEMI or ANTI join, whose columns a star reads differently by dialect.
+    """
+    ctes: dict[str, list[exp.Expr]] = {}
+    for cte in tree.find_all(exp.CTE):
+        ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
+
+    def query_known(query: exp.Expr, seen: frozenset[str]) -> bool:
+        if isinstance(query, exp.Subquery):
+            return query_known(query.this, seen)
+        if isinstance(query, exp.SetOperation):
+            return query_known(query.left, seen) and query_known(query.right, seen)
+        if not isinstance(query, exp.Select):
+            return False
+        return all(
+            star_returns_known(p, query, seen) for p in query.selects if expands(p)
+        )
+
+    def relation_known(node: exp.Expr, seen: frozenset[str]) -> bool:
+        if isinstance(node, exp.Subquery):
+            return query_known(node.this, seen)
+        if not isinstance(node, exp.Table) or not isinstance(node.this, exp.Identifier):
+            return False
+        name = node.name.lower()
+        table = star_known(node)
+        if not node.db and name in ctes:
+            # Whichever CTE of the name it reads, or the table, if it is one.
+            return (
+                name not in seen
+                and table is not False
+                and all(query_known(body, seen | {name}) for body in ctes[name])
+            )
+        return table is True
+
+    def star_returns_known(
+        projection: exp.Expr, select: exp.Select, seen: frozenset[str]
+    ) -> bool:
+        from_ = _arg(select, "from")
+        joins = list(select.args.get("joins") or [])
+        relations = ([from_.this] if from_ is not None else []) + [
+            join.this for join in joins
+        ]
+        if isinstance(projection, exp.Star) and not any(projection.args.values()):
+            return (
+                bool(relations)
+                and all(
+                    not join.args.get("using")
+                    and not join.args.get("method")
+                    and (join.kind or "").upper() not in ("SEMI", "ANTI")
+                    for join in joins
+                )
+                and all(relation_known(r, seen) for r in relations)
+            )
+        if (
+            isinstance(projection, exp.Column)
+            and isinstance(projection.this, exp.Star)
+            and not any(projection.this.args.values())
+            and projection.table
+        ):
+            named = [
+                r
+                for r in relations
+                if (r.alias_or_name or "").lower() == projection.table.lower()
+            ]
+            return len(named) == 1 and relation_known(named[0], seen)
+        return False
+
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        if group is None or not group.expressions:
+            continue
+        first = next(
+            (
+                n
+                for n, p in enumerate(select.selects)
+                if expands(p) and not star_returns_known(p, select, frozenset())
+            ),
+            None,
+        )
+        if first is None:
+            continue
+        keys = []
+        for key in group.expressions:
+            place = grouping_position(key)
+            # 1 to first are the outputs before the star; -1 counts from
+            # the end, past it.
+            behind = place is not None and (place < 0 or place > first)
+            keys.append(unplace(key.copy()) if behind else key)
+        group.set("expressions", keys)
 
 
 def _expand_ctes(tree: exp.Expr) -> None:

@@ -666,11 +666,30 @@ class TestClickHouseStarColumns(unittest.TestCase):
         return table
 
     def test_a_column_star_leaves_out_is_marked(self) -> None:
-        table = self._analyzed([("m",)])
+        # name, default_kind, and the two settings as this connection has them
+        table = self._analyzed([("m", "MATERIALIZED", "false", "false")])
         self.assertEqual(
             [(c.name, c.in_star) for c in table.columns],
             [("id", True), ("v", True), ("m", False)],
         )
+
+    def test_what_star_returns_follows_the_connections_settings(self) -> None:
+        """asterisk_include_*_columns put computed columns back into *."""
+        cases = [
+            # MATERIALIZED: back in its place.
+            (("m", "MATERIALIZED", "true", "false"), True),
+            (("m", "MATERIALIZED", 1, 0), True),
+            # ALIAS: back, but after every other column -- no place known.
+            (("m", "ALIAS", "false", "true"), None),
+            (("m", "ALIAS", "true", "false"), False),
+            # EPHEMERAL: never selected.
+            (("m", "EPHEMERAL", "true", "true"), False),
+        ]
+        for row, in_star in cases:
+            table = self._analyzed([row])
+            self.assertEqual(
+                [c.in_star for c in table.columns], [True, True, in_star], row
+            )
 
     def test_not_known_when_the_catalog_cannot_say(self) -> None:
         from clickhouse_sqlalchemy.exceptions import DatabaseException

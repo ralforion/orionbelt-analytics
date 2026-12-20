@@ -111,6 +111,11 @@ class Keyed:
     #: How many columns ``SELECT *`` returns of it, where its columns'
     #: places are known (``oba:columnOrdinal``); None where they are not.
     width: int | None = None
+    #: Which of *columns* ``SELECT *`` returns, where that is known: not
+    #: ClickHouse's MATERIALIZED columns, MySQL's INVISIBLE ones -- which a
+    #: ClickHouse sorting key, its primary key, may hold. None where it is
+    #: not known, and every column is taken to be among them.
+    star: tuple[str, ...] | None = None
 
     def kind(self, column: str) -> str:
         """The kind of value *column* holds; "" when not known."""
@@ -127,8 +132,23 @@ Catalog = Callable[[exp.Table], Keyed | None]
 # Directions an equality carries what is known.
 _BOTH, _FORWARD = "both", "forward"
 
-# Join kinds whose condition holds for every row they produce, one row per
-# match.
+#: The function a rewrite writes in place of a grouping key by position whose
+#: output it cannot place (:mod:`src.derived_inlining`): one behind a star
+#: whose columns it does not know, which it wrote out as a guess. The key may
+#: name any output.
+UNPLACED = "_oba_unplaced"
+
+
+def unplace(key: exp.Expr) -> exp.Expr:
+    """*key*, a grouping key by position, as one whose output is not known."""
+    return exp.Anonymous(this=UNPLACED, expressions=[key])
+
+
+def unplaced(key: exp.Expr) -> bool:
+    """Whether *key* is a grouping key whose output is not known (:func:`unplace`)."""
+    return isinstance(key, exp.Anonymous) and key.name.lower() == UNPLACED
+
+
 #: Functions that turn one row into several where they are selected:
 #: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's explode (sqlglot's
 #: Explode and its kin), PostgreSQL's generate_series, Spark's inline.
@@ -241,16 +261,17 @@ Width = tuple[int, int | None]
 def _groups_by(group: exp.Group, widths: Sequence[Width], position: int) -> bool:
     """Whether *group* reads the SELECT's output at *position*.
 
-    By ALL, or by its position (:func:`_position`): counted from 1, or from
-    the end for a negative one -- ClickHouse reads ``GROUP BY -1`` as the
-    last output. A key reading it by its alias is a column of that name
+    By ALL, or by its position (:func:`grouping_position`): counted from 1,
+    or from the end for a negative one -- ClickHouse reads ``GROUP BY -1`` as
+    the last output. A key reading it by its alias is a column of that name
     (:func:`_generator_repeats`). Each output takes the places *widths*
     gives it (:func:`_width`): a star before it whose columns are not known
     leaves its place open -- in ``SELECT *, arrayJoin(...) AS a ... GROUP
     BY ..., 8`` ClickHouse counts the star's columns first -- so any place
-    it could have counts.
+    it could have counts. A key whose output a rewrite could not place
+    (:func:`unplaced`) may be any.
     """
-    if group.args.get("all"):
+    if group.args.get("all") or any(unplaced(key) for key in group.expressions):
         return True
 
     def places(spans: Sequence[Width]) -> Width:
@@ -262,7 +283,7 @@ def _groups_by(group: exp.Group, widths: Sequence[Width], position: int) -> bool
 
     first, last = places(widths[:position]), places(widths[position + 1 :])
     for item in group.expressions:
-        place = _position(item)
+        place = grouping_position(item)
         if place is None or place == 0:
             continue
         low, high = first if place > 0 else last
@@ -271,7 +292,7 @@ def _groups_by(group: exp.Group, widths: Sequence[Width], position: int) -> bool
     return False
 
 
-def _position(key: exp.Expr) -> int | None:
+def grouping_position(key: exp.Expr) -> int | None:
     """The output a grouping key names by its position, or None.
 
     An integer literal, in parentheses, signed, or written in hex or binary:
@@ -301,7 +322,7 @@ def _width(
 ) -> Width:
     """How many outputs *output* of *select* stands for (:data:`Width`).
 
-    One, but for a star (:func:`_expands`): a plain ``*`` or ``t.*`` stands
+    One, but for a star (:func:`expands`): a plain ``*`` or ``t.*`` stands
     for its tables' columns where *catalog* knows how many ``SELECT *``
     returns (:attr:`Keyed.width`) -- ``*`` for every relation in sight, a
     SEMI join's tested one only in ClickHouse (:func:`only_tests`) -- and a
@@ -309,7 +330,7 @@ def _width(
     ``COLUMNS(...)``, a pattern, or beside a relation whose columns are not
     known, a join by ``USING`` or ``NATURAL``, which folds two into one.
     """
-    if not _expands(output):
+    if not expands(output):
         return 1, 1
     unknown: Width = 0, None
     if catalog is None:
@@ -363,6 +384,8 @@ def _relations(select: exp.Select) -> list[exp.Expr]:
     ]
 
 
+# Join kinds whose condition holds for every row they produce, one row per
+# match.
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
 
 #: Dialects whose SEMI and ANTI joins show the relation they test for after
@@ -673,9 +696,9 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
     Every dialect with GROUP BY ALL groups by each output holding no
     aggregate. A plain column never holds one -- unless its name is read as
     an alias that does -- and a plain star stands for columns: ``s.*`` all
-    of s's, ``*`` every table's. Expressions are left out -- they fix no
-    column -- and so are stars with EXCLUDE, REPLACE or RENAME, which may
-    drop or change a key.
+    of s's that it returns (:attr:`Keyed.star`), ``*`` every table's.
+    Expressions are left out -- they fix no column -- and so are stars with
+    EXCLUDE, REPLACE or RENAME, which may drop or change a key.
 
     Returns:
         Per output key, what it may stand for (see :meth:`_Names.readings`).
@@ -692,7 +715,9 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
             aliases = [node.table.lower()] if isinstance(node, exp.Column) else tables
             for alias in aliases:
                 if alias in tables:
-                    keys.extend([[(alias, c)] for c in tables[alias][1].columns])
+                    keyed = tables[alias][1]
+                    star = keyed.columns if keyed.star is None else keyed.star
+                    keys.extend([[(alias, c)] for c in star])
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
     return keys
@@ -1057,7 +1082,7 @@ def _equalities(
     return edges, pinned
 
 
-def _expands(projection: exp.Expr) -> bool:
+def expands(projection: exp.Expr) -> bool:
     """Whether *projection* stands for any number of outputs.
 
     A star outside any function and any subquery, however wrapped: ``*``,
@@ -1091,7 +1116,7 @@ def output_at(expressions: Sequence[exp.Expr], key: exp.Expr) -> exp.Expr | None
     if not key.name.isdigit() or not 1 <= int(key.name) <= len(expressions):
         return None
     position = int(key.name)
-    if any(_expands(p) for p in expressions[:position]):
+    if any(expands(p) for p in expressions[:position]):
         return None
     return expressions[position - 1]
 

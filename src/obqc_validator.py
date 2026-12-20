@@ -13,6 +13,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -26,7 +27,13 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
-from .derived_inlining import Schema, inlined, marks_repeats, worth_inlining
+from .derived_inlining import (
+    Schema,
+    Visible,
+    inlined,
+    marks_repeats,
+    worth_inlining,
+)
 from .fan_trap_examples import (
     SHAPE_LEGS,
     SHAPE_SEMI_JOIN,
@@ -43,6 +50,7 @@ from .group_grain import (
     one_row_per_group,
     only_tests,
     output_at,
+    unplaced,
 )
 from .name_suggestions import (
     LIMIT,
@@ -761,6 +769,11 @@ class TableSchema:
 # Column-to-column equalities of a join condition: pairs of (table, column).
 _Comparisons = frozenset[frozenset[tuple[str, str]]]
 
+# Whether the query being judged changes what * returns for itself -- a
+# ClickHouse SETTINGS asterisk_include_materialized_columns = 1 -- so that no
+# star's width is known (OBQCValidator._star_width).
+_STAR_CHANGED: ContextVar[bool] = ContextVar("obqc_star_changed", default=False)
+
 # Verdicts that rest on the data: the relationship is no longer an assumption.
 _CHECKED_STATUSES = frozenset(
     {STATUS_CONFIRMED, STATUS_PARTIAL, STATUS_TARGET_NOT_UNIQUE}
@@ -908,7 +921,7 @@ class OBQCValidator:
         self._disjoint_pairs: set[frozenset] = set()
         # The ontology's tables as sqlglot reads a schema, for writing CTEs
         # into their readers; rebuilt when the schema cache is replaced.
-        self._inline_schema_cached: dict[str, dict[str, dict[str, str]]] = {}
+        self._inline_schema_cached: tuple[Schema, Visible] = ({}, {})
         self._inline_schema_for: OntologySchema | None = None
         # Database views: lower-cased name -> lower-cased output columns.
         # Views are deliberately absent from the ontology (a view pre-joins its
@@ -1553,33 +1566,39 @@ class OBQCValidator:
         # verdict from here on means the query was checked and came back clean.
         result.fan_trap_evaluated = True
 
-        # Extract query components. CTE names first: the rules below need to
-        # know which references name a WITH alias rather than a real table.
-        self._extract_ctes(parsed, result, cte_refs)
-        self._extract_tables(parsed, result, cte_refs)
-        self._extract_columns(parsed, result, dialect, cte_refs)
-        self._extract_joins(parsed, result, cte_refs, sqlglot_dialect)
-        self._extract_aggregations(parsed, result)
+        # A ClickHouse query may change what * returns for itself; no star's
+        # width is known then.
+        star_changed = _STAR_CHANGED.set(self._changes_star(parsed, sqlglot_dialect))
+        try:
+            # Extract query components. CTE names first: the rules below need to
+            # know which references name a WITH alias rather than a real table.
+            self._extract_ctes(parsed, result, cte_refs)
+            self._extract_tables(parsed, result, cte_refs)
+            self._extract_columns(parsed, result, dialect, cte_refs)
+            self._extract_joins(parsed, result, cte_refs, sqlglot_dialect)
+            self._extract_aggregations(parsed, result)
 
-        # Run validation rules
-        self._validate_tables(result, sqlglot_dialect)
-        self._validate_columns(result, sqlglot_dialect)
-        self._validate_qualifiers(result)
-        self._validate_joins(parsed, result, cte_refs)
-        self._validate_table_families(result)
-        self._validate_personal_data(parsed, result)
-        self._validate_type_compatibility(parsed, result)
-        self._validate_date_formats(
-            parsed, result, cte_refs, sqlglot_dialect, dialect.lower()
-        )
-        self._validate_aggregation_context(parsed, result)
-        self._validate_measure_aggregation(parsed, result, cte_refs)
-        self._detect_fan_trap(
-            result, blocking=not allow_fan_out, dialect=sqlglot_dialect
-        )
-        self._detect_fan_trap_inlined(
-            parsed, result, sqlglot_dialect, blocking=not allow_fan_out
-        )
+            # Run validation rules
+            self._validate_tables(result, sqlglot_dialect)
+            self._validate_columns(result, sqlglot_dialect)
+            self._validate_qualifiers(result)
+            self._validate_joins(parsed, result, cte_refs)
+            self._validate_table_families(result)
+            self._validate_personal_data(parsed, result)
+            self._validate_type_compatibility(parsed, result)
+            self._validate_date_formats(
+                parsed, result, cte_refs, sqlglot_dialect, dialect.lower()
+            )
+            self._validate_aggregation_context(parsed, result)
+            self._validate_measure_aggregation(parsed, result, cte_refs)
+            self._detect_fan_trap(
+                result, blocking=not allow_fan_out, dialect=sqlglot_dialect
+            )
+            self._detect_fan_trap_inlined(
+                parsed, result, sqlglot_dialect, blocking=not allow_fan_out
+            )
+        finally:
+            _STAR_CHANGED.reset(star_changed)
 
         # Set overall validity
         result.is_valid = not any(
@@ -3141,11 +3160,19 @@ class OBQCValidator:
             if table is None:
                 return None
             name = node.name.lower()
+            width = self._star_width(table)
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
                 tuple(kind(name, c) for c in table.columns.values()),
-                table.star_width(),
+                width,
+                (
+                    None
+                    if width is None
+                    else tuple(
+                        n for n, c in table.columns.items() if c.ordinal is not None
+                    )
+                ),
             )
 
         return catalog
@@ -3638,8 +3665,9 @@ class OBQCValidator:
         output's alias; an expression contributes the tables of its columns.
         Only a fan-trap sketch reads this, and one built on a guess shows the
         wrong shape, so anything not certain gives None: ``GROUP BY ALL``, a
-        grouping set, a position behind a star, a qualifier that names no
-        table of the scope, or a bare column no single table declares.
+        grouping set, a position behind a star (written out by a rewrite or
+        not), a qualifier that names no table of the scope, or a bare column
+        no single table declares.
 
         Args:
             select: The SELECT, which has a GROUP BY.
@@ -3662,7 +3690,7 @@ class OBQCValidator:
         }
         tables: set[str] = set()
         for key in group.expressions:
-            if isinstance(key, _GROUPING_SET_CONSTRUCTS):
+            if isinstance(key, _GROUPING_SET_CONSTRUCTS) or unplaced(key):
                 return None
             target = output_at(select.expressions, key)
             if target is None and isinstance(key, exp.Literal) and not key.is_string:
@@ -4777,14 +4805,26 @@ class OBQCValidator:
             table = tables.get(node.name.lower())
             if table is None:
                 return None
-            columns = list(table.columns.values())
+            columns = [(table.name, c.name) for c in table.columns.values()]
             # The ontology's own order is no database's: only ordinals say
-            # where SELECT * puts each column, and only where * returns every
-            # one (TableSchema.star_width).
-            ordered = table.star_width() == len(columns)
-            if ordered:
-                columns.sort(key=lambda column: column.ordinal or 0)
-            return Known(tuple((table.name, c.name) for c in columns), ordered)
+            # where SELECT * puts each column, and only where the ontology
+            # says how many it returns (TableSchema.star_width). A column with
+            # no place * leaves out; a name still reads it.
+            if self._star_width(table) is None:
+                return Known(tuple(columns), ordered=False)
+            placed = sorted(
+                (c for c in table.columns.values() if c.ordinal is not None),
+                key=lambda column: column.ordinal or 0,
+            )
+            return Known(
+                tuple((table.name, c.name) for c in placed),
+                ordered=True,
+                hidden=tuple(
+                    (table.name, c.name)
+                    for c in table.columns.values()
+                    if c.ordinal is None
+                ),
+            )
 
         try:
             returned = result_columns(parsed, catalog)
@@ -6495,7 +6535,10 @@ class OBQCValidator:
             return
         reported = self._reported_fan_traps(result)
         notes = {i.message for i in result.issues}
-        for variant in inlined(parsed, dialect, self._inline_schema()):
+        schema, visible = self._inline_schema()
+        if _STAR_CHANGED.get():
+            visible = {}  # every star a guess (_changes_star)
+        for variant in inlined(parsed, dialect, schema, visible):
             scratch = OBQCResult(is_valid=True)
             refs: set[int] = set()
             self._extract_ctes(variant, scratch, refs)
@@ -6607,22 +6650,64 @@ class OBQCValidator:
             tuple(sorted(str(t).lower() for t in finding.get("tables", []))),
         )
 
-    def _inline_schema(self) -> Schema | None:
+    @staticmethod
+    def _changes_star(parsed: exp.Expr, dialect: str) -> bool:
+        """Whether *parsed* changes what ``*`` returns, for itself.
+
+        ClickHouse's ``asterisk_include_materialized_columns`` and
+        ``asterisk_include_alias_columns`` put computed columns into ``*``,
+        and a query's SETTINGS clause sets them for that query, whatever
+        discovery found the connection's to be.
+        """
+        if dialect != "clickhouse":
+            return False
+        return any(
+            identifier.name.lower().startswith("asterisk_")
+            for query in parsed.find_all(exp.Query)
+            for setting in query.args.get("settings") or []
+            for identifier in setting.find_all(exp.Identifier)
+        )
+
+    @staticmethod
+    def _star_width(table: TableSchema) -> int | None:
+        """How many columns ``*`` returns from *table* in the query judged.
+
+        As the ontology says (:meth:`TableSchema.star_width`), unless the
+        query changes it for itself (:meth:`_changes_star`).
+        """
+        return None if _STAR_CHANGED.get() else table.star_width()
+
+    def _inline_schema(self) -> tuple[Schema, Visible]:
         """The ontology's tables as sqlglot reads a schema, built once per ontology.
 
         Only the names matter -- to resolve an unqualified column or a star
-        inside a relation -- so every column is typed alike.
+        inside a relation -- so every column is typed alike, and listed where
+        the ontology places it. What a star returns is known where the
+        ontology says how many columns (:meth:`TableSchema.star_width`): the
+        ones it places. A star over another table is written out as every
+        column, but no grouping key by position behind it is taken to name
+        the output it lands on (:data:`src.derived_inlining.Visible`).
         """
         cache = self._schema_cache
         if cache is None:
-            return None
+            return {}, {}
         if self._inline_schema_for is not cache:
             schema: dict[str, dict[str, dict[str, str]]] = {}
+            visible: dict[str, dict[str, list[str]]] = {}
             for table in cache.tables.values():
-                schema.setdefault(table.schema_name or "public", {})[table.name] = {
-                    column.name: "text" for column in table.columns.values()
+                db = table.schema_name or "public"
+                ordered = sorted(
+                    table.columns.values(),
+                    key=lambda column: (column.ordinal is None, column.ordinal or 0),
+                )
+                schema.setdefault(db, {})[table.name] = {
+                    column.name: "text" for column in ordered
                 }
-            self._inline_schema_cached = schema
+                if table.star_width() is not None:
+                    visible.setdefault(db, {})[table.name] = [
+                        column.name for column in ordered if column.ordinal is not None
+                    ]
+            self._inline_schema_cached = (schema, visible)
             self._inline_schema_for = cache
         return self._inline_schema_cached
 
