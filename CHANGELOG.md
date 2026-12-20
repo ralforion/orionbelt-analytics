@@ -75,6 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so
   a schema showed no tables -- and without an error, the `SHOW TABLES`
   fallback never ran. Every kind but views now counts as a table.
+- **OBQC no longer blocks `t.*`.** `SELECT o.* FROM orders o` was read as a
+  column named `*` and blocked with "Column '*' not found in table
+  'orders'", in every dialect and for views too; beside an aggregate it
+  was also reported as ungrouped. `t.*` is now judged as a bare `*` is:
+  its qualifier must name a table of the query, and its columns are left
+  to the database.
 
 ## [2.7.0] - 2026-12-07
 

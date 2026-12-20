@@ -207,6 +207,13 @@ class TestViewColumnChecking(OBQCViewTestCase):
         result = self.validator.validate("SELECT name FROM v_active_users")
         self.assertEqual(_errors(result), [])
 
+    def test_a_star_of_the_view_is_no_column_of_it(self):
+        for sql in (
+            "SELECT v.* FROM v_active_users v",
+            "SELECT v_active_users.* FROM v_active_users",
+        ):
+            self.assertEqual(_errors(self.validator.validate(sql)), [], sql)
+
 
 class TestUnderivableViewsAreUnchecked(OBQCViewTestCase):
     """When the output list is not knowable, checking it would invent errors."""
