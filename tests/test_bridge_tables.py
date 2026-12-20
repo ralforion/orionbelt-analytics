@@ -1295,6 +1295,15 @@ PINNED = "FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE oi.id = 
             "GROUP BY o.id, 3",
             "clickhouse",
         ),
+        # Another output, counted from the end or by a sign.
+        (
+            f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY -1",
+            "clickhouse",
+        ),
+        (
+            f"SELECT o.id, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY +1",
+            "clickhouse",
+        ),
     ],
 )
 def test_a_generator_in_an_output_runs_after_the_aggregate(
@@ -1329,6 +1338,13 @@ def test_a_generator_in_an_output_runs_after_the_aggregate(
         f"SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY o.id, 6",
         f"SELECT o.*, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} "
         "GROUP BY o.id, 3",
+        # Its position however written: signed, in hex or binary, or from
+        # the end (ClickHouse 25.8: 200 for 100).
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY +1",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY (+1)",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 0x1",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY 0b1",
+        f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY -2",
     ],
 )
 def test_a_generator_the_aggregate_reads_repeats_its_rows(sql: str) -> None:
@@ -2491,6 +2507,36 @@ def test_duckdb_reads_a_bare_name_as_the_column_folded_before(
     assert named.validate(sql, dialect=dialect).is_valid is valid
 
 
+@pytest.mark.parametrize(
+    "joins",
+    [
+        "JOIN orders o USING (order_id) LEFT JOIN order_items i "
+        "ON i.order_id = order_id",
+        "JOIN orders o USING (order_id) LEFT JOIN order_items i "
+        "ON i.order_id = m.order_id",
+        "JOIN orders o USING (order_id), order_items i WHERE i.order_id = m.order_id",
+    ],
+)
+def test_a_condition_on_a_folded_column_compares_every_table_folded_in(
+    named: OBQCValidator, joins: str
+) -> None:
+    """The lines' order_id equals the orders' too: 700 for 600.
+
+    Compared with order_meta alone, which no relationship joins, the lines
+    went unjudged; by USING they were blocked.
+    """
+    sql = f"SELECT SUM(o.total) FROM order_meta m {joins}"
+    assert _kinds(named, sql) == (False, ["measure_across_fan_out"])
+
+
+def test_a_lookup_by_a_folded_column_repeats_nothing(named: OBQCValidator) -> None:
+    sql = (
+        "SELECT SUM(i.qty) FROM order_items i JOIN orders o USING (order_id) "
+        "JOIN order_meta m ON m.order_id = i.order_id"
+    )
+    assert _kinds(named, sql) == (True, [])
+
+
 def test_a_chain_of_joins_by_named_columns_to_lookups_repeats_nothing(
     named: OBQCValidator,
 ) -> None:
@@ -2592,6 +2638,34 @@ def test_clickhouse_expands_a_star_before_the_position_it_groups_by(
     )
     result = named.validate(sql, dialect="clickhouse")
     assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+def test_a_star_of_known_columns_puts_the_generator_after_them(
+    named: OBQCValidator,
+) -> None:
+    """Positions 1-6 are the star's six columns: two rows of 100, right."""
+    sql = (
+        "SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id WHERE i.item_id = 5 "
+        "GROUP BY 1, 2, 3, 4, 5, 6"
+    )
+    assert named.validate(sql, dialect="clickhouse").is_valid
+
+
+def test_a_star_of_columns_with_no_known_places_leaves_every_position_open() -> None:
+    """Without ordinals the star may stand for any number of columns."""
+    validator = OBQCValidator()
+    graph = _ontology(NAMED).graph
+    for triple in list(graph):
+        if str(triple[1]).endswith("columnOrdinal"):
+            graph.remove(triple)
+    validator.load_ontology(graph, "http://example.com/ontology/")
+    sql = (
+        "SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id WHERE i.item_id = 5 "
+        "GROUP BY 1, 2, 3, 4, 5, 6"
+    )
+    assert not validator.validate(sql, dialect="clickhouse").is_valid
 
 
 def test_clickhouse_reads_a_name_of_two_tables_from_the_first(

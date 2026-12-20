@@ -641,5 +641,41 @@ class TestTableInfoDataClass(unittest.TestCase):
         self.assertEqual(table_info.row_count, 100)
 
 
+class TestClickHouseStarColumns(unittest.TestCase):
+    """SELECT * leaves out ClickHouse's MATERIALIZED, ALIAS, EPHEMERAL columns."""
+
+    def _analyzed(self, left_out: object) -> TableInfo:
+        from src.drivers.clickhouse import ClickHouseDriver
+
+        driver = ClickHouseDriver()
+        driver.engine = MagicMock()
+        conn = driver.engine.connect.return_value.__enter__.return_value
+        if isinstance(left_out, Exception):
+            conn.execute.side_effect = left_out
+        else:
+            conn.execute.return_value.fetchall.return_value = left_out
+        inspector = MagicMock()
+        inspector.get_columns.return_value = [
+            {"name": n, "type": "Int32", "nullable": False} for n in ("id", "v", "m")
+        ]
+        inspector.get_pk_constraint.return_value = {"constrained_columns": ["id"]}
+        inspector.get_foreign_keys.return_value = []
+        with patch("src.drivers.clickhouse.inspect", return_value=inspector):
+            table = driver.analyze_table("events")
+        assert table is not None
+        return table
+
+    def test_a_column_star_leaves_out_is_marked(self) -> None:
+        table = self._analyzed([("m",)])
+        self.assertEqual(
+            [(c.name, c.in_star) for c in table.columns],
+            [("id", True), ("v", True), ("m", False)],
+        )
+
+    def test_not_known_when_the_catalog_cannot_say(self) -> None:
+        table = self._analyzed(SQLAlchemyError("no system.columns"))
+        self.assertEqual([c.in_star for c in table.columns], [None, None, None])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

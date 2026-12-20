@@ -698,3 +698,48 @@ def test_a_clickhouse_semi_join_filter_keeps_only_what_reads_the_table(
 ) -> None:
     sql = _SEMI_CTE.format(outputs="i.order_id", where=where)
     assert _validator().validate(sql, dialect="clickhouse").is_valid is valid
+
+
+_SEMI_SHOWN = (
+    "WITH order_items AS (SELECT oi.order_id, x.total FROM shop.order_items oi "
+    "LEFT SEMI JOIN orders x ON x.id = oi.order_id) SELECT SUM(o.total) "
+    "FROM orders o LEFT JOIN order_items i ON i.order_id = o.id WHERE o.id IN "
+    "(SELECT {a}.id FROM orders {a} WHERE {a}.total > 0)"
+)
+
+
+@pytest.mark.parametrize("inner", ["i", "x"])
+def test_a_subquerys_own_relation_is_not_the_relation_of_its_name(
+    inner: str,
+) -> None:
+    """The subquery's i.total is its own orders', no output of the CTE.
+
+    Taken for the CTE's total, which may be the tested orders', it left the
+    CTE unjudged: 400 for 300 on ClickHouse passed.
+    """
+    sql = _SEMI_SHOWN.format(a=inner)
+    result = _validator().validate(sql, dialect="clickhouse")
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+@pytest.mark.parametrize(
+    ("subquery", "written"),
+    [
+        # Its own i: written in.
+        ("SELECT i.id FROM orders i WHERE i.total > 0", True),
+        # The CTE's total, read through the subquery: no column of the table.
+        ("SELECT y.id FROM orders y WHERE y.total > i.total", False),
+    ],
+)
+def test_an_output_of_the_tested_table_is_read_only_through_its_relation(
+    subquery: str, written: bool
+) -> None:
+    parsed = sqlglot.parse_one(
+        "WITH order_items AS (SELECT oi.order_id, x.total FROM order_items oi "
+        "LEFT SEMI JOIN orders x ON x.id = oi.order_id) SELECT SUM(o.total) "
+        "FROM orders o LEFT JOIN order_items i ON i.order_id = o.id "
+        f"WHERE o.id IN ({subquery})",
+        dialect="clickhouse",
+    )
+    (merged,) = inlined(parsed, "clickhouse")
+    assert ("LEFT JOIN order_items AS i" in merged.sql("clickhouse")) is written

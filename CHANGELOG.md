@@ -46,9 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `GROUP BY`, or an `UNNEST` joined as a relation -- still counts, and
   so does one whose alias something before the aggregate reads, directly
   or through another alias: `GROUP BY (a)`, `GROUP BY a + 0`, `WHERE a =
-  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first -- and a
-  `GROUP BY` position behind a star (`SELECT *, arrayJoin(...) AS a ...
-  GROUP BY ..., 7`), which may be the generator's once the star expands.
+  1`, `SUM(o.total * a)`, where ClickHouse expands the rows first -- or
+  by its position, as ClickHouse reads one: in parentheses, signed, in hex
+  or binary (`GROUP BY +1`, `0x1`), negative from the end, and behind a
+  star by the star's columns (`SELECT *, arrayJoin(...) AS a ... GROUP BY
+  ..., 7`), any position the generator could have where their number is
+  not known.
 - **OBQC judges joins by `USING` and `NATURAL`.** They name no table in an
   `ON`, so no fan-trap rule saw what they compare: `SUM(o.total)` across
   `JOIN order_items USING (order_id)` passed where the `ON` spelling is
@@ -58,7 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and every table folded into it, so a chain of such joins is followed
   whichever table comes first. A key compared that way fixes a row as its
   `ON` spelling does: `USING (order_id) WHERE i.item_id = 1` sums one
-  order, and is no longer blocked. A bare name of a folded column is read
+  order, and is no longer blocked. An `ON` or `WHERE` comparing a folded
+  column, by a bare name or any table's, ties the join to every table
+  folded into it as well. A bare name of a folded column is read
   from where the database reads it, in an aggregate too: `COUNT(order_id)`
   over `orders LEFT JOIN order_items USING (order_id)` counts the orders'
   key, which the join repeats, and is judged like `COUNT(o.order_id)`.
@@ -83,6 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the orders' total. A ClickHouse CTE narrowed by a `SEMI` join is still
   written into its reader, as in the other dialects, so long as the reader
   reads none of its outputs that may be the tested table's.
+- **A ClickHouse column `SELECT *` leaves out has no place in the
+  ontology.** `MATERIALIZED`, `ALIAS` and `EPHEMERAL` columns got an
+  `oba:columnOrdinal` like any other, though `*` does not return them, so
+  each column after one was taken to stand a place later than it does --
+  in a `UNION` or a column alias list read by place, and now in a `GROUP
+  BY` position behind a star. Discovery asks `system.columns`; a table
+  with such a column, or one the catalog cannot tell about, has its star
+  places taken as unknown.
 - **sqlglot 30.32.0 or later is required**, up from 28.10.1, which the
   package declared but never ran: before 30.0 `src/result_lineage.py` does
   not import (`exp.Expr`), and older 30.x releases fail parts of the test

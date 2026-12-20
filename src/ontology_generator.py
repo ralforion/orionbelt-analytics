@@ -922,8 +922,16 @@ class OntologyGenerator:
                 self.graph.add((table_uri, self.oba_ns.primaryKey, Literal(pk)))
 
         # Add columns as properties
-        # In the database's order, which SELECT * follows: recorded with each.
-        for ordinal, column in enumerate(table_info.columns, start=1):
+        # In the database's order, which SELECT * follows: each column it
+        # returns gets its place, one it leaves out none. Where that is not
+        # known of a column, no column gets one: the places are unknown.
+        known = all(column.in_star is not None for column in table_info.columns)
+        place = 0
+        for column in table_info.columns:
+            ordinal = None
+            if known and column.in_star:
+                place += 1
+                ordinal = place
             self._add_column_to_ontology(table_uri, column, table_info.name, ordinal)
 
         # Define relationships

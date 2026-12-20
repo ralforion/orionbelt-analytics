@@ -2595,6 +2595,9 @@ class OBQCValidator:
                     join_info["compared_tables"] = self._compared_tables(
                         on_clause, select, visible, join.this, owner=owner
                     )
+                    self._through_folds(
+                        join_info, "on_comparisons", folds.read_at(position), visible
+                    )
                 elif join_info["table"] and (
                     join.args.get("using")
                     or (join.args.get("method") or "").upper() == "NATURAL"
@@ -2638,6 +2641,9 @@ class OBQCValidator:
                         # rule; the others judge a comma join by its tables.
                         join_info["where_comparisons"] = self._column_comparisons(
                             where.this, seen_as, owner
+                        )
+                        self._through_folds(
+                            join_info, "where_comparisons", folds.read_at(), visible
                         )
 
                 result.parsed_joins.append(join_info)
@@ -2692,6 +2698,69 @@ class OBQCValidator:
         join_info["on_tables"] = [*tables, joined]
         join_info["on_comparisons"] = frozenset(comparisons)
         join_info["compared_tables"] = [(table, joined) for table in tables]
+
+    @staticmethod
+    def _through_folds(
+        join_info: dict[str, Any],
+        compared: str,
+        merged: Merged,
+        visible: dict[str, str | None],
+    ) -> None:
+        """Tie a join to every table folded into a column its condition compares.
+
+        A column a USING or NATURAL join folded into one holds the same value
+        in each table folded into it, wherever that table has a row: after
+        ``order_meta m JOIN orders o USING (order_id)``, ``ON i.order_id =
+        order_id`` -- or ``= m.order_id`` -- compares the lines with the
+        orders too, as ``USING (order_id)`` does (:meth:`_read_named_columns`).
+        Each equality with the joined table's column is stated once more per
+        other such table, which the join's tables and compared pairs gain.
+
+        Args:
+            join_info: The join's record, completed in place.
+            compared: The key of its column equalities: ``on_comparisons``,
+                or ``where_comparisons`` for a comma join.
+            merged: The columns folded into one where its condition stands
+                (:meth:`src.group_grain.Folds.read_at`).
+            visible: The names and aliases its condition can read, resolved
+                (:meth:`_visible_references`).
+        """
+        joined = join_info.get("table") or ""
+        if not merged or not joined:
+            return
+        # (table, column) -> the tables, as named, folded into that column.
+        holders: dict[tuple[str, str], list[str]] = {}
+        for name, (members, _) in merged.items():
+            tables = sorted(
+                {t for m in members if (t := visible.get(m))}, key=str.lower
+            )
+            for table in tables:
+                holders[(table.lower(), name)] = tables
+        comparisons = set(join_info.get(compared) or ())
+        added: list[str] = []
+        for pair in list(comparisons):
+            if len(pair) != 2:
+                continue
+            for side in pair:
+                (other,) = pair - {side}
+                if other[0] != joined.lower() or side not in holders:
+                    continue
+                for table in holders[side]:
+                    if table.lower() in (side[0], other[0]):
+                        continue
+                    comparisons.add(frozenset({(table.lower(), side[1]), other}))
+                    if table not in added:
+                        added.append(table)
+        if not added:
+            return
+        join_info[compared] = frozenset(comparisons)
+        tables = join_info.setdefault("on_tables", [])
+        pairs = join_info.setdefault("compared_tables", [])
+        for table in added:
+            if table not in tables:
+                tables.append(table)
+            if (table, joined) not in pairs:
+                pairs.append((table, joined))
 
     def _known_columns(
         self, node: exp.Expr, cte_refs: set[int]
@@ -3045,10 +3114,15 @@ class OBQCValidator:
             if table is None:
                 return None
             name = node.name.lower()
+            # Where SELECT * puts each column is known only from ordinals
+            # 1..n: ClickHouse discovery gives none to a column * leaves out.
+            ordinals = sorted(c.ordinal or 0 for c in table.columns.values())
+            width = len(ordinals)
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
                 tuple(kind(name, c) for c in table.columns.values()),
+                width if ordinals == list(range(1, width + 1)) else None,
             )
 
         return catalog

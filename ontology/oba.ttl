@@ -376,7 +376,7 @@ oba:bridgeBetween a owl:AnnotationProperty ;
 
 oba:columnOrdinal a owl:AnnotationProperty ;
     rdfs:label "column ordinal" ;
-    rdfs:comment "The column's place in its table, from 1, as the database lists it and SELECT * returns it. An ontology keeps no order of its own, so this is what says which column a star puts where: OBQC reads a UNION or a column alias list by it. Where a table's ordinals are absent or do not run from 1 without gaps, the places are taken as unknown." ;
+    rdfs:comment "The column's place in its table, from 1, as the database lists it and SELECT * returns it. An ontology keeps no order of its own, so this is what says which column a star puts where: OBQC reads a UNION, a column alias list or a GROUP BY position by it. A column SELECT * does not return -- ClickHouse's MATERIALIZED, ALIAS and EPHEMERAL columns -- has none. Where any of a table's columns has none, or its ordinals do not run from 1 without gaps, the places are taken as unknown." ;
     rdfs:range xsd:integer .
 
 oba:personalData a owl:AnnotationProperty ;

@@ -108,6 +108,9 @@ class Keyed:
     #: and for a timestamp or time of day, which a time zone can merge. Only
     #: a value of a key's own kind fixes the key.
     kinds: tuple[str, ...] = ()
+    #: How many columns ``SELECT *`` returns of it, where its columns'
+    #: places are known (``oba:columnOrdinal``); None where they are not.
+    width: int | None = None
 
     def kind(self, column: str) -> str:
         """The kind of value *column* holds; "" when not known."""
@@ -137,7 +140,9 @@ ROW_GENERATORS: tuple[type[exp.Expr], ...] = (
 )
 
 
-def _generator_repeats(select: exp.Select) -> bool:
+def _generator_repeats(
+    select: exp.Select, catalog: Catalog | None = None, dialect: str = ""
+) -> bool:
     """Whether a row generator of *select* repeats the rows it aggregates.
 
     One in an output, outside any aggregate, runs after the aggregate:
@@ -150,7 +155,8 @@ def _generator_repeats(select: exp.Select) -> bool:
     ORDER BY and other outputs read it after. One that stands anywhere
     else -- inside an aggregate, in WHERE or the GROUP BY, as a joined
     relation (``CROSS JOIN UNNEST(...)``) -- repeats every row before it
-    is aggregated.
+    is aggregated. *catalog* says how many columns a star stands for
+    (:func:`_groups_by`), and *dialect* which relations it reads.
     """
     group = select.args.get("group")
     # The outputs a generator stands in, by position.
@@ -187,10 +193,12 @@ def _generator_repeats(select: exp.Select) -> bool:
         if not more:
             break
         generated |= more
-    if group is not None and any(
-        _groups_by(group, select.expressions, i) for i in generated
-    ):
-        return True
+    if group is not None:
+        widths = [
+            _width(output, select, catalog, dialect) for output in select.expressions
+        ]
+        if any(_groups_by(group, widths, i) for i in generated):
+            return True
     for column in select.find_all(exp.Column):
         if (
             column.table
@@ -225,32 +233,134 @@ def _reads_name(node: exp.Expr, names: set[str], select: exp.Select) -> bool:
     )
 
 
-def _groups_by(group: exp.Group, outputs: Sequence[exp.Expr], position: int) -> bool:
-    """Whether *group* reads the SELECT's output at *position* of *outputs*.
+#: How many outputs one output of a SELECT stands for, at least and at
+#: most; None for no bound.
+Width = tuple[int, int | None]
 
-    By ALL, or by its position, also in parentheses; a key reading it by
-    its alias is a column of that name (:func:`_generator_repeats`). A star
-    before it (:func:`_expands`) leaves its place open: in ``SELECT *,
-    arrayJoin(...) AS a ... GROUP BY ..., 8`` ClickHouse counts the star's
-    columns first, so it may stand at any position from the lowest it could
-    have on.
+
+def _groups_by(group: exp.Group, widths: Sequence[Width], position: int) -> bool:
+    """Whether *group* reads the SELECT's output at *position*.
+
+    By ALL, or by its position (:func:`_position`): counted from 1, or from
+    the end for a negative one -- ClickHouse reads ``GROUP BY -1`` as the
+    last output. A key reading it by its alias is a column of that name
+    (:func:`_generator_repeats`). Each output takes the places *widths*
+    gives it (:func:`_width`): a star before it whose columns are not known
+    leaves its place open -- in ``SELECT *, arrayJoin(...) AS a ... GROUP
+    BY ..., 8`` ClickHouse counts the star's columns first -- so any place
+    it could have counts.
     """
     if group.args.get("all"):
         return True
-    before = outputs[:position]
-    # The lowest place it may have: a star may stand for no column at all.
-    lowest = 1 + sum(not _expands(output) for output in before)
-    exact = lowest == position + 1
+
+    def places(spans: Sequence[Width]) -> Width:
+        """The places an output may have after (or before) *spans*."""
+        highest = [high for _, high in spans]
+        return 1 + sum(low for low, _ in spans), (
+            None if None in highest else 1 + sum(h or 0 for h in highest)
+        )
+
+    first, last = places(widths[:position]), places(widths[position + 1 :])
     for item in group.expressions:
-        key = _unwrapped(item)
-        if not (
-            isinstance(key, exp.Literal) and not key.is_string and key.name.isdigit()
-        ):
+        place = _position(item)
+        if place is None or place == 0:
             continue
-        place = int(key.name)
-        if place == lowest if exact else place >= lowest:
+        low, high = first if place > 0 else last
+        if low <= abs(place) and (high is None or abs(place) <= high):
             return True
     return False
+
+
+def _position(key: exp.Expr) -> int | None:
+    """The output a grouping key names by its position, or None.
+
+    An integer literal, in parentheses, signed, or written in hex or binary:
+    ClickHouse reads ``GROUP BY (1)``, ``+1``, ``0x1`` and ``0b1`` as the
+    first output and ``-1`` as the last -- not ``1.0``, ``1e0``, ``0 + 1``
+    or a cast.
+    """
+    sign = 1
+    while isinstance(key, (exp.Paren, exp.Pos, exp.Neg)):
+        if isinstance(key, exp.Neg):
+            sign = -sign
+        key = key.this
+    try:
+        if isinstance(key, exp.Literal) and not key.is_string and key.name.isdigit():
+            return sign * int(key.name)
+        if isinstance(key, exp.HexString) and key.args.get("is_integer"):
+            return sign * int(key.name, 16)
+        if isinstance(key, exp.BitString):
+            return sign * int(key.name, 2)
+    except ValueError:
+        return None
+    return None
+
+
+def _width(
+    output: exp.Expr, select: exp.Select, catalog: Catalog | None, dialect: str
+) -> Width:
+    """How many outputs *output* of *select* stands for (:data:`Width`).
+
+    One, but for a star (:func:`_expands`): a plain ``*`` or ``t.*`` stands
+    for its tables' columns where *catalog* knows how many ``SELECT *``
+    returns (:attr:`Keyed.width`) -- ``*`` for every relation in sight, a
+    SEMI join's tested one only in ClickHouse (:func:`only_tests`) -- and a
+    star otherwise for any number: one with ``EXCEPT`` or ``REPLACE``,
+    ``COLUMNS(...)``, a pattern, or beside a relation whose columns are not
+    known, a join by ``USING`` or ``NATURAL``, which folds two into one.
+    """
+    if not _expands(output):
+        return 1, 1
+    unknown: Width = 0, None
+    if catalog is None:
+        return unknown
+    if isinstance(output, exp.Star) and not any(output.args.values()):
+        joins = select.args.get("joins") or []
+        if any(
+            join.args.get("using") or (join.args.get("method") or "").upper()
+            for join in joins
+        ):
+            return unknown
+        from_ = select.args.get("from_") or select.args.get("from")
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in joins if not only_tests(join, dialect)]
+    elif (
+        isinstance(output, exp.Column)
+        and isinstance(output.this, exp.Star)
+        and not any(output.this.args.values())
+        and output.table
+    ):
+        name = output.table.lower()
+        relations = [
+            node
+            for node in _relations(select)
+            if (node.alias_or_name or "").lower() == name
+        ]
+        if len(relations) != 1:
+            return unknown
+    else:
+        return unknown
+    total = 0
+    for relation in relations:
+        if (
+            not isinstance(relation, exp.Table)
+            or relation.args.get("joins")
+            or relation.args.get("pivots")
+        ):
+            return unknown
+        keyed = catalog(relation)
+        if keyed is None or keyed.width is None:
+            return unknown
+        total += keyed.width
+    return (total, total) if relations else unknown
+
+
+def _relations(select: exp.Select) -> list[exp.Expr]:
+    """The relations of *select*: its ``FROM`` and its joins."""
+    from_ = select.args.get("from_") or select.args.get("from")
+    return ([from_.this] if from_ is not None else []) + [
+        join.this for join in select.args.get("joins") or []
+    ]
 
 
 _PLAIN_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN"})
@@ -528,7 +638,7 @@ def _grain(
         ):
             return None
         group_keys = list(group.expressions)
-    if _generator_repeats(select):
+    if _generator_repeats(select, catalog, dialect):
         return None  # arrayJoin, UNNEST: rows multiplied before grouping
     tables = _tables(select, catalog, require_key)
     if tables is None:

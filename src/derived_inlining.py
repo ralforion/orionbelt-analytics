@@ -756,7 +756,9 @@ def _write_in(
     for name, value in outputs.items():
         if value is None:
             if any(
-                column.table.lower() == alias.lower() and column.name.lower() == name
+                column.table.lower() == alias.lower()
+                and column.name.lower() == name
+                and _reads_relation(column, select, alias.lower(), dialect)
                 for column in select.find_all(exp.Column)
             ):
                 # It reads what is no column of the table.
@@ -783,6 +785,23 @@ def _write_in(
     written = table.copy()
     _call(written, alias)
     return written, filter_, repeats
+
+
+def _reads_relation(
+    column: exp.Column, select: exp.Select, name: str, dialect: str = ""
+) -> bool:
+    """Whether *column*, qualified by *name*, reads *select*'s relation of it.
+
+    Not when a SELECT between them has a relation of that name of its own
+    where the column stands (:func:`_relation_names`): ``WHERE o.id IN
+    (SELECT i.id FROM orders i ...)`` reads the subquery's ``i``.
+    """
+    scope = column.find_ancestor(exp.Select)
+    while scope is not None and scope is not select:
+        if name in _relation_names(scope, column, dialect):
+            return False
+        scope = scope.find_ancestor(exp.Select)
+    return scope is select
 
 
 def _mark_repeats(select: exp.Select, repeated: bool) -> None:

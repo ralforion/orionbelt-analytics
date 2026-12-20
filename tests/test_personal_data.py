@@ -343,6 +343,28 @@ def test_the_ontology_records_each_columns_place() -> None:
     assert places == {"id": 1, "name": 2, "email": 3, "segment": 4, "created_at": 5}
 
 
+def _places(in_star: list[bool | None]) -> dict[str, int]:
+    table = _table("events", ["id", "v", "m", "al"][: len(in_star)])
+    for column, shown in zip(table.columns, in_star, strict=True):
+        column.in_star = shown
+    generator = _ontology([table])
+    graph = generator.graph
+    return {
+        str(graph.value(s, generator.oba_ns.columnName)): int(o)
+        for s, o in graph.subject_objects(generator.oba_ns.columnOrdinal)
+    }
+
+
+def test_a_column_select_star_leaves_out_has_no_place() -> None:
+    """ClickHouse's MATERIALIZED and ALIAS columns: * returns id and v only."""
+    assert _places([True, True, False, False]) == {"id": 1, "v": 2}
+    assert _places([True, False, True]) == {"id": 1, "m": 2}
+
+
+def test_no_column_has_a_place_where_one_is_not_known() -> None:
+    assert _places([True, None, True]) == {}
+
+
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [

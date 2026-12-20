@@ -206,6 +206,36 @@ class ClickHouseDriver(DatabaseDriver):
             logger.error(f"Failed to get views: {e}")
             return {}
 
+    def _left_out_of_star(
+        self, conn: Any, table_name: str, schema_name: str | None
+    ) -> set[str] | None:
+        """The columns of a table ``SELECT *`` does not return, or None.
+
+        ClickHouse computes a MATERIALIZED or ALIAS column, and keeps an
+        EPHEMERAL one for defaults only: ``*`` returns none of them, which
+        the inspector does not tell apart. None when the catalog cannot say.
+        """
+        try:
+            query = text("""
+                SELECT name
+                FROM system.columns
+                WHERE database = :db_name AND table = :table_name
+                  AND default_kind IN ('MATERIALIZED', 'ALIAS', 'EPHEMERAL')
+            """)
+            result = conn.execute(
+                query,
+                {
+                    "db_name": schema_name or self._current_database or "default",
+                    "table_name": table_name,
+                },
+            )
+            return {str(row[0]) for row in result.fetchall()}
+        except SQLAlchemyError as e:
+            logger.warning(
+                f"Could not tell which columns of {table_name} * returns: {e}"
+            )
+            return None
+
     def analyze_table(
         self,
         table_name: str,
@@ -276,6 +306,13 @@ class ClickHouseDriver(DatabaseDriver):
                             foreign_key_column=fk_column,
                             comment=col_info.get("comment"),
                         )
+                    )
+
+                # SELECT * leaves out MATERIALIZED, ALIAS and EPHEMERAL columns.
+                left_out = self._left_out_of_star(conn, table_name, schema_name)
+                for column in columns:
+                    column.in_star = (
+                        None if left_out is None else column.name not in left_out
                     )
 
                 # ClickHouse enrichment: engine, sorting_key, row count

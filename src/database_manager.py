@@ -63,6 +63,10 @@ class ColumnInfo:
     # format ("%Y%m%d"), when sampling showed one; None when it holds no
     # dates, or they could not be read unambiguously. See date_formats.py.
     date_format: str | None = None
+    # Whether SELECT * returns it: ClickHouse leaves out MATERIALIZED, ALIAS
+    # and EPHEMERAL columns. None when that is not known, which leaves where
+    # a star puts each of its table's columns unknown (oba:columnOrdinal).
+    in_star: bool | None = True
 
 
 @dataclass
