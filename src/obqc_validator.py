@@ -1505,6 +1505,8 @@ class OBQCValidator:
             )
             return result
 
+        self._set_aside_settings(parsed)
+
         # Past the guards: the rules below really run, so a "not detected"
         # verdict from here on means the query was checked and came back clean.
         result.fan_trap_evaluated = True
@@ -1552,6 +1554,24 @@ class OBQCValidator:
         )
 
         return result
+
+    @staticmethod
+    def _set_aside_settings(parsed: exp.Expr) -> None:
+        """Take ClickHouse's ``SETTINGS`` clauses out of the tree the rules read.
+
+        ``SELECT ... SETTINGS max_threads = 1`` sets a server option for the
+        query, and sqlglot parses each one as ``column = value``. Every rule
+        then read ``max_threads`` as a column no table has, so any query with
+        settings -- on a subquery or CTE too -- was blocked as
+        ``COLUMN_NOT_FOUND``. The clause names no table or column, so the
+        query is judged without it; the database still runs it as written.
+
+        Args:
+            parsed: Parsed query, changed in place.
+        """
+        for query in list(parsed.find_all(exp.Query)):
+            if query.args.get("settings"):
+                query.set("settings", None)
 
     def _extract_ctes(
         self, parsed: exp.Expr, result: OBQCResult, cte_refs: set[int]

@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC no longer blocks ClickHouse queries with `SETTINGS`.** sqlglot
+  reads `SETTINGS max_threads = 1` as `column = 1`, so a query that set
+  an option -- at its end, or on a subquery or CTE -- was blocked with
+  `Column 'max_threads' not found`. The clause names no column; OBQC now
+  judges the query without it, and the database still runs it as written.
 - **OBQC no longer blocks a join narrowed to one row per key.** The latest
   payment of each order (`p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
   o.id)`), or one order line by its key (`WHERE oi.id = 5`), repeats no
