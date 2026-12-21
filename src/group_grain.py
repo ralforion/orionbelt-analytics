@@ -1101,29 +1101,43 @@ def matched_table(expr: exp.Expr) -> str | None:
     return None
 
 
+def projected_matcher(projection: exp.Expr) -> str | None:
+    """The table *projection* matches columns of, when it is ``COLUMNS(...)``.
+
+    Only as the output itself, in parentheses or with ``APPLY``: ClickHouse
+    returns each column it matches as an output of its own there. Inside a
+    function or an operator they are its arguments, of one output --
+    ``concat(COLUMNS('name|email'), '!')`` is ``concat(name, email, '!')`` --
+    and inside a subquery they are the subquery's. See :func:`matched_table`.
+    """
+    node = projection
+    while isinstance(node, (exp.Paren, exp.Apply)):
+        node = node.this
+    return matched_table(node)
+
+
 def expands(projection: exp.Expr) -> bool:
     """Whether *projection* stands for any number of outputs.
 
     A star outside any function and any subquery, however wrapped: ``*``,
-    ``t.*``, ``(*)``, ``((t.*))``, ``* LIKE 'e%'`` (sqlglot reads that as a
-    comparison of the star). And ``COLUMNS(...)`` or ``t.COLUMNS(...)``
-    anywhere in it (:func:`matched_table`). A star a function takes is one
-    output (``COUNT(*)``, ``struct_pack(*)``), and so is a subquery's
-    (``(SELECT * ...)``).
+    ``t.*``, ``(*)``, ``((t.*))``, ``* APPLY(f)``, ``* LIKE 'e%'`` (sqlglot
+    reads that as a comparison of the star). And ``COLUMNS(...)`` or
+    ``t.COLUMNS(...)`` as the output itself (:func:`projected_matcher`). A
+    star a function takes is one output (``COUNT(*)``, ``struct_pack(*)``),
+    and so is a subquery's (``(SELECT * ...)``).
     """
     select = projection.parent
     for star in projection.find_all(exp.Star):
         node = star.parent
         while node is not None and node is not select:
-            if isinstance(node, (exp.Func, exp.Query)):
+            if isinstance(node, (exp.Func, exp.Query)) and not isinstance(
+                node, exp.Apply
+            ):
                 break
             node = node.parent
         else:
             return True
-    return any(
-        matched_table(node) is not None
-        for node in projection.find_all(exp.Columns, exp.Dot)
-    )
+    return projected_matcher(projection) is not None
 
 
 def output_at(expressions: Sequence[exp.Expr], key: exp.Expr) -> exp.Expr | None:

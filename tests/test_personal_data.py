@@ -608,6 +608,50 @@ def test_a_column_star_leaves_out_is_returned_by_name_only(
     assert returned == expected
 
 
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # A function's arguments: one output, under its alias. ClickHouse
+        # 25.8 returns concat(name, ' <', email, '>') as label.
+        (
+            "SELECT label FROM (SELECT concat(c.COLUMNS('^name$'), ' <', "
+            "c.email, '>') AS label FROM customers c)",
+            ["email", "name"],
+        ),
+        (
+            "SELECT label FROM (SELECT concat(COLUMNS('^name$'), ' <', "
+            "email, '>') AS label FROM customers)",
+            ["email", "name"],
+        ),
+        (
+            "SELECT id FROM (SELECT concat(COLUMNS('mail'), '!') AS label, id "
+            "FROM customers)",
+            [],
+        ),
+        # A subquery's: of the subquery's one output.
+        (
+            "SELECT id FROM (SELECT (SELECT max(COLUMNS('^name$')) FROM customers) "
+            "AS n, c.id FROM customers c)",
+            [],
+        ),
+        # With APPLY, an output each, through the function.
+        ("SELECT COLUMNS('mail') APPLY(upper) FROM customers", ["email", "name"]),
+        ("SELECT * APPLY(upper) FROM customers", ["name"]),
+        ("SELECT c.* APPLY(upper) FROM customers c", ["name"]),
+    ],
+)
+def test_a_matcher_inside_an_output_is_one_output(
+    email_left_out: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    returned = [
+        e.split(".", 1)[1]
+        for i in email_left_out.validate(sql, dialect="clickhouse").issues
+        if i.issue_type == OBQCIssueType.PERSONAL_DATA
+        for e in i.related_entities
+    ]
+    assert returned == expected
+
+
 def test_a_replacement_in_a_table_the_ontology_lacks_is_still_returned(
     loaded: OBQCValidator,
 ) -> None:

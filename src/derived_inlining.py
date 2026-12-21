@@ -401,105 +401,41 @@ def _unplace_positions(
     any output (:func:`src.group_grain.unplace`), as when the query is
     judged as written: ``SELECT *, arrayJoin(...) AS a ... GROUP BY 1, ...,
     7`` groups by the generator where ``*`` returns six columns, and by a
-    column where it returns seven. ``GROUP BY ALL`` groups by the columns
-    the star returns, which are not known either: written out from every
-    column, they would take in a key that ClickHouse computes and ``*``
-    leaves out. It gets such a key too, which makes it no shorthand for the
-    outputs (``GROUP BY ALL x``), so it fixes nothing.
+    column where it returns seven.
 
-    A star returns a known number of columns where it is a plain ``*`` or
-    ``t.*`` over tables whose star is known, over CTEs and derived tables
-    whose own stars are, and joined without ``USING``, ``NATURAL`` or a
-    SEMI or ANTI join, whose columns a star reads differently by dialect.
+    ``GROUP BY ALL`` groups by the columns the star returns, wherever they
+    stand: a ``USING`` or ``NATURAL`` join moves them, it keeps them known.
+    Over a table whose star is not known they are not: written out from
+    every column, they would take in a key that ClickHouse computes and
+    ``*`` leaves out. Such a grouping becomes one by the outputs that are
+    plain columns, and a key for the star's that fixes none
+    (:func:`_group_by_columns`): what those columns and the WHERE fix still
+    holds.
 
-    Each CTE and query is judged once: a chain of CTEs, each reading the one
-    before twice, is judged in steps rather than along every path through
-    it. A CTE read while it is being judged reads itself (``RECURSIVE``) or
-    the table of its name, and its star is not taken as known.
+    Each CTE and query is judged once (:class:`_StarJudge`).
     """
     ctes: dict[str, list[exp.Expr]] = {}
     for cte in tree.find_all(exp.CTE):
         ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
-    judged: dict[int, bool] = {}
-    judged_ctes: dict[str, bool] = {}
-    judging: set[str] = set()
-
-    def query_known(query: exp.Expr) -> bool:
-        if id(query) not in judged:
-            judged[id(query)] = judge_query(query)
-        return judged[id(query)]
-
-    def judge_query(query: exp.Expr) -> bool:
-        if isinstance(query, exp.Subquery):
-            return query_known(query.this)
-        if isinstance(query, exp.SetOperation):
-            return query_known(query.left) and query_known(query.right)
-        if not isinstance(query, exp.Select):
-            return False
-        return all(star_returns_known(p, query) for p in query.selects if expands(p))
-
-    def cte_known(name: str) -> bool:
-        if name in judging:
-            return False
-        if name not in judged_ctes:
-            judging.add(name)
-            judged_ctes[name] = all(query_known(body) for body in ctes[name])
-            judging.discard(name)
-        return judged_ctes[name]
-
-    def relation_known(node: exp.Expr) -> bool:
-        if isinstance(node, exp.Subquery):
-            return query_known(node.this)
-        if not isinstance(node, exp.Table) or not isinstance(node.this, exp.Identifier):
-            return False
-        name = node.name.lower()
-        table = star_known(node)
-        if not node.db and name in ctes:
-            # Whichever CTE of the name it reads, or the table, if it is one.
-            return table is not False and cte_known(name)
-        return table is True
-
-    def star_returns_known(projection: exp.Expr, select: exp.Select) -> bool:
-        from_ = _arg(select, "from")
-        joins = list(select.args.get("joins") or [])
-        relations = ([from_.this] if from_ is not None else []) + [
-            join.this for join in joins
-        ]
-        if isinstance(projection, exp.Star) and not any(projection.args.values()):
-            return (
-                bool(relations)
-                and all(
-                    not join.args.get("using")
-                    and not join.args.get("method")
-                    and (join.kind or "").upper() not in ("SEMI", "ANTI")
-                    for join in joins
-                )
-                and all(relation_known(r) for r in relations)
-            )
-        if (
-            isinstance(projection, exp.Column)
-            and isinstance(projection.this, exp.Star)
-            and not any(projection.this.args.values())
-            and projection.table
-        ):
-            named = [
-                r
-                for r in relations
-                if (r.alias_or_name or "").lower() == projection.table.lower()
-            ]
-            return len(named) == 1 and relation_known(named[0])
-        return False
-
+    places = _StarJudge(ctes, star_known, places=True)
+    columns = _StarJudge(ctes, star_known, places=False)
     for select in tree.find_all(exp.Select):
         group = select.args.get("group")
-        every_output = group is not None and bool(group.args.get("all"))
-        if group is None or not (group.expressions or every_output):
+        if group is None:
+            continue
+        if group.args.get("all") and not any(
+            v for k, v in group.args.items() if k != "all"
+        ):
+            if any(expands(p) and not columns.known(p, select) for p in select.selects):
+                _group_by_columns(select, group)
+            continue
+        if not group.expressions:
             continue
         first = next(
             (
                 n
                 for n, p in enumerate(select.selects)
-                if expands(p) and not star_returns_known(p, select)
+                if expands(p) and not places.known(p, select)
             ),
             None,
         )
@@ -512,9 +448,125 @@ def _unplace_positions(
             # the end, past it.
             behind = place is not None and (place < 0 or place > first)
             keys.append(unplace(key.copy()) if behind else key)
-        if every_output:
-            keys.append(unplace(exp.Star()))
         group.set("expressions", keys)
+
+
+def _group_by_columns(select: exp.Select, group: exp.Group) -> None:
+    """*group*, a ``GROUP BY ALL``, as a grouping by *select*'s plain columns.
+
+    Every output that is a column, however aliased or parenthesised, and a
+    key that stands for the rest (:func:`src.group_grain.unplace`): a star's
+    columns, which are not known, and expressions, which fix no column.
+    """
+    keys: list[exp.Expr] = []
+    for projection in select.selects:
+        node = projection.this if isinstance(projection, exp.Alias) else projection
+        while isinstance(node, exp.Paren):
+            node = node.this
+        if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+            keys.append(node.copy())
+    group.set("all", None)
+    group.set("expressions", [*keys, unplace(exp.Star())])
+
+
+class _StarJudge:
+    """Whether sqlglot writes a star out as the columns the database returns.
+
+    With *places*, in their number and order, so that a grouping key by
+    position behind it names the output it lands on: a plain ``*`` or
+    ``t.*`` over tables whose star is known (:func:`_star_known`), over CTEs
+    and derived tables whose own stars are, and joined without ``USING``,
+    ``NATURAL`` or a SEMI or ANTI join, whose columns a star reads
+    differently by dialect. Without, only which columns: a ``USING`` or
+    ``NATURAL`` join folds two into one, of the same value.
+
+    Each CTE and query is judged once: a chain of CTEs, each reading the one
+    before twice, is judged in steps rather than along every path through
+    it. A CTE read while it is being judged reads itself (``RECURSIVE``) or
+    the table of its name, and its star is not taken as known.
+    """
+
+    def __init__(
+        self,
+        ctes: Mapping[str, list[exp.Expr]],
+        star_known: Callable[[exp.Table], bool | None],
+        places: bool,
+    ) -> None:
+        self._ctes = ctes
+        self._star_known = star_known
+        self._places = places
+        self._queries: dict[int, bool] = {}
+        self._judged: dict[str, bool] = {}
+        self._judging: set[str] = set()
+
+    def known(self, projection: exp.Expr, select: exp.Select) -> bool:
+        """Whether *projection*, a star of *select*, is written out as returned."""
+        from_ = _arg(select, "from")
+        joins = list(select.args.get("joins") or [])
+        relations = ([from_.this] if from_ is not None else []) + [
+            join.this for join in joins
+        ]
+        if isinstance(projection, exp.Star) and not any(projection.args.values()):
+            return (
+                bool(relations)
+                and all(
+                    (
+                        not self._places
+                        or not (join.args.get("using") or join.args.get("method"))
+                    )
+                    and (join.kind or "").upper() not in ("SEMI", "ANTI")
+                    for join in joins
+                )
+                and all(self._relation(r) for r in relations)
+            )
+        if (
+            isinstance(projection, exp.Column)
+            and isinstance(projection.this, exp.Star)
+            and not any(projection.this.args.values())
+            and projection.table
+        ):
+            named = [
+                r
+                for r in relations
+                if (r.alias_or_name or "").lower() == projection.table.lower()
+            ]
+            return len(named) == 1 and self._relation(named[0])
+        return False
+
+    def _query(self, query: exp.Expr) -> bool:
+        if id(query) not in self._queries:
+            self._queries[id(query)] = self._judge(query)
+        return self._queries[id(query)]
+
+    def _judge(self, query: exp.Expr) -> bool:
+        if isinstance(query, exp.Subquery):
+            return self._query(query.this)
+        if isinstance(query, exp.SetOperation):
+            return self._query(query.left) and self._query(query.right)
+        if not isinstance(query, exp.Select):
+            return False
+        return all(self.known(p, query) for p in query.selects if expands(p))
+
+    def _cte(self, name: str) -> bool:
+        if name in self._judging:
+            return False
+        if name not in self._judged:
+            self._judging.add(name)
+            self._judged[name] = all(self._query(body) for body in self._ctes[name])
+            self._judging.discard(name)
+        return self._judged[name]
+
+    def _relation(self, node: exp.Expr) -> bool:
+        if isinstance(node, exp.Subquery):
+            return self._query(node.this)
+        if not isinstance(node, exp.Table) or not isinstance(node.this, exp.Identifier):
+            return False
+        name = node.name.lower()
+        table = self._star_known(node)
+        if not node.db and name in self._ctes:
+            # Whichever CTE of the name it reads, or the table, if it is one.
+            return table is not False and self._cte(name)
+        return table is True
 
 
 def _expand_ctes(tree: exp.Expr) -> None:

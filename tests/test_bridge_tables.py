@@ -2831,6 +2831,62 @@ def test_group_by_all_groups_by_no_key_the_star_leaves_out(
     assert validator.validate(sql, "clickhouse").is_valid is known
 
 
+@pytest.mark.parametrize(
+    ("key_in_star", "label_in_star"),
+    [(True, True), (False, True), (None, None), (False, None)],
+    ids=["key-returned", "key-left-out", "unknown", "alias-unplaced"],
+)
+@pytest.mark.parametrize(
+    "items_read",
+    ["order_items", "(SELECT * FROM order_items)", "x"],
+    ids=["table", "derived", "cte"],
+)
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_group_by_all_keeps_what_its_columns_and_where_fix(
+    key_in_star: bool | None,
+    label_in_star: bool | None,
+    items_read: str,
+    joined: str,
+    dialect: str,
+) -> None:
+    """A star not known fixes no key; the WHERE and the outputs named still do.
+
+    WHERE i.item_id = 1 leaves one item, and an item_id output of its own
+    groups by it: whatever * returns, each group holds one item and the
+    order's total once. A USING join moves the columns * returns, it does
+    not hide any. (Through a relation whose * leaves item_id out,
+    ClickHouse finds no i.item_id: no fan-trap, whatever else.)
+    """
+    items = _table(
+        "order_items",
+        ["item_id", "order_id", "qty", "label"],
+        pk=["item_id"],
+        fks=[_named_fk("order_id", "orders")],
+    )
+    items.columns[0].in_star = key_in_star
+    items.columns[3].in_star = label_in_star
+    if key_in_star is None:
+        for column in items.columns:
+            column.in_star = None
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([items if t.name == "order_items" else t for t in NAMED]).graph,
+        "http://example.com/ontology/",
+    )
+    with_ = "WITH x AS (SELECT * FROM order_items) " if items_read == "x" else ""
+    joins = f"FROM orders o JOIN {items_read} i {joined}"
+    pinned = f"{with_}SELECT *, SUM(o.total) {joins} WHERE i.item_id = 1 GROUP BY ALL"
+    named = f"{with_}SELECT *, i.item_id, SUM(o.total) {joins} GROUP BY ALL"
+    assert validator.validate(pinned, dialect).fan_trap_findings == [], pinned
+    assert validator.validate(named, dialect).fan_trap_findings == [], named
+    known = key_in_star is True and label_in_star is True
+    loose = f"{with_}SELECT *, SUM(o.total) {joins} GROUP BY ALL"
+    assert validator.validate(loose, dialect).is_valid is known, loose
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(

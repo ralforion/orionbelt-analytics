@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .group_grain import matched_table
+from .group_grain import matched_table, projected_matcher
 
 logger = logging.getLogger(__name__)
 
@@ -313,18 +313,14 @@ class _Lineage:
             sources = self._named(scope, table) if table else _selected(scope)
             merged = not table and self._merges_columns(scope)
             return self._star(star, sources, scope, open_places=merged or pattern)
-        matchers = [
-            matched
-            for node in projection.find_all(exp.Columns, exp.Dot)
-            if (matched := matched_table(node)) is not None
-        ]
-        if matchers:
-            # COLUMNS(...): as many outputs as columns match, named after them
-            # -- in ClickHouse a column * leaves out too.
+        matched = projected_matcher(projection)
+        if matched is not None:
+            # COLUMNS(...) as the output itself: as many outputs as columns
+            # match, named after them -- in ClickHouse a column * leaves out
+            # too. Inside a function it is one output, of its name or alias.
             every = frozenset(self._value(projection, scope))
             names = [
                 n
-                for matched in matchers
                 for node, s in self._matched(scope, matched)
                 for n in self._source(node, s).names(hidden=True)
             ]
@@ -337,10 +333,14 @@ class _Lineage:
         """The star *projection* is, the table it is of, and if a pattern picks.
 
         ``*``, ``c.*``, ``* ILIKE '%mail%'`` and ``* LIKE 'e%'`` (which sqlglot
-        reads as a comparison of the star) all return columns.
+        reads as a comparison of the star) all return columns, and so does
+        ClickHouse's ``* APPLY(upper)``, each through the function.
         """
-        node = projection.this if isinstance(projection, exp.Not) else projection
-        pattern = node is not projection
+        node = projection
+        while isinstance(node, exp.Apply):
+            node = node.this
+        pattern = isinstance(node, exp.Not)
+        node = node.this if pattern else node
         if isinstance(node, exp.Predicate) and isinstance(
             node.this, (exp.Star, exp.Column)
         ):
