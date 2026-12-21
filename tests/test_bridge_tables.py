@@ -2887,6 +2887,34 @@ def test_group_by_all_keeps_what_its_columns_and_where_fix(
     assert validator.validate(loose, dialect).is_valid is known, loose
 
 
+@pytest.mark.parametrize(
+    "items_read",
+    ["order_items", "(SELECT * FROM order_items)", "x"],
+    ids=["table", "derived", "cte"],
+)
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_group_by_all_keeps_a_known_star_beside_columns(
+    items_read: str, joined: str, dialect: str
+) -> None:
+    """COLUMNS(...) fixes no key; i.* beside it still groups by the item.
+
+    Checked on DuckDB: 100 per item with i.*, and 200 with o.*, whose
+    columns leave the order's two items in one group. (The fan-trap only:
+    ``i.*`` over a table is still read as a column named ``*`` here.)
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    with_ = "WITH x AS (SELECT * FROM order_items) " if items_read == "x" else ""
+    joins = f"FROM orders o JOIN {items_read} i {joined}"
+    for star, fans_out in (("i.*", False), ("*", False), ("o.*", True)):
+        sql = f"{with_}SELECT COLUMNS('qty'), {star}, SUM(o.total) {joins} GROUP BY ALL"
+        findings = validator.validate(sql, dialect).fan_trap_findings
+        assert bool(findings) is fans_out, sql
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(

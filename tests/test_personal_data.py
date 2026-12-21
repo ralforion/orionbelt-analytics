@@ -634,13 +634,18 @@ def test_a_column_star_leaves_out_is_returned_by_name_only(
             "AS n, c.id FROM customers c)",
             [],
         ),
-        # With APPLY, an output each, through the function.
+        # With APPLY, an output each, through the function: a count of each
+        # returns none of its values (checked on ClickHouse 25.8).
         ("SELECT COLUMNS('mail') APPLY(upper) FROM customers", ["email", "name"]),
         ("SELECT * APPLY(upper) FROM customers", ["name"]),
-        ("SELECT c.* APPLY(upper) FROM customers c", ["name"]),
+        ("SELECT c.* APPLY(max) FROM customers c", ["name"]),
+        ("SELECT * APPLY(count) FROM customers", []),
+        ("SELECT * APPLY(uniq) FROM customers", []),
+        ("SELECT COLUMNS('mail') APPLY(count) FROM customers", []),
+        ("SELECT * APPLY(count) APPLY(toString) FROM customers", []),
     ],
 )
-def test_a_matcher_inside_an_output_is_one_output(
+def test_clickhouse_reads_columns_and_apply_where_they_stand(
     email_left_out: OBQCValidator, sql: str, expected: list[str]
 ) -> None:
     returned = [
@@ -650,6 +655,44 @@ def test_a_matcher_inside_an_output_is_one_output(
         for e in i.related_entities
     ]
     assert returned == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # DuckDB repeats the output for each column COLUMNS() matches, named
+        # after it -- or all after the alias.
+        (
+            "SELECT email FROM (SELECT lower(COLUMNS('name|email')) FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
+        (
+            "SELECT x FROM (SELECT lower(COLUMNS('name|email')) AS x FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
+        (
+            "SELECT label FROM (SELECT concat(COLUMNS('^name$'), ' <', email, '>') "
+            "AS label FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
+        # Counted, each returns none of its values.
+        (
+            "SELECT id FROM (SELECT count(COLUMNS('name|email')), max(id) AS id "
+            "FROM customers)",
+            [],
+        ),
+        # Unpacked, the columns are the function's arguments: one output.
+        (
+            "SELECT segment FROM (SELECT concat(*COLUMNS('name|email'), '!') AS l, "
+            "segment FROM customers)",
+            [],
+        ),
+    ],
+)
+def test_duckdb_repeats_an_output_for_each_column_matched(
+    shop: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    assert _returned(shop, sql) == expected
 
 
 def test_a_replacement_in_a_table_the_ontology_lacks_is_still_returned(

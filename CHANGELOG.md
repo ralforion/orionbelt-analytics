@@ -110,13 +110,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any output. `GROUP BY ALL` over a star no longer groups by a left-out
   column -- a ClickHouse sorting key may be one -- nor, where it is not
   known which columns the star returns, by any of them; the plain columns
-  beside it and what `WHERE` fixes still count, and a `USING` join keeps
-  them known. And a left-out column no longer comes back from a star in
-  the personal-data check, while a query naming it, or ClickHouse's
-  `COLUMNS(...)` matching it, is still warned; `c.COLUMNS(...)` is now
-  read as matching `c`'s columns, a `COLUMNS(...)` inside a function as
-  the function's arguments, under the output's alias, and `* APPLY(f)` as
-  the star's columns.
+  and known stars beside it and what `WHERE` fixes still count, and a
+  `USING` join keeps them known. And a left-out column no longer comes
+  back from a star in the personal-data check, while a query naming it,
+  or ClickHouse's `COLUMNS(...)` matching it, is still warned;
+  `c.COLUMNS(...)` is now read as matching `c`'s columns, a `COLUMNS(...)`
+  inside a function as ClickHouse reads it (the function's arguments,
+  under the output's alias) or DuckDB does (the output repeated for each
+  column), and `* APPLY(f)` as the star's columns through `f`, none of
+  whose values a count returns.
 - **A workspace whose schema has a personal-data column is restored
   again.** The saved schema reports what a column's name says it holds
   (`personal_data`), which restoring passed on to a column that has no

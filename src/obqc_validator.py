@@ -1584,12 +1584,12 @@ class OBQCValidator:
             self._validate_qualifiers(result)
             self._validate_joins(parsed, result, cte_refs)
             self._validate_table_families(result)
-            self._validate_personal_data(parsed, result)
+            self._validate_personal_data(parsed, result, sqlglot_dialect)
             self._validate_type_compatibility(parsed, result)
             self._validate_date_formats(
                 parsed, result, cte_refs, sqlglot_dialect, dialect.lower()
             )
-            self._validate_aggregation_context(parsed, result)
+            self._validate_aggregation_context(parsed, result, sqlglot_dialect)
             self._validate_measure_aggregation(parsed, result, cte_refs)
             self._detect_fan_trap(
                 result, blocking=not allow_fan_out, dialect=sqlglot_dialect
@@ -2520,8 +2520,10 @@ class OBQCValidator:
             # What a fan-trap sketch needs to know of the grouping: whether
             # there is one, and which tables its keys come from.
             grouped = select.args.get("group") is not None
-            group_tables = self._group_tables(select, read_map) if grouped else set()
-            outer_tables = self._outer_tables(select, read_map, group_tables)
+            group_tables = (
+                self._group_tables(select, read_map, dialect) if grouped else set()
+            )
+            outer_tables = self._outer_tables(select, read_map, group_tables, dialect)
 
             for position, join in enumerate(select.args.get("joins") or []):
                 # An unqualified column is read among the relations its
@@ -3657,7 +3659,7 @@ class OBQCValidator:
         return node.name.lower()
 
     def _group_tables(
-        self, select: exp.Select, alias_map: dict[str, str]
+        self, select: exp.Select, alias_map: dict[str, str], dialect: str = ""
     ) -> set[str] | None:
         """Tables this SELECT's GROUP BY keys are taken from, lower-cased.
 
@@ -3692,7 +3694,7 @@ class OBQCValidator:
         for key in group.expressions:
             if isinstance(key, _GROUPING_SET_CONSTRUCTS) or unplaced(key):
                 return None
-            target = output_at(select.expressions, key)
+            target = output_at(select.expressions, key, dialect)
             if target is None and isinstance(key, exp.Literal) and not key.is_string:
                 return None
             # An output alias, unless a column of that name is in scope: the
@@ -3715,6 +3717,7 @@ class OBQCValidator:
         select: exp.Select,
         alias_map: dict[str, str],
         group_tables: set[str] | None,
+        dialect: str = "",
     ) -> set[str] | None:
         """Tables this SELECT reads outside its FROM and WHERE, lower-cased.
 
@@ -3752,7 +3755,7 @@ class OBQCValidator:
             target = key.this if isinstance(key, exp.Ordered) else key
             # A position or an output's alias reads what that output reads,
             # which is counted already.
-            if output_at(select.expressions, target) is not None:
+            if output_at(select.expressions, target, dialect) is not None:
                 continue
             if (
                 isinstance(target, exp.Column)
@@ -4785,7 +4788,9 @@ class OBQCValidator:
                     reported.add(pair)
                     result.issues.append(issue)
 
-    def _validate_personal_data(self, parsed: exp.Expr, result: OBQCResult) -> None:
+    def _validate_personal_data(
+        self, parsed: exp.Expr, result: OBQCResult, dialect: str = ""
+    ) -> None:
         """Rule: say so when the result holds personal data (oba:personalData).
 
         Only what the query returns: a column followed from the output through
@@ -4827,7 +4832,7 @@ class OBQCValidator:
             )
 
         try:
-            returned = result_columns(parsed, catalog)
+            returned = result_columns(parsed, catalog, dialect)
         except Exception as e:
             # A query sqlglot cannot scope: any tagged column it names, or all
             # of its tables' under a star.
@@ -5302,7 +5307,7 @@ class OBQCValidator:
         return keys
 
     def _validate_aggregation_context(
-        self, parsed: exp.Expr, result: OBQCResult
+        self, parsed: exp.Expr, result: OBQCResult, dialect: str = ""
     ) -> None:
         """Rule: Validate GROUP BY completeness for aggregation queries."""
         if not result.has_aggregation:
@@ -5360,7 +5365,7 @@ class OBQCValidator:
             group_by_cols: set[str] = set()
             if select.args.get("group"):
                 for group_expr in self._group_by_keys(select.args["group"]):
-                    group_expr = self._grouped_output(group_expr, expressions)
+                    group_expr = self._grouped_output(group_expr, expressions, dialect)
                     if isinstance(group_expr, exp.Column):
                         gb_col_name = group_expr.name.lower()
                         if group_expr.table:
@@ -5432,7 +5437,7 @@ class OBQCValidator:
 
     @staticmethod
     def _grouped_output(
-        key: exp.Expression, expressions: list[exp.Expression]
+        key: exp.Expression, expressions: list[exp.Expression], dialect: str = ""
     ) -> exp.Expression:
         """What a positional grouping key stands for: ``GROUP BY 2``, the second output.
 
@@ -5442,7 +5447,7 @@ class OBQCValidator:
         Anything else is returned as it is: a position past the outputs, and
         one behind a star, whose place is open (:func:`output_at`).
         """
-        projection = output_at(expressions, key)
+        projection = output_at(expressions, key, dialect)
         if projection is None:
             return key
         output = projection.this if isinstance(projection, exp.Alias) else projection

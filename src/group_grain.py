@@ -330,7 +330,7 @@ def _width(
     ``COLUMNS(...)``, a pattern, or beside a relation whose columns are not
     known, a join by ``USING`` or ``NATURAL``, which folds two into one.
     """
-    if not expands(output):
+    if not expands(output, dialect):
         return 1, 1
     unknown: Width = 0, None
     if catalog is None:
@@ -678,7 +678,7 @@ def _grain(
     keys = (
         _output_readings(names)
         if every_output
-        else [_group_readings(key, names) for key in group_keys]
+        else [_group_readings(key, names, dialect) for key in group_keys]
     )
     # A key fixes its column only where grouping keeps distinct values apart:
     # a column of no known kind -- DuckDB's text, whose collation may put 'a'
@@ -1101,29 +1101,44 @@ def matched_table(expr: exp.Expr) -> str | None:
     return None
 
 
-def projected_matcher(projection: exp.Expr) -> str | None:
-    """The table *projection* matches columns of, when it is ``COLUMNS(...)``.
+def spreading_matchers(projection: exp.Expr, dialect: str = "") -> list[str]:
+    """The tables of the ``COLUMNS(...)`` making *projection* many outputs.
 
-    Only as the output itself, in parentheses or with ``APPLY``: ClickHouse
-    returns each column it matches as an output of its own there. Inside a
-    function or an operator they are its arguments, of one output --
-    ``concat(COLUMNS('name|email'), '!')`` is ``concat(name, email, '!')`` --
-    and inside a subquery they are the subquery's. See :func:`matched_table`.
+    One output per column matched (see :func:`matched_table`). In
+    ClickHouse only where it is the output itself, in parentheses or with
+    ``APPLY``: inside a function or an operator the columns are its
+    arguments, of one output -- ``concat(COLUMNS('name|email'), '!')`` is
+    ``concat(name, email, '!')``. In DuckDB, and where the dialect is not
+    known, anywhere in it outside a subquery: the whole output is repeated
+    for each column -- ``lower(COLUMNS('name|email'))`` is ``lower(name)``
+    and ``lower(email)``, named ``name`` and ``email`` -- but not where it is
+    unpacked into a function's arguments (``*COLUMNS(...)``).
     """
-    node = projection
-    while isinstance(node, (exp.Paren, exp.Apply)):
-        node = node.this
-    return matched_table(node)
+    if dialect == "clickhouse":
+        node = projection
+        while isinstance(node, (exp.Paren, exp.Apply)):
+            node = node.this
+        table = matched_table(node)
+        return [] if table is None or node.args.get("unpack") else [table]
+    owner = projection.find_ancestor(exp.Query)
+    tables = [
+        table
+        for node in projection.find_all(exp.Columns, exp.Dot)
+        if (table := matched_table(node)) is not None
+        and not node.args.get("unpack")
+        and node.find_ancestor(exp.Query) is owner
+    ]
+    return list(dict.fromkeys(tables))
 
 
-def expands(projection: exp.Expr) -> bool:
+def expands(projection: exp.Expr, dialect: str = "") -> bool:
     """Whether *projection* stands for any number of outputs.
 
     A star outside any function and any subquery, however wrapped: ``*``,
     ``t.*``, ``(*)``, ``((t.*))``, ``* APPLY(f)``, ``* LIKE 'e%'`` (sqlglot
     reads that as a comparison of the star). And ``COLUMNS(...)`` or
-    ``t.COLUMNS(...)`` as the output itself (:func:`projected_matcher`). A
-    star a function takes is one output (``COUNT(*)``, ``struct_pack(*)``),
+    ``t.COLUMNS(...)`` as *dialect* spreads it (:func:`spreading_matchers`).
+    A star a function takes is one output (``COUNT(*)``, ``struct_pack(*)``),
     and so is a subquery's (``(SELECT * ...)``).
     """
     select = projection.parent
@@ -1137,10 +1152,12 @@ def expands(projection: exp.Expr) -> bool:
             node = node.parent
         else:
             return True
-    return projected_matcher(projection) is not None
+    return bool(spreading_matchers(projection, dialect))
 
 
-def output_at(expressions: Sequence[exp.Expr], key: exp.Expr) -> exp.Expr | None:
+def output_at(
+    expressions: Sequence[exp.Expr], key: exp.Expr, dialect: str = ""
+) -> exp.Expr | None:
     """The output a positional grouping key names: ``GROUP BY 2``, the second.
 
     None when *key* is no position, it is past the outputs, or a star before
@@ -1153,7 +1170,7 @@ def output_at(expressions: Sequence[exp.Expr], key: exp.Expr) -> exp.Expr | None
     if not key.name.isdigit() or not 1 <= int(key.name) <= len(expressions):
         return None
     position = int(key.name)
-    if any(expands(p) for p in expressions[:position]):
+    if any(expands(p, dialect) for p in expressions[:position]):
         return None
     return expressions[position - 1]
 
@@ -1231,13 +1248,15 @@ class _Names:
         return readings[0] if len(readings) == 1 else None
 
 
-def _group_readings(key: exp.Expr, names: _Names) -> list[Ref | None]:
+def _group_readings(
+    key: exp.Expr, names: _Names, dialect: str = ""
+) -> list[Ref | None]:
     """What a grouping key may stand for: itself, or the output it names."""
     select = names.select
     key = key.unnest() if isinstance(key, exp.Paren) else key
     if isinstance(key, exp.Literal) and not key.is_string:
         # GROUP BY 2: the second output, if its place is certain.
-        projection = output_at(select.selects, key)
+        projection = output_at(select.selects, key, dialect)
         if projection is None:
             return [None]
         own = projection if isinstance(projection, exp.Alias) else None

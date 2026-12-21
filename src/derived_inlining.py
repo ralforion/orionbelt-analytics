@@ -257,7 +257,7 @@ def _qualified(
         # The last attempt may have the copy itself: one copy each.
         tree = spread if number == len(attempts) else spread.copy()
         try:
-            _unplace_positions(tree, _star_known(attempt, visible))
+            _unplace_positions(tree, _star_known(attempt, visible), dialect)
             qualified: exp.Expr = qualify(
                 tree,
                 dialect=dialect,
@@ -266,6 +266,7 @@ def _qualified(
                 quote_identifiers=False,
                 identify=False,
             )
+            _write_star_keys(qualified)
             return qualified
         except _FAILURES as error:
             logger.debug("Could not qualify the query: %s", error)
@@ -391,7 +392,9 @@ def _star_known(
 
 
 def _unplace_positions(
-    tree: exp.Expr, star_known: Callable[[exp.Table], bool | None]
+    tree: exp.Expr,
+    star_known: Callable[[exp.Table], bool | None],
+    dialect: str = "",
 ) -> None:
     """Mark the grouping keys that a star of unknown width leaves open.
 
@@ -408,17 +411,17 @@ def _unplace_positions(
     Over a table whose star is not known they are not: written out from
     every column, they would take in a key that ClickHouse computes and
     ``*`` leaves out. Such a grouping becomes one by the outputs that are
-    plain columns, and a key for the star's that fixes none
-    (:func:`_group_by_columns`): what those columns and the WHERE fix still
-    holds.
+    plain columns, the columns of each star that is known, and a key for
+    the rest that fixes none (:func:`_group_by_columns`): what those columns
+    and the WHERE fix still holds.
 
     Each CTE and query is judged once (:class:`_StarJudge`).
     """
     ctes: dict[str, list[exp.Expr]] = {}
     for cte in tree.find_all(exp.CTE):
         ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
-    places = _StarJudge(ctes, star_known, places=True)
-    columns = _StarJudge(ctes, star_known, places=False)
+    places = _StarJudge(ctes, star_known, places=True, dialect=dialect)
+    columns = _StarJudge(ctes, star_known, places=False, dialect=dialect)
     for select in tree.find_all(exp.Select):
         group = select.args.get("group")
         if group is None:
@@ -426,8 +429,11 @@ def _unplace_positions(
         if group.args.get("all") and not any(
             v for k, v in group.args.items() if k != "all"
         ):
-            if any(expands(p) and not columns.known(p, select) for p in select.selects):
-                _group_by_columns(select, group)
+            if any(
+                expands(p, dialect) and not columns.known(p, select)
+                for p in select.selects
+            ):
+                _group_by_columns(select, group, columns, dialect)
             continue
         if not group.expressions:
             continue
@@ -435,7 +441,7 @@ def _unplace_positions(
             (
                 n
                 for n, p in enumerate(select.selects)
-                if expands(p) and not places.known(p, select)
+                if expands(p, dialect) and not places.known(p, select)
             ),
             None,
         )
@@ -451,22 +457,71 @@ def _unplace_positions(
         group.set("expressions", keys)
 
 
-def _group_by_columns(select: exp.Select, group: exp.Group) -> None:
-    """*group*, a ``GROUP BY ALL``, as a grouping by *select*'s plain columns.
+def _group_by_columns(
+    select: exp.Select, group: exp.Group, stars: _StarJudge, dialect: str
+) -> None:
+    """*group*, a ``GROUP BY ALL``, as a grouping by *select*'s columns.
 
-    Every output that is a column, however aliased or parenthesised, and a
-    key that stands for the rest (:func:`src.group_grain.unplace`): a star's
-    columns, which are not known, and expressions, which fix no column.
+    Every output that is a column, however aliased or parenthesised; each
+    star *stars* knows the columns of, which :func:`_write_star_keys` writes
+    out once sqlglot has; and a key that stands for the rest
+    (:func:`src.group_grain.unplace`): the columns of a star not known --
+    or of ``COLUMNS(...)`` -- and expressions, which fix no column.
     """
     keys: list[exp.Expr] = []
     for projection in select.selects:
+        if expands(projection, dialect):
+            if stars.known(projection, select):
+                keys.append(
+                    exp.Anonymous(this=_STAR_KEYS, expressions=[projection.copy()])
+                )
+            continue
         node = projection.this if isinstance(projection, exp.Alias) else projection
         while isinstance(node, exp.Paren):
             node = node.this
-        if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+        if isinstance(node, exp.Column):
             keys.append(node.copy())
     group.set("all", None)
     group.set("expressions", [*keys, unplace(exp.Star())])
+
+
+#: A grouping key standing for the columns sqlglot writes a star out as
+#: (:func:`_group_by_columns`).
+_STAR_KEYS = "_oba_star_keys"
+
+
+def _write_star_keys(tree: exp.Expr) -> None:
+    """Each key for a star's columns as those sqlglot wrote it out as.
+
+    The outputs that are columns of the star's table -- ``i.*`` -- or, for
+    ``*``, of any: a known ``*`` is over known tables only, so every column
+    output is one it returns or one named beside it, a key either way.
+    """
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        if group is None or not any(
+            isinstance(key, exp.Anonymous) and key.name.lower() == _STAR_KEYS
+            for key in group.expressions
+        ):
+            continue
+        columns = []
+        for projection in select.selects:
+            node = projection.this if isinstance(projection, exp.Alias) else projection
+            if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+                columns.append(node)
+        keys: list[exp.Expr] = []
+        for key in group.expressions:
+            if not (isinstance(key, exp.Anonymous) and key.name.lower() == _STAR_KEYS):
+                keys.append(key)
+                continue
+            star = key.expressions[0]
+            table = star.table.lower() if isinstance(star, exp.Column) else None
+            keys += [
+                column.copy()
+                for column in columns
+                if table is None or column.table.lower() == table
+            ]
+        group.set("expressions", keys)
 
 
 class _StarJudge:
@@ -491,10 +546,12 @@ class _StarJudge:
         ctes: Mapping[str, list[exp.Expr]],
         star_known: Callable[[exp.Table], bool | None],
         places: bool,
+        dialect: str = "",
     ) -> None:
         self._ctes = ctes
         self._star_known = star_known
         self._places = places
+        self._dialect = dialect
         self._queries: dict[int, bool] = {}
         self._judged: dict[str, bool] = {}
         self._judging: set[str] = set()
@@ -545,7 +602,9 @@ class _StarJudge:
             return self._query(query.left) and self._query(query.right)
         if not isinstance(query, exp.Select):
             return False
-        return all(self.known(p, query) for p in query.selects if expands(p))
+        return all(
+            self.known(p, query) for p in query.selects if expands(p, self._dialect)
+        )
 
     def _cte(self, name: str) -> bool:
         if name in self._judging:

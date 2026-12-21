@@ -27,9 +27,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .group_grain import matched_table, projected_matcher
+from .group_grain import matched_table, spreading_matchers
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,11 @@ class _Outputs:
 
     def names(self, hidden: bool = False) -> list[str]:
         return [name for name, _ in self.items + (self.hidden if hidden else ())]
+
+
+#: What answers about values, returning none of them: a count, a comparison,
+#: a test (:meth:`_Lineage._value`).
+_ANSWERS = (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate)
 
 
 def _spread(names: Iterable[str], every: frozenset[Column]) -> _Outputs:
@@ -183,12 +189,16 @@ def _selected(scope: Scope) -> list[tuple[exp.Expr, _Source]]:
     return [(node, source) for node, source in scope.selected_sources.values()]
 
 
-def result_columns(parsed: exp.Expr, catalog: Catalog) -> set[Column]:
+def result_columns(
+    parsed: exp.Expr, catalog: Catalog, dialect: str = ""
+) -> set[Column]:
     """The real tables' columns whose values *parsed* returns.
 
     Args:
         parsed: The parsed query.
         catalog: The columns of each table it reads.
+        dialect: The sqlglot dialect it is written in, which decides how
+            ``COLUMNS(...)`` and ``APPLY`` read (:func:`spreading_matchers`).
 
     Returns:
         (table, column) pairs, as *catalog* names them.
@@ -196,14 +206,15 @@ def result_columns(parsed: exp.Expr, catalog: Catalog) -> set[Column]:
     root = build_scope(parsed)
     if root is None:
         return set()
-    return set(_Lineage(root, catalog).outputs(root).everything())
+    return set(_Lineage(root, catalog, dialect).outputs(root).everything())
 
 
 class _Lineage:
     """Each scope's outputs, with the real columns each is made of."""
 
-    def __init__(self, root: Scope, catalog: Catalog) -> None:
+    def __init__(self, root: Scope, catalog: Catalog, dialect: str = "") -> None:
         self._catalog = catalog
+        self._dialect = dialect
         self._scopes = {id(scope.expression): scope for scope in root.traverse()}
         self._done: dict[int, _Outputs] = {}
         # Recursive CTEs being worked out, with what is known of them so far.
@@ -312,15 +323,26 @@ class _Lineage:
         if star is not None:
             sources = self._named(scope, table) if table else _selected(scope)
             merged = not table and self._merges_columns(scope)
-            return self._star(star, sources, scope, open_places=merged or pattern)
-        matched = projected_matcher(projection)
-        if matched is not None:
-            # COLUMNS(...) as the output itself: as many outputs as columns
-            # match, named after them -- in ClickHouse a column * leaves out
-            # too. Inside a function it is one output, of its name or alias.
+            outputs = self._star(star, sources, scope, open_places=merged or pattern)
+            if self._applies_values(projection):
+                return outputs
+            # * APPLY(count): a count of each column, none of its values.
+            return _Outputs(
+                tuple((name, frozenset()) for name, _ in outputs.items),
+                outputs.ordered,
+            )
+        matchers = spreading_matchers(projection, self._dialect)
+        if matchers:
+            # COLUMNS(...) making an output per column it matches -- in
+            # ClickHouse a column * leaves out too -- each named after it, or
+            # all after the alias (DuckDB). Elsewhere it is one output, of its
+            # name or alias, its arguments read by _value.
             every = frozenset(self._value(projection, scope))
+            if isinstance(projection, exp.Alias) and projection.alias:
+                return _spread([projection.alias.lower()], every)
             names = [
                 n
+                for matched in matchers
                 for node, s in self._matched(scope, matched)
                 for n in self._source(node, s).names(hidden=True)
             ]
@@ -351,6 +373,27 @@ class _Lineage:
             star = node.this
             return star, node.table, pattern or star.args.get("ilike") is not None
         return None, "", False
+
+    def _applies_values(self, projection: exp.Expr) -> bool:
+        """Whether each ``APPLY(f)`` around *projection* returns values.
+
+        ``f`` of a column, read as :meth:`_value` reads it: ``count``,
+        ``countIf`` and ``uniq`` answer about the values, returning none.
+        """
+        node = projection
+        while isinstance(node, exp.Apply):
+            function = node.expression
+            if isinstance(function, (exp.Var, exp.Identifier, exp.Column)):
+                try:
+                    function = exp.func(
+                        function.name, exp.column("_"), dialect=self._dialect
+                    )
+                except (SqlglotError, ValueError, TypeError, KeyError):
+                    function = None
+            if isinstance(function, _ANSWERS):
+                return False
+            node = node.this
+        return True
 
     def _star(
         self,
@@ -413,10 +456,13 @@ class _Lineage:
             # ClickHouse matches a column * leaves out too (MATERIALIZED, ALIAS).
             return self._everything(self._matched(scope, table), hidden=True)
         # A count, a comparison or a test answers about values, returning none.
-        if isinstance(
-            expr, (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate)
-        ):
+        if isinstance(expr, _ANSWERS):
             return set()
+        if isinstance(expr, exp.Apply):
+            # COLUMNS(...) APPLY(f): f of each column.
+            return (
+                self._value(expr.this, scope) if self._applies_values(expr) else set()
+            )
         # A CASE or IF returns its branches; its conditions only choose one.
         if isinstance(expr, exp.Case):
             branches = [b.args.get("true") for b in expr.args.get("ifs") or []]

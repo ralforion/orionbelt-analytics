@@ -2813,6 +2813,20 @@ class TestPositionalAndAllGrouping(unittest.TestCase):
             self._errors("SELECT COUNT(*), user_id FROM orders GROUP BY 2"), []
         )
 
+    def test_columns_in_a_function_is_placed_as_its_dialect_reads_it(self):
+        # DuckDB repeats the function for each column matched: 2 is the
+        # second of them, and user_id is ungrouped (DuckDB rejects it).
+        # ClickHouse passes the columns to the function, one output: 2 is
+        # user_id (checked on 25.8).
+        sql = (
+            "SELECT lower(COLUMNS('status|order_date')), user_id, COUNT(*) "
+            "FROM orders GROUP BY 1, 2"
+        )
+        self.assertIn(
+            "Column 'user_id' not in GROUP BY clause", self._errors(sql, "duckdb")
+        )
+        self.assertEqual(self._errors(sql, "clickhouse"), [])
+
     def test_group_by_all_beside_a_legacy_grouping_set_is_no_bare_all(self):
         """Older sqlglot kept ROLLUP in an argument beside "all": GROUP BY ALL
         ROLLUP(user_id) is the SQL set quantifier, not every output."""
