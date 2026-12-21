@@ -13,6 +13,7 @@ keys and join equalities, and the fan-trap suggestion names the key to group
 by.
 """
 
+import dataclasses
 import json
 import re
 from collections.abc import Callable
@@ -27,9 +28,10 @@ from rdflib.namespace import RDFS
 
 import src.main as main_module
 import src.server_state as state_module
+from src import derived_inlining
 from src.bridge_tables import MAX_LISTED_BRIDGES, find_bridges, listed_bridges
 from src.database_manager import ColumnInfo, TableInfo
-from src.group_grain import Folds, Keyed, folded, kept_once
+from src.group_grain import Folds, Keyed, folded, kept_once, unplaced
 from src.handlers import connection as connection_handler
 from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
@@ -545,21 +547,24 @@ def _kind(data_type: str) -> str:
     return "text" if data_type.upper().startswith("VARCHAR") else "exact"
 
 
-def _catalog(node: Any) -> Keyed | None:
+def _catalog(node: Any, stars_known: bool = True) -> Keyed | None:
     table = {t.name: t for t in SCHOOL}.get(node.name)
     if table is None:
         return None
+    columns = tuple(c.name.lower() for c in table.columns)
     return Keyed(
         tuple(k.lower() for k in table.primary_keys),
-        tuple(c.name.lower() for c in table.columns),
+        columns,
         tuple(_kind(c.data_type) for c in table.columns),
+        len(columns) if stars_known else None,
+        columns if stars_known else None,
     )
 
 
-def _kept(sql: str, dialect: str = "duckdb") -> set[str]:
+def _kept(sql: str, dialect: str = "duckdb", stars_known: bool = True) -> set[str]:
     select = sqlglot.parse_one(sql, dialect=dialect)
     assert isinstance(select, sqlglot.exp.Select)
-    return kept_once(select, _catalog)
+    return kept_once(select, lambda node: _catalog(node, stars_known))
 
 
 def test_an_outer_join_carries_what_is_known_toward_its_nulls_only() -> None:
@@ -762,8 +767,11 @@ def test_group_by_all_keys_are_its_plain_outputs() -> None:
     every = "SELECT s.id, SUM(c.credits) " + THROUGH + "GROUP BY ALL"
     for dialect in ("duckdb", "snowflake", "databricks", "bigquery", "clickhouse"):
         assert "courses" in _kept(every, dialect=dialect), dialect
-    # A bare star stands for every table's columns.
-    assert "courses" in _kept("SELECT *, SUM(c.credits) " + THROUGH + "GROUP BY ALL")
+    # A bare star stands for every table's columns, where they are known --
+    # and for none where they are not: it may leave out a key.
+    star = "SELECT *, SUM(c.credits) " + THROUGH + "GROUP BY ALL"
+    assert "courses" in _kept(star)
+    assert "courses" not in _kept(star, stars_known=False)
     # ALL before keys is the set quantifier, not every output.
     assert (
         _kept("SELECT s.id, SUM(c.credits) " + THROUGH + "GROUP BY ALL s.id") == set()
@@ -1339,6 +1347,13 @@ def test_a_generator_in_an_output_runs_after_the_aggregate(
         f"SELECT *, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY o.id, 6",
         f"SELECT o.*, arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} "
         "GROUP BY o.id, 3",
+        # So does a pattern, of every table or one, matching any number of
+        # columns: o.COLUMNS('id|total') returns two, which puts the
+        # generator at 3 (ClickHouse 25.8: 200 for 100).
+        f"SELECT COLUMNS('id|total'), arrayJoin([1, 1]) AS a, SUM(o.total) "
+        f"{PINNED} GROUP BY o.id, o.total, 3",
+        f"SELECT o.COLUMNS('id|total'), arrayJoin([1, 1]) AS a, SUM(o.total) "
+        f"{PINNED} GROUP BY o.id, o.total, 3",
         # Its position however written: signed, in hex or binary, or from
         # the end (ClickHouse 25.8: 200 for 100).
         f"SELECT arrayJoin([1, 1]) AS a, SUM(o.total) {PINNED} GROUP BY +1",
@@ -2769,20 +2784,38 @@ def test_a_query_changing_what_star_returns_has_no_place_known(
         assert validator.validate(changed, "clickhouse").fan_trap_findings, changed
 
 
-@pytest.mark.parametrize("key_in_star", [True, False])
-def test_group_by_all_groups_by_no_key_the_star_leaves_out(key_in_star: bool) -> None:
+@pytest.mark.parametrize(
+    ("key_in_star", "label_in_star"),
+    [(True, True), (False, True), (None, None), (False, None), (True, None)],
+    ids=["key-returned", "key-left-out", "unknown", "alias-unplaced", "key-unsure"],
+)
+@pytest.mark.parametrize(
+    "items_read",
+    ["order_items", "(SELECT * FROM order_items)", "x"],
+    ids=["table", "derived", "cte"],
+)
+def test_group_by_all_groups_by_no_key_the_star_leaves_out(
+    key_in_star: bool | None, label_in_star: bool | None, items_read: str
+) -> None:
     """* returns no item_id where ClickHouse computes it (MATERIALIZED).
 
     GROUP BY ALL then groups by the order and qty: two items of an order
     with the same qty are one group, and the order's total is summed twice.
+    Only where * is known to return the key does it group by it: not where
+    the catalog could not tell, nor beside an ALIAS column the connection's
+    settings put at an unknown place.
     """
     items = _table(
         "order_items",
-        ["item_id", "order_id", "qty"],
+        ["item_id", "order_id", "qty", "label"],
         pk=["item_id"],
         fks=[_named_fk("order_id", "orders")],
     )
     items.columns[0].in_star = key_in_star
+    items.columns[3].in_star = label_in_star
+    if key_in_star is None:
+        for column in items.columns:
+            column.in_star = None
     validator = OBQCValidator()
     validator.load_ontology(
         _ontology([items if t.name == "order_items" else t for t in NAMED]).graph,
@@ -2790,9 +2823,85 @@ def test_group_by_all_groups_by_no_key_the_star_leaves_out(key_in_star: bool) ->
     )
     sql = (
         "SELECT *, SUM(o.total) FROM orders o "
-        "JOIN order_items i ON i.order_id = o.order_id GROUP BY ALL"
+        f"JOIN {items_read} i ON i.order_id = o.order_id GROUP BY ALL"
     )
-    assert validator.validate(sql, "clickhouse").is_valid is key_in_star
+    if items_read == "x":
+        sql = "WITH x AS (SELECT * FROM order_items) " + sql
+    known = key_in_star is True and label_in_star is True
+    assert validator.validate(sql, "clickhouse").is_valid is known
+
+
+@pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_a_schema_named_like_its_table_hides_no_column_of_it(
+    read: Callable[[str], str], dialect: str
+) -> None:
+    """The table orders in the schema orders: 400 for 300 through a CTE.
+
+    sqlglot found the star's columns of ``FROM orders`` under the schema's
+    name, returned none, and the reader's o.total read nothing.
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([dataclasses.replace(t, schema="orders") for t in NAMED]).graph,
+        "http://example.com/ontology/",
+    )
+    sql = read(
+        "SELECT SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id"
+    )
+    result = validator.validate(sql, dialect)
+    assert [f["kind"] for f in result.fan_trap_findings] == [
+        "measure_across_fan_out"
+    ], sql
+
+
+def test_a_chain_of_ctes_is_judged_once_per_cte() -> None:
+    """Each CTE reads the one before twice: 2**n paths, n steps.
+
+    Judged along every path, a chain of 30 never finished, before the
+    limits on writing CTEs in were reached.
+    """
+    looked_up: list[str] = []
+
+    def star_known(table: sqlglot.exp.Table) -> bool | None:
+        looked_up.append(table.name)
+        return True if table.name == "orders" else None
+
+    for depth in (6, 30):
+        looked_up.clear()
+        chain = ["c0 AS (SELECT * FROM orders)"] + [
+            f"c{n} AS (SELECT * FROM c{n - 1} UNION ALL SELECT * FROM c{n - 1})"
+            for n in range(1, depth + 1)
+        ]
+        tree = sqlglot.parse_one(
+            f"WITH {', '.join(chain)} SELECT *, COUNT(*) FROM c{depth} GROUP BY 2",
+            read="duckdb",
+        )
+        derived_inlining._unplace_positions(tree, star_known)
+        assert looked_up.count("orders") == 1
+        assert len(looked_up) <= 2 * depth + 2
+        # Every star is known: position 2 stays the place it names.
+        assert not any(
+            unplaced(key) for key in tree.find(sqlglot.exp.Group).expressions
+        )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A recursive CTE reads itself: its star is not taken as known.
+        "WITH RECURSIVE r AS (SELECT * FROM orders UNION ALL SELECT * FROM r) "
+        "SELECT *, COUNT(*) FROM r GROUP BY 2",
+        # Inside the CTE orders, orders is the table: not taken as known.
+        "WITH orders AS (SELECT * FROM orders) SELECT *, COUNT(*) FROM orders "
+        "GROUP BY 2",
+    ],
+)
+def test_a_cte_read_while_it_is_judged_has_no_star_known(sql: str) -> None:
+    tree = sqlglot.parse_one(sql, read="duckdb")
+    derived_inlining._unplace_positions(tree, lambda table: True)
+    assert all(unplaced(key) for key in tree.args["group"].expressions)
 
 
 def test_ordinals_without_a_count_of_the_star_are_not_trusted() -> None:

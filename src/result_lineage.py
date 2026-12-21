@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, build_scope
 
+from .group_grain import matched_table
+
 logger = logging.getLogger(__name__)
 
 #: A real table's column, as the caller's catalog names them.
@@ -70,15 +72,17 @@ class _Outputs:
     #: A table's columns a name reads but no star returns (:attr:`Known.hidden`).
     hidden: tuple[_Item, ...] = ()
 
-    def everything(self) -> frozenset[Column]:
-        return frozenset(c for _, found in self.items for c in found)
+    def everything(self, hidden: bool = False) -> frozenset[Column]:
+        """What the outputs hold, and with *hidden* what a name may read too."""
+        items = self.items + self.hidden if hidden else self.items
+        return frozenset(c for _, found in items for c in found)
 
     def named(self, name: str) -> frozenset[Column] | None:
         hits = [found for output, found in self.items + self.hidden if output == name]
         return frozenset(c for found in hits for c in found) if hits else None
 
-    def names(self) -> list[str]:
-        return [name for name, _ in self.items]
+    def names(self, hidden: bool = False) -> list[str]:
+        return [name for name, _ in self.items + (self.hidden if hidden else ())]
 
 
 def _spread(names: Iterable[str], every: frozenset[Column]) -> _Outputs:
@@ -309,11 +313,21 @@ class _Lineage:
             sources = self._named(scope, table) if table else _selected(scope)
             merged = not table and self._merges_columns(scope)
             return self._star(star, sources, scope, open_places=merged or pattern)
-        if any(True for _ in projection.find_all(exp.Columns)):
-            # COLUMNS(...): as many outputs as columns match, named after them.
+        matchers = [
+            matched
+            for node in projection.find_all(exp.Columns, exp.Dot)
+            if (matched := matched_table(node)) is not None
+        ]
+        if matchers:
+            # COLUMNS(...): as many outputs as columns match, named after them
+            # -- in ClickHouse a column * leaves out too.
             every = frozenset(self._value(projection, scope))
-            sources = _selected(scope)
-            names = [n for node, s in sources for n in self._source(node, s).names()]
+            names = [
+                n
+                for matched in matchers
+                for node, s in self._matched(scope, matched)
+                for n in self._source(node, s).names(hidden=True)
+            ]
             return _spread(names, every)
         name = projection.alias_or_name.lower()
         return _Outputs(((name, frozenset(self._value(projection, scope))),))
@@ -394,8 +408,10 @@ class _Lineage:
             if isinstance(expr.this, exp.Star):
                 return self._everything(self._named(scope, expr.table))
             return self._column(expr, scope)
-        if isinstance(expr, exp.Columns):
-            return self._everything(_selected(scope))
+        table = matched_table(expr)
+        if table is not None:
+            # ClickHouse matches a column * leaves out too (MATERIALIZED, ALIAS).
+            return self._everything(self._matched(scope, table), hidden=True)
         # A count, a comparison or a test answers about values, returning none.
         if isinstance(
             expr, (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate)
@@ -478,6 +494,10 @@ class _Lineage:
                     self._following.discard(id(projection))
         return None
 
+    def _matched(self, scope: Scope, table: str) -> list[tuple[exp.Expr, _Source]]:
+        """The sources ``COLUMNS(...)`` of *table* matches: all, for ``""``."""
+        return self._named(scope, table) if table else _selected(scope)
+
     @staticmethod
     def _named(scope: Scope, name: str) -> list[tuple[exp.Expr, _Source]]:
         """The FROM or JOIN sources of *scope* called *name*."""
@@ -532,9 +552,11 @@ class _Lineage:
             return self._scopes.get(id(top))
         return None
 
-    def _everything(self, sources: list[tuple[exp.Expr, _Source]]) -> set[Column]:
+    def _everything(
+        self, sources: list[tuple[exp.Expr, _Source]], hidden: bool = False
+    ) -> set[Column]:
         return {
             column
             for node, source in sources
-            for column in self._source(node, source).everything()
+            for column in self._source(node, source).everything(hidden)
         }

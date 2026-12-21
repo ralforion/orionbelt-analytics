@@ -589,6 +589,11 @@ def email_left_out() -> OBQCValidator:
         ("SELECT c.email FROM customers c", ["email"]),
         ("SELECT x.email FROM (SELECT email FROM customers) x", ["email"]),
         ("SELECT * FROM (SELECT *, email FROM customers) x", ["email", "name"]),
+        # COLUMNS() matches it in ClickHouse: any column may be one it picks.
+        ("SELECT COLUMNS('email') FROM customers", ["email", "name"]),
+        ("SELECT c.COLUMNS('mail') FROM customers c", ["email", "name"]),
+        # Not of a derived table, whose star returned none.
+        ("SELECT COLUMNS('email') FROM (SELECT * FROM customers) x", ["name"]),
     ],
 )
 def test_a_column_star_leaves_out_is_returned_by_name_only(

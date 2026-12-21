@@ -54,6 +54,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from itertools import islice
 
 from sqlglot import exp
+from sqlglot.dialects.dialect import DialectType
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
@@ -271,44 +272,94 @@ def _qualified(
     return None
 
 
+class _StarSchema(MappingSchema):
+    """A schema whose star returns, of some tables, only some of the columns.
+
+    sqlglot has its own ``visible`` columns for that, but finds them under
+    the name the query writes: ``FROM orders`` finds a schema named
+    ``orders``, not the table, and its star then returns no column -- a
+    reader of the CTE ``SELECT * FROM orders`` was left reading columns
+    nothing returned. Here a star's columns are found under the table the
+    name resolves to, as the table's columns are.
+    """
+
+    def __init__(
+        self,
+        tables: dict[str, object],
+        stars: Mapping[tuple[str, str], Collection[str]],
+        dialect: str,
+    ) -> None:
+        super().__init__(tables, dialect=dialect)
+        self._stars = {
+            (self._spelled(db), self._spelled(table)): {
+                self._spelled(column, is_table=False) for column in columns
+            }
+            for (db, table), columns in stars.items()
+        }
+
+    def _spelled(
+        self,
+        name: str | exp.Identifier,
+        is_table: bool = True,
+        dialect: DialectType = None,
+        normalize: bool | None = None,
+    ) -> str:
+        """*name* as this schema spells its own names (``normalize_name``)."""
+        return normalize_name(
+            name,
+            dialect=dialect or self.dialect,
+            is_table=is_table,
+            normalize=self.normalize if normalize is None else normalize,
+        ).name
+
+    def column_names(
+        self,
+        table: exp.Table | str,
+        only_visible: bool = False,
+        dialect: DialectType = None,
+        normalize: bool | None = None,
+    ) -> list[str]:
+        columns = super().column_names(table, dialect=dialect, normalize=normalize)
+        if not only_visible or not columns:
+            return columns
+        node = exp.to_table(table, dialect=dialect or self.dialect)
+        name = self._spelled(node.this, dialect=dialect, normalize=normalize)
+        db = node.args.get("db")
+        # A name without its schema is the one table of that name, as sqlglot
+        # finds its columns.
+        found = (
+            [self._spelled(db, dialect=dialect, normalize=normalize)]
+            if db
+            else [
+                schema
+                for schema, tables in self.mapping.items()
+                if isinstance(tables, dict) and name in tables
+            ]
+        )
+        star = self._stars.get((found[0], name)) if len(found) == 1 else None
+        return columns if star is None else [c for c in columns if c in star]
+
+
 def _sqlglot_schema(
     schema: Schema, visible: Visible | None, dialect: str
 ) -> MappingSchema:
     """*schema* as sqlglot reads it, a star returning the columns it returns.
 
     Those *visible* gives, and every column of a table it does not name
-    (:data:`Visible`). sqlglot finds them under its own spelling of the
-    names, so they are spelled as it spells the schema's
-    (``normalize_name``). And it finds them by the name the query writes:
-    ``FROM orders`` looks for ``orders`` at the top, where a schema's name is
-    -- so a table is listed there as well, under its own name, where that is
-    the name of one table and of no schema.
+    (:data:`Visible`).
     """
     tables: dict[str, object] = {
         db: {table: dict(columns) for table, columns in db_tables.items()}
         for db, db_tables in schema.items()
     }
-    if visible is None:
+    if not visible:
         return MappingSchema(tables, dialect=dialect)
-
-    def spelled(name: str, is_table: bool = False) -> str:
-        return normalize_name(name, dialect=dialect, is_table=is_table).name
-
-    shown: dict[str, object] = {}
-    alone: dict[str, set[str] | None] = {}
-    for db, db_tables in schema.items():
-        known = visible.get(db) or {}
-        in_db: dict[str, set[str]] = {}
-        for table, columns in db_tables.items():
-            name = spelled(table, True)
-            star = known.get(table, columns)
-            in_db[name] = {spelled(column) for column in star}
-            alone[name] = in_db[name] if name not in alone else None
-        shown[spelled(db, True)] = in_db
-    for name, found in alone.items():
-        if found is not None and name not in shown:
-            shown[name] = found
-    return MappingSchema(tables, visible=shown, dialect=dialect)
+    stars = {
+        (db, table): columns
+        for db, db_tables in visible.items()
+        for table, columns in db_tables.items()
+    }
+    return _StarSchema(tables, stars, dialect)
 
 
 def _star_known(
@@ -342,7 +393,7 @@ def _star_known(
 def _unplace_positions(
     tree: exp.Expr, star_known: Callable[[exp.Table], bool | None]
 ) -> None:
-    """Mark the grouping keys by position behind a star of unknown width.
+    """Mark the grouping keys that a star of unknown width leaves open.
 
     sqlglot writes a star out and reads ``GROUP BY 7`` as the seventh output
     of what it wrote -- right only where it knows how many columns the star
@@ -350,47 +401,65 @@ def _unplace_positions(
     any output (:func:`src.group_grain.unplace`), as when the query is
     judged as written: ``SELECT *, arrayJoin(...) AS a ... GROUP BY 1, ...,
     7`` groups by the generator where ``*`` returns six columns, and by a
-    column where it returns seven.
+    column where it returns seven. ``GROUP BY ALL`` groups by the columns
+    the star returns, which are not known either: written out from every
+    column, they would take in a key that ClickHouse computes and ``*``
+    leaves out. It gets such a key too, which makes it no shorthand for the
+    outputs (``GROUP BY ALL x``), so it fixes nothing.
 
     A star returns a known number of columns where it is a plain ``*`` or
     ``t.*`` over tables whose star is known, over CTEs and derived tables
     whose own stars are, and joined without ``USING``, ``NATURAL`` or a
     SEMI or ANTI join, whose columns a star reads differently by dialect.
+
+    Each CTE and query is judged once: a chain of CTEs, each reading the one
+    before twice, is judged in steps rather than along every path through
+    it. A CTE read while it is being judged reads itself (``RECURSIVE``) or
+    the table of its name, and its star is not taken as known.
     """
     ctes: dict[str, list[exp.Expr]] = {}
     for cte in tree.find_all(exp.CTE):
         ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
+    judged: dict[int, bool] = {}
+    judged_ctes: dict[str, bool] = {}
+    judging: set[str] = set()
 
-    def query_known(query: exp.Expr, seen: frozenset[str]) -> bool:
+    def query_known(query: exp.Expr) -> bool:
+        if id(query) not in judged:
+            judged[id(query)] = judge_query(query)
+        return judged[id(query)]
+
+    def judge_query(query: exp.Expr) -> bool:
         if isinstance(query, exp.Subquery):
-            return query_known(query.this, seen)
+            return query_known(query.this)
         if isinstance(query, exp.SetOperation):
-            return query_known(query.left, seen) and query_known(query.right, seen)
+            return query_known(query.left) and query_known(query.right)
         if not isinstance(query, exp.Select):
             return False
-        return all(
-            star_returns_known(p, query, seen) for p in query.selects if expands(p)
-        )
+        return all(star_returns_known(p, query) for p in query.selects if expands(p))
 
-    def relation_known(node: exp.Expr, seen: frozenset[str]) -> bool:
+    def cte_known(name: str) -> bool:
+        if name in judging:
+            return False
+        if name not in judged_ctes:
+            judging.add(name)
+            judged_ctes[name] = all(query_known(body) for body in ctes[name])
+            judging.discard(name)
+        return judged_ctes[name]
+
+    def relation_known(node: exp.Expr) -> bool:
         if isinstance(node, exp.Subquery):
-            return query_known(node.this, seen)
+            return query_known(node.this)
         if not isinstance(node, exp.Table) or not isinstance(node.this, exp.Identifier):
             return False
         name = node.name.lower()
         table = star_known(node)
         if not node.db and name in ctes:
             # Whichever CTE of the name it reads, or the table, if it is one.
-            return (
-                name not in seen
-                and table is not False
-                and all(query_known(body, seen | {name}) for body in ctes[name])
-            )
+            return table is not False and cte_known(name)
         return table is True
 
-    def star_returns_known(
-        projection: exp.Expr, select: exp.Select, seen: frozenset[str]
-    ) -> bool:
+    def star_returns_known(projection: exp.Expr, select: exp.Select) -> bool:
         from_ = _arg(select, "from")
         joins = list(select.args.get("joins") or [])
         relations = ([from_.this] if from_ is not None else []) + [
@@ -405,7 +474,7 @@ def _unplace_positions(
                     and (join.kind or "").upper() not in ("SEMI", "ANTI")
                     for join in joins
                 )
-                and all(relation_known(r, seen) for r in relations)
+                and all(relation_known(r) for r in relations)
             )
         if (
             isinstance(projection, exp.Column)
@@ -418,18 +487,19 @@ def _unplace_positions(
                 for r in relations
                 if (r.alias_or_name or "").lower() == projection.table.lower()
             ]
-            return len(named) == 1 and relation_known(named[0], seen)
+            return len(named) == 1 and relation_known(named[0])
         return False
 
     for select in tree.find_all(exp.Select):
         group = select.args.get("group")
-        if group is None or not group.expressions:
+        every_output = group is not None and bool(group.args.get("all"))
+        if group is None or not (group.expressions or every_output):
             continue
         first = next(
             (
                 n
                 for n, p in enumerate(select.selects)
-                if expands(p) and not star_returns_known(p, select, frozenset())
+                if expands(p) and not star_returns_known(p, select)
             ),
             None,
         )
@@ -442,6 +512,8 @@ def _unplace_positions(
             # the end, past it.
             behind = place is not None and (place < 0 or place > first)
             keys.append(unplace(key.copy()) if behind else key)
+        if every_output:
+            keys.append(unplace(exp.Star()))
         group.set("expressions", keys)
 
 

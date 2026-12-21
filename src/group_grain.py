@@ -114,7 +114,7 @@ class Keyed:
     #: Which of *columns* ``SELECT *`` returns, where that is known: not
     #: ClickHouse's MATERIALIZED columns, MySQL's INVISIBLE ones -- which a
     #: ClickHouse sorting key, its primary key, may hold. None where it is
-    #: not known, and every column is taken to be among them.
+    #: not known: a star then stands for no column it is sure to return.
     star: tuple[str, ...] | None = None
 
     def kind(self, column: str) -> str:
@@ -696,9 +696,11 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
     Every dialect with GROUP BY ALL groups by each output holding no
     aggregate. A plain column never holds one -- unless its name is read as
     an alias that does -- and a plain star stands for columns: ``s.*`` all
-    of s's that it returns (:attr:`Keyed.star`), ``*`` every table's.
-    Expressions are left out -- they fix no column -- and so are stars with
-    EXCLUDE, REPLACE or RENAME, which may drop or change a key.
+    of s's that it returns (:attr:`Keyed.star`), ``*`` every table's. Where
+    which those are is not known, it stands for none: every column would
+    take in a key that ClickHouse computes and ``*`` leaves out. Expressions
+    are left out -- they fix no column -- and so are stars with EXCLUDE,
+    REPLACE or RENAME, which may drop or change a key.
 
     Returns:
         Per output key, what it may stand for (see :meth:`_Names.readings`).
@@ -714,10 +716,8 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
                 continue
             aliases = [node.table.lower()] if isinstance(node, exp.Column) else tables
             for alias in aliases:
-                if alias in tables:
-                    keyed = tables[alias][1]
-                    star = keyed.columns if keyed.star is None else keyed.star
-                    keys.extend([[(alias, c)] for c in star])
+                returned = tables[alias][1].star if alias in tables else None
+                keys.extend([[(alias, c)] for c in returned or ()])
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
     return keys
@@ -1082,14 +1082,34 @@ def _equalities(
     return edges, pinned
 
 
+def matched_table(expr: exp.Expr) -> str | None:
+    """The table ClickHouse's ``COLUMNS(...)`` *expr* matches columns of.
+
+    ``""`` for ``COLUMNS('x')``, which matches every table's, and ``c`` for
+    ``c.COLUMNS('x')``, which sqlglot reads as a function under a dotted
+    name. None when *expr* is neither.
+    """
+    if isinstance(expr, exp.Columns):
+        return ""
+    if (
+        isinstance(expr, exp.Dot)
+        and isinstance(expr.expression, exp.Anonymous)
+        and expr.expression.name.upper() == "COLUMNS"
+        and isinstance(expr.this, exp.Identifier)
+    ):
+        return expr.this.name
+    return None
+
+
 def expands(projection: exp.Expr) -> bool:
     """Whether *projection* stands for any number of outputs.
 
     A star outside any function and any subquery, however wrapped: ``*``,
     ``t.*``, ``(*)``, ``((t.*))``, ``* LIKE 'e%'`` (sqlglot reads that as a
-    comparison of the star). And ``COLUMNS(...)`` anywhere in it. A star a
-    function takes is one output (``COUNT(*)``, ``struct_pack(*)``), and so
-    is a subquery's (``(SELECT * ...)``).
+    comparison of the star). And ``COLUMNS(...)`` or ``t.COLUMNS(...)``
+    anywhere in it (:func:`matched_table`). A star a function takes is one
+    output (``COUNT(*)``, ``struct_pack(*)``), and so is a subquery's
+    (``(SELECT * ...)``).
     """
     select = projection.parent
     for star in projection.find_all(exp.Star):
@@ -1100,7 +1120,10 @@ def expands(projection: exp.Expr) -> bool:
             node = node.parent
         else:
             return True
-    return any(True for _ in projection.find_all(exp.Columns))
+    return any(
+        matched_table(node) is not None
+        for node in projection.find_all(exp.Columns, exp.Dot)
+    )
 
 
 def output_at(expressions: Sequence[exp.Expr], key: exp.Expr) -> exp.Expr | None:
