@@ -1482,6 +1482,68 @@ class TestOBQCDialectParity(unittest.TestCase):
                 Dialect.get_or_raise(dialect)  # raises if the dialect is unknown
 
 
+class TestClickHouseSettings(unittest.TestCase):
+    """A ``SETTINGS`` clause sets server options; it names no column.
+
+    sqlglot parses ``SETTINGS max_threads = 1`` as ``column = 1``, and every
+    query with one was blocked: ``Column 'max_threads' not found``.
+    """
+
+    def setUp(self):
+        self.graph, self.base_uri = create_sample_ontology_graph()
+        self.validator = OBQCValidator()
+        self.validator.load_ontology(self.graph, self.base_uri)
+
+    def _validate(self, sql: str) -> OBQCResult:
+        return self.validator.validate(sql, dialect="clickhouse")
+
+    @staticmethod
+    def _missing(result: OBQCResult) -> list[str]:
+        return [
+            issue.message
+            for issue in result.issues
+            if issue.issue_type == OBQCIssueType.COLUMN_NOT_FOUND
+        ]
+
+    def test_settings_are_not_read_as_columns(self):
+        for sql in (
+            "SELECT id, name FROM users SETTINGS max_threads = 1",
+            "SELECT id FROM users ORDER BY id LIMIT 5 SETTINGS max_threads = 1, "
+            "use_query_cache = true, join_algorithm = 'hash'",
+            "SELECT id FROM users SETTINGS max_threads = 1 FORMAT JSON",
+            "SELECT id FROM users UNION ALL SELECT user_id FROM orders "
+            "SETTINGS max_threads = 1",
+            "SELECT id FROM users WHERE id IN "
+            "(SELECT user_id FROM orders SETTINGS max_threads = 2)",
+            "WITH o AS (SELECT user_id FROM orders SETTINGS max_threads = 2) "
+            "SELECT user_id FROM o",
+            "SELECT u.id, SUM(o.total) FROM users u JOIN orders o "
+            "ON o.user_id = u.id GROUP BY u.id SETTINGS join_use_nulls = 1",
+        ):
+            with self.subTest(sql=sql):
+                result = self._validate(sql)
+                self.assertEqual(self._missing(result), [])
+                self.assertTrue(result.is_valid, result.issues)
+
+    def test_a_missing_column_is_still_reported_beside_settings(self):
+        missing = self._missing(
+            self._validate("SELECT nonexistent FROM users SETTINGS max_threads = 1")
+        )
+        self.assertEqual(len(missing), 1)
+        self.assertIn("nonexistent", missing[0])
+
+    def test_a_fan_trap_is_still_caught_beside_settings(self):
+        result = self._validate(
+            "SELECT orders.id, SUM(order_items.quantity), SUM(shipments.cost) "
+            "FROM orders "
+            "JOIN order_items ON orders.id = order_items.order_id "
+            "JOIN shipments ON orders.id = shipments.order_id "
+            "GROUP BY orders.id SETTINGS max_threads = 1"
+        )
+        self.assertTrue(result.fan_trap_blocking)
+        self.assertEqual(self._missing(result), [])
+
+
 class TestOBQCIssue(unittest.TestCase):
     """Test suite for OBQCIssue data class."""
 
