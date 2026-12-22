@@ -265,10 +265,15 @@ def _spread(names: Iterable[str], every: frozenset[Column]) -> _Outputs:
     return _Outputs(items or (("", every),), ordered=False)
 
 
-def _renamed(outputs: _Outputs, alias: exp.Expr | None) -> _Outputs:
-    """*outputs* under an alias's column list: ``c(e)``, ``AS d(e)``."""
+def _renamed(
+    outputs: _Outputs, alias: exp.Expr | None, fold: Callable[[str], str] = str.lower
+) -> _Outputs:
+    """*outputs* under an alias's column list: ``c(e)``, ``AS d(e)``.
+
+    Each name as *fold* compares names (:attr:`_Lineage._fold`).
+    """
     columns = alias.args.get("columns") if isinstance(alias, exp.TableAlias) else None
-    names = [column.name.lower() for column in columns or []]
+    names = [fold(column.name) for column in columns or []]
     if not names:
         return outputs
     if outputs.ordered and len(outputs.items) >= len(names):
@@ -352,6 +357,10 @@ def _as_read(outputs: _Outputs) -> _Outputs:
     )
 
 
+def _same(name: str) -> str:
+    return name
+
+
 def _selected(scope: Scope) -> list[tuple[exp.Expr, _Source]]:
     """*scope*'s FROM and JOIN sources, in order, each with its node."""
     return [(node, source) for node, source in scope.selected_sources.values()]
@@ -383,6 +392,11 @@ class _Lineage:
     def __init__(self, root: Scope, catalog: Catalog, dialect: str = "") -> None:
         self._catalog = catalog
         self._dialect = dialect
+        #: A name as the dialect compares names: ClickHouse tells ``Email``
+        #: from ``email``, the others do not.
+        self._fold: Callable[[str], str] = (
+            _same if dialect == "clickhouse" else str.lower
+        )
         self._scopes = {id(scope.expression): scope for scope in root.traverse()}
         self._done: dict[int, _Outputs] = {}
         # Recursive CTEs being worked out, with what is known of them so far.
@@ -437,11 +451,10 @@ class _Lineage:
             return self._declared(scope, self.outputs(scope.set_operation_scopes[0]))
         return _Outputs()
 
-    @staticmethod
-    def _declared(scope: Scope, outputs: _Outputs) -> _Outputs:
+    def _declared(self, scope: Scope, outputs: _Outputs) -> _Outputs:
         parent = scope.expression.parent
         if isinstance(parent, exp.CTE):
-            return _renamed(outputs, parent.args.get("alias"))
+            return _renamed(outputs, parent.args.get("alias"), self._fold)
         return outputs
 
     def _compute(self, scope: Scope) -> _Outputs:
@@ -524,16 +537,25 @@ class _Lineage:
             # or alias, its arguments read by _value.
             applied = self._applied(projection)
             joined = self._join_names(scope)
-            picks = [(m, pick) for m in matchers for pick in self._picks(scope, m)[0]]
+            # DuckDB reads two of one pattern in step, a column at a time (and
+            # refuses two patterns): the outputs are the first one's.
+            lockstep = len({m.sql() for m in matchers}) == 1
+            read = [
+                (m, self._picks(scope, m)) for m in matchers[: 1 if lockstep else None]
+            ]
+            ordered = lockstep and all(in_order for _, (_, _, in_order) in read)
+            picks = [(m, pick) for m, (found, _, _) in read for pick in found]
             names: list[str] = []
             made: list[frozenset[Column]] = []
             others: list[_Item] = []
             for matcher, (node, name, _, found) in picks:
-                self._bound[id(matcher)] = found
+                bound = matchers if lockstep else [matcher]
+                self._bound.update((id(m), found) for m in bound)
                 try:
                     value = frozenset(self._value(projection, scope))
                 finally:
-                    del self._bound[id(matcher)]
+                    for m in bound:
+                        del self._bound[id(m)]
                 named, also = self._as_joined(name, joined.get(id(node)))
                 names.append(self._applied_name(named, applied))
                 made.append(value)
@@ -542,16 +564,14 @@ class _Lineage:
                 names = _template_names(
                     projection.alias, [(n, groups) for _, (_, n, groups, _) in picks]
                 )
-            held: dict[str, frozenset[Column]] = {}
-            for name, value in zip(names, made, strict=True):
-                held[name] = held.get(name, frozenset()) | value
-            if not held:
-                held[""] = frozenset(self._value(projection, scope))
-            return _Outputs(
-                tuple(held.items()), ordered=False, hidden=tuple(dict.fromkeys(others))
-            )
+            # One output each, in order where known: two named alike are read
+            # apart (value, value_1), and _as_read tells which is which.
+            items = tuple(zip(names, made, strict=True))
+            if not items:
+                return _spread([], frozenset(self._value(projection, scope)))
+            return _Outputs(items, ordered, hidden=tuple(dict.fromkeys(others)))
         found = frozenset(self._value(projection, scope))
-        name = projection.alias_or_name.lower()
+        name = self._fold(projection.alias_or_name)
         if (
             isinstance(projection, exp.Column)
             and projection.table
@@ -610,7 +630,7 @@ class _Lineage:
                 else function.sql(self._dialect)
             )
             name = f"{called}({name})"
-        return name.lower()
+        return self._fold(name)
 
     def _applies_values(self, projection: exp.Expr) -> bool:
         """Whether each ``APPLY(f)`` around *projection* returns values.
@@ -639,19 +659,19 @@ class _Lineage:
         open_places: bool,
     ) -> _Outputs:
         excluded = {
-            column.name.lower()
+            self._fold(column.name)
             for key in ("except_", "except")
             for column in star.args.get(key) or []
         }
         # REPLACE (lower(email) AS email): the output keeps its name and place
         # and holds the replacement's value.
         replaced = {
-            alias.alias.lower(): frozenset(self._value(alias.this, scope))
+            self._fold(alias.alias): frozenset(self._value(alias.this, scope))
             for alias in star.args.get("replace") or []
             if isinstance(alias, exp.Alias)
         }
         renamed = {
-            alias.this.name.lower(): alias.alias.lower()
+            self._fold(alias.this.name): self._fold(alias.alias)
             for alias in star.args.get("rename") or []
             if isinstance(alias, exp.Alias)
         }
@@ -739,7 +759,7 @@ class _Lineage:
 
     def _column(self, column: exp.Column, scope: Scope) -> set[Column]:
         """What *column* reads, in *scope* or, correlated, an enclosing one."""
-        name = column.name.lower()
+        name = self._fold(column.name)
         qualifier = column.table
         current: Scope | None = scope
         # What outputs whose names are not known hold: the name may be one
@@ -762,7 +782,7 @@ class _Lineage:
                         for node, source in _selected(current)
                         if (
                             hit := self._source(node, source).named(
-                                f"{qualifier.lower()}.{name}"
+                                f"{self._fold(qualifier)}.{name}"
                             )
                         )
                         is not None
@@ -807,7 +827,7 @@ class _Lineage:
         for projection in node.selects:
             if (
                 isinstance(projection, exp.Alias)
-                and projection.alias.lower() == name
+                and self._fold(projection.alias) == name
                 and id(projection) not in self._following
                 and column.find_ancestor(exp.Alias) is not projection
             ):
@@ -824,32 +844,41 @@ class _Lineage:
 
     def _picks(
         self, scope: Scope, matcher: exp.Expr
-    ) -> tuple[list[_Picked], set[Column]]:
-        """The columns ``COLUMNS(...)`` *matcher* matches, and what they hold.
+    ) -> tuple[list[_Picked], set[Column], bool]:
+        """The columns ``COLUMNS(...)`` *matcher* matches, what they hold, if in order.
 
         Each as the source it is of, its name, what the pattern captured in it
         (:data:`_Pick`) and what it holds. Over a table the catalog knows, by
         a pattern Python reads as RE2 does (:func:`_as_re2`), only the columns
-        it matches, as the database spells them; elsewhere any column may be
-        one, and what it captured is not known.
+        it matches, as the database spells them, in its order -- known if the
+        catalog knows the table's and none matched is one ``*`` leaves out;
+        elsewhere any column may be one, and what it captured is not known.
         """
         pattern = _matcher_pattern(matcher)
         picks: list[_Picked] = []
+        ordered = True
         for node, source in self._matched(scope, matched_table(matcher) or ""):
             spelled = self._spelled(node, source) if pattern is not None else None
-            if pattern is None or spelled is None:
+            if pattern is None or spelled is None or not isinstance(source, exp.Table):
                 outputs = self._source(node, source)
                 picks += [
                     (node, name, None, found)
                     for name, found in outputs.items + outputs.hidden
                 ]
+                ordered = False
                 continue
+            table = self._table(source)
+            left_out = {column for _, found in table.hidden for column in found}
+            ordered = ordered and table.ordered
             for column in spelled:
                 match = pattern.search(column[1])
                 if match is not None:
                     groups = (column[1], *(group or "" for group in match.groups()))
-                    picks.append((node, column[1].lower(), groups, frozenset({column})))
-        return picks, {column for *_, found in picks for column in found}
+                    name = self._fold(column[1])
+                    picks.append((node, name, groups, frozenset({column})))
+                    ordered = ordered and column not in left_out
+        values = {column for *_, found in picks for column in found}
+        return picks, values, ordered
 
     def _spelled(self, node: exp.Expr, source: _Source) -> list[Column] | None:
         """A table's columns, as the catalog spells them; None if not all known.
@@ -888,7 +917,7 @@ class _Lineage:
         if len(relations) < 2:
             return {}
         merged = {
-            column.name.lower()
+            self._fold(column.name)
             for join in node.args.get("joins") or []
             for column in join.args.get("using") or []
         }
@@ -901,7 +930,7 @@ class _Lineage:
         many = len(relations) > 2
         return {
             id(relation): (
-                key.lower(),
+                self._fold(key),
                 held[i] & shared if many or i else frozenset(),
                 many,
             )
@@ -947,7 +976,7 @@ class _Lineage:
             parent = source.expression.parent
             if isinstance(parent, exp.Subquery):
                 alias = parent.args.get("alias")
-        return _as_read(_renamed(outputs, alias))
+        return _as_read(_renamed(outputs, alias, self._fold))
 
     def _table(self, table: exp.Table) -> _Outputs:
         key = id(table)
@@ -955,9 +984,13 @@ class _Lineage:
             known = self._catalog(table)
             self._tables[key] = (
                 _Outputs(
-                    tuple((c.lower(), frozenset({(t, c)})) for t, c in known.columns),
+                    tuple(
+                        (self._fold(c), frozenset({(t, c)})) for t, c in known.columns
+                    ),
                     known.ordered,
-                    tuple((c.lower(), frozenset({(t, c)})) for t, c in known.hidden),
+                    tuple(
+                        (self._fold(c), frozenset({(t, c)})) for t, c in known.hidden
+                    ),
                 )
                 if known is not None
                 else _Outputs(ordered=False)

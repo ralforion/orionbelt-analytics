@@ -258,7 +258,12 @@ def _qualified(
         # The last attempt may have the copy itself: one copy each.
         tree = spread if number == len(attempts) else spread.copy()
         try:
-            _unplace_positions(tree, _star_known(attempt, visible), dialect)
+            _unplace_positions(
+                tree,
+                _star_known(attempt, visible),
+                dialect,
+                _star_columns(attempt, visible),
+            )
             qualified: exp.Expr = qualify(
                 tree,
                 dialect=dialect,
@@ -392,10 +397,41 @@ def _star_known(
     return star_known
 
 
+def _star_columns(
+    schema: Schema | None, visible: Visible | None
+) -> Callable[[exp.Table], tuple[str, ...] | None]:
+    """The columns a star over a table returns, where :func:`_star_known` knows.
+
+    As *schema* spells them; None for a table whose star is not known, or
+    named without its schema where more than one table has the name.
+    """
+    full: dict[tuple[str, str], tuple[str, ...] | None] = {}
+    alone: dict[str, list[tuple[str, ...] | None]] = {}
+    for db, tables in (schema or {}).items():
+        for table, columns in tables.items():
+            if visible is None:
+                names: tuple[str, ...] | None = tuple(columns)
+            else:
+                shown = (visible.get(db) or {}).get(table)
+                names = None if shown is None else tuple(shown)
+            full[(db.lower(), table.lower())] = names
+            alone.setdefault(table.lower(), []).append(names)
+
+    def star_columns(table: exp.Table) -> tuple[str, ...] | None:
+        name = table.name.lower()
+        if table.db:
+            return full.get((table.db.lower(), name))
+        found = alone.get(name) or []
+        return found[0] if len(found) == 1 else None
+
+    return star_columns
+
+
 def _unplace_positions(
     tree: exp.Expr,
     star_known: Callable[[exp.Table], bool | None],
     dialect: str = "",
+    star_columns: Callable[[exp.Table], tuple[str, ...] | None] | None = None,
 ) -> None:
     """Mark the grouping keys that a star of unknown width leaves open.
 
@@ -422,7 +458,9 @@ def _unplace_positions(
     for cte in tree.find_all(exp.CTE):
         ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
     places = _StarJudge(ctes, star_known, places=True, dialect=dialect)
-    columns = _StarJudge(ctes, star_known, places=False, dialect=dialect)
+    columns = _StarJudge(
+        ctes, star_known, places=False, dialect=dialect, star_columns=star_columns
+    )
     for select in tree.find_all(exp.Select):
         group = select.args.get("group")
         if group is None:
@@ -553,14 +591,19 @@ class _StarJudge:
         star_known: Callable[[exp.Table], bool | None],
         places: bool,
         dialect: str = "",
+        star_columns: Callable[[exp.Table], tuple[str, ...] | None] | None = None,
     ) -> None:
         self._ctes = ctes
         self._star_known = star_known
+        self._star_columns = star_columns or (lambda table: None)
         self._places = places
         self._dialect = dialect
         self._queries: dict[int, bool] = {}
         self._judged: dict[str, bool] = {}
         self._judging: set[str] = set()
+        # What each query surely returns (_returned), and those being found.
+        self._returned_by: dict[int, list[exp.Identifier]] = {}
+        self._returning: set[int] = set()
 
     def known(self, projection: exp.Expr, select: exp.Select) -> bool:
         """Whether *projection*, a star of *select*, is written out as returned."""
@@ -597,14 +640,15 @@ class _StarJudge:
         # COLUMNS(...); a star with EXCEPT or REPLACE, a pattern, APPLY.
         return not self._places and not holds_star(projection)
 
-    def named(self, projection: exp.Expr, select: exp.Select) -> list[exp.Column]:
-        """The columns *projection*, a plain star of *select*, surely returns.
+    def named(self, projection: exp.Expr, select: exp.Select) -> list[exp.Expr]:
+        """Grouping keys for *projection*, a plain star of *select* not known.
 
-        Each output a CTE or derived table it reads names -- ``item_id`` of
-        ``SELECT item_id, * EXCLUDE (item_id) ...`` -- whatever a star there
-        returns beside it. Not one a ``USING`` or ``NATURAL`` join folds into
-        another, nor one of a relation a ``SEMI`` or ``ANTI`` join tests for,
-        which DuckDB's ``*`` leaves out, nor one a column alias list renames.
+        The columns it surely returns: all of each relation whose star is
+        known (a :data:`_STAR_KEYS` key, written out once sqlglot has), and
+        of each other those :meth:`_surely` finds -- ``item_id`` of ``SELECT
+        item_id, * EXCLUDE (item_id) ...``. Not one a ``USING`` or
+        ``NATURAL`` join folds into another, nor one of a relation a ``SEMI``
+        or ``ANTI`` join tests for, which DuckDB's ``*`` leaves out.
         """
         from_ = _arg(select, "from")
         joins = list(select.args.get("joins") or [])
@@ -613,17 +657,16 @@ class _StarJudge:
             for join in joins
             if (join.kind or "").upper() not in ("SEMI", "ANTI")
         ]
-        folded: set[str] = set()
+        natural = any(
+            (join.args.get("method") or "").upper() == "NATURAL" for join in joins
+        )
+        folded = {
+            column.name.lower()
+            for join in joins
+            for column in join.args.get("using") or []
+        }
         if isinstance(projection, exp.Star) and not any(projection.args.values()):
-            if any(
-                (join.args.get("method") or "").upper() == "NATURAL" for join in joins
-            ):
-                return []
-            folded = {
-                column.name.lower()
-                for join in joins
-                for column in join.args.get("using") or []
-            }
+            pass
         elif (
             isinstance(projection, exp.Column)
             and isinstance(projection.this, exp.Star)
@@ -637,54 +680,135 @@ class _StarJudge:
             ]
             if len(relations) != 1:
                 return []
+            natural, folded = False, set()
         else:
             return []
-        keys: list[exp.Column] = []
+        keys: list[exp.Expr] = []
         for relation in relations:
-            body = self._body(relation)
             alias = relation.args.get("alias")
             table = alias.this if isinstance(alias, exp.TableAlias) else relation.this
-            if body is None or not isinstance(table, exp.Identifier):
+            if not isinstance(table, exp.Identifier):
                 continue
-            for output in body.selects:
-                if expands(output, self._dialect):
-                    continue
-                name = (
-                    output.args.get("alias")
-                    if isinstance(output, exp.Alias)
-                    else output.this if isinstance(output, exp.Column) else None
-                )
-                if isinstance(name, exp.Identifier) and name.name.lower() not in folded:
-                    keys.append(exp.Column(this=name.copy(), table=table.copy()))
+            if self._relation(relation):
+                star = exp.Column(this=exp.Star(), table=table.copy())
+                keys.append(exp.Anonymous(this=_STAR_KEYS, expressions=[star]))
+            elif not natural:
+                keys += [
+                    exp.Column(this=name.copy(), table=table.copy())
+                    for name in self._surely(relation)
+                    if name.name.lower() not in folded
+                ]
         return keys
 
-    def _body(self, relation: exp.Expr) -> exp.Select | None:
-        """The SELECT a derived table or CTE *relation* reads, its names kept.
+    def _surely(self, relation: exp.Expr) -> list[exp.Identifier]:
+        """The columns a star over *relation* surely returns.
 
-        None for a table, a union, a relation a column alias list renames,
-        and a name that may be read as a table, as either of two CTEs, or as
-        a CTE it does not see (:func:`_sees`).
+        Of a table whose star is known, its columns; of a CTE or derived
+        table, what its query surely returns (:meth:`_returned`); under a
+        column alias list, the names it gives. None of a name that may be
+        read as either of two CTEs.
         """
-        if _listed(relation.args.get("alias")):
-            return None
-        body: exp.Expr | None = None
+        listed = _listed(relation.args.get("alias"))
+        if listed is not None:
+            return listed
         if isinstance(relation, exp.Subquery):
-            body = relation.this
-        elif (
+            return self._returned(relation.this)
+        if not (
             isinstance(relation, exp.Table)
             and isinstance(relation.this, exp.Identifier)
-            and not relation.db
-            and self._star_known(relation) is None
         ):
-            bodies = self._ctes.get(relation.name.lower()) or []
-            cte = bodies[0].parent if len(bodies) == 1 else None
-            if (
-                isinstance(cte, exp.CTE)
-                and not _listed(cte.args.get("alias"))
-                and _sees(relation, cte)
+            return []
+        if not relation.db:
+            ctes = [
+                body.parent
+                for body in self._ctes.get(relation.name.lower()) or []
+                if isinstance(body.parent, exp.CTE) and _sees(relation, body.parent)
+            ]
+            if len(ctes) > 1:
+                return []
+            if ctes:
+                listed = _listed(ctes[0].args.get("alias"))
+                return self._returned(ctes[0].this) if listed is None else listed
+        columns = self._star_columns(relation) if self._star_known(relation) else None
+        return [exp.to_identifier(c, quoted=True) for c in columns or ()]
+
+    def _returned(self, query: exp.Expr) -> list[exp.Identifier]:
+        """The outputs *query* surely returns, by name.
+
+        Each it names -- an alias, a column -- and those its stars surely
+        return (:meth:`_surely`): of a star with ``EXCLUDE`` or ``EXCEPT``,
+        less those, with ``RENAME``, renamed, with ``REPLACE``, all (of
+        other values). A union's, its first branch's. Not those of a pattern
+        (``* ILIKE``, ``COLUMNS(...)``), of ``APPLY``, or of a relation a
+        ``SEMI`` or ``ANTI`` join tests for. Each query is read once.
+        """
+        key = id(query)
+        if key in self._returned_by:
+            return self._returned_by[key]
+        if key in self._returning:
+            return []
+        self._returning.add(key)
+        try:
+            found = self._returns(query)
+        finally:
+            self._returning.discard(key)
+        self._returned_by[key] = found
+        return found
+
+    def _returns(self, query: exp.Expr) -> list[exp.Identifier]:
+        while isinstance(query, exp.Subquery):
+            query = query.this
+        if isinstance(query, exp.SetOperation):
+            return self._returned(query.left)
+        if not isinstance(query, exp.Select):
+            return []
+        from_ = _arg(query, "from")
+        relations = ([from_.this] if from_ is not None else []) + [
+            join.this
+            for join in query.args.get("joins") or []
+            if (join.kind or "").upper() not in ("SEMI", "ANTI")
+        ]
+        names: list[exp.Identifier] = []
+        for output in query.selects:
+            star = output.this if isinstance(output, exp.Column) else output
+            if isinstance(star, exp.Star):
+                if star.args.get("ilike"):
+                    continue
+                read = relations
+                if isinstance(output, exp.Column):
+                    read = [
+                        r
+                        for r in relations
+                        if (r.alias_or_name or "").lower() == output.table.lower()
+                    ]
+                    if len(read) != 1:
+                        continue
+                left_out = {
+                    column.name.lower() for column in star.args.get("except_") or []
+                }
+                renamed = {
+                    alias.this.name.lower(): alias.args["alias"]
+                    for alias in star.args.get("rename") or []
+                    if isinstance(alias, exp.Alias)
+                    and isinstance(alias.args.get("alias"), exp.Identifier)
+                }
+                names += [
+                    renamed.get(name.name.lower(), name).copy()
+                    for relation in read
+                    for name in self._surely(relation)
+                    if name.name.lower() not in left_out
+                ]
+            elif expands(output, self._dialect):
+                continue
+            elif isinstance(output, exp.Alias) and isinstance(
+                output.args.get("alias"), exp.Identifier
             ):
-                body = bodies[0]
-        return body if isinstance(body, exp.Select) else None
+                names.append(output.args["alias"].copy())
+            elif isinstance(output, exp.Column) and isinstance(
+                output.this, exp.Identifier
+            ):
+                names.append(output.this.copy())
+        return names
 
     def _query(self, query: exp.Expr) -> bool:
         if id(query) not in self._queries:
@@ -724,9 +848,14 @@ class _StarJudge:
         return table is True
 
 
-def _listed(alias: exp.Expr | None) -> bool:
-    """Whether *alias* renames a relation's columns: ``AS x(a, b)``."""
-    return isinstance(alias, exp.TableAlias) and bool(alias.args.get("columns"))
+def _listed(alias: exp.Expr | None) -> list[exp.Identifier] | None:
+    """The names *alias* gives a relation's columns (``AS x(a, b)``), or None."""
+    if not isinstance(alias, exp.TableAlias) or not alias.args.get("columns"):
+        return None
+    return [
+        c.copy() if isinstance(c, exp.Identifier) else exp.to_identifier(c.name)
+        for c in alias.args["columns"]
+    ]
 
 
 def _sees(relation: exp.Expr, cte: exp.CTE) -> bool:

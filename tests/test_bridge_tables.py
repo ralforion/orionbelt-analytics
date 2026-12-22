@@ -2985,6 +2985,69 @@ def test_group_by_all_keeps_the_columns_named_beside_a_modified_star(
         assert bool(findings) is fans_out, sql
 
 
+@pytest.mark.parametrize(
+    ("sql", "fans_out"),
+    [
+        # orders' star is modified; order_items' beside it is known.
+        (
+            "WITH r AS (SELECT * {EXCLUDE} (customer_id) FROM orders) "
+            "SELECT *, SUM(o.total) FROM r o JOIN order_items i {joined} GROUP BY ALL",
+            False,
+        ),
+        (
+            "WITH r AS (SELECT * {EXCLUDE} (customer_id) FROM orders) "
+            "SELECT *, SUM(o.total) FROM order_items i JOIN r o {joined} GROUP BY ALL",
+            False,
+        ),
+        # Through a CTE reading the one with item_id beside its star.
+        (
+            "WITH x AS (SELECT item_id, * {EXCLUDE} (item_id) FROM order_items), "
+            "w AS (SELECT * FROM x) "
+            "SELECT i.*, SUM(o.total) FROM orders o JOIN w i {joined} GROUP BY ALL",
+            False,
+        ),
+        # What a modified star surely returns: the table's columns, less qty.
+        (
+            "WITH x AS (SELECT * {EXCLUDE} (qty) FROM order_items) "
+            "SELECT i.*, SUM(o.total) FROM orders o JOIN x i {joined} GROUP BY ALL",
+            False,
+        ),
+        # Less item_id, nothing fixes the item.
+        (
+            "WITH x AS (SELECT * {EXCLUDE} (item_id) FROM order_items), "
+            "w AS (SELECT * FROM x) "
+            "SELECT i.*, SUM(o.total) FROM orders o JOIN w i {joined} GROUP BY ALL",
+            True,
+        ),
+        (
+            "WITH r AS (SELECT * {EXCLUDE} (customer_id) FROM orders) "
+            "SELECT o.*, SUM(o.total) FROM r o JOIN order_items i {joined} "
+            "GROUP BY ALL",
+            True,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_group_by_all_keeps_what_each_relation_surely_returns(
+    sql: str, fans_out: bool, joined: str, dialect: str
+) -> None:
+    """A star not known stands for what each relation it reads surely returns.
+
+    All of a table whose star is known, and of a CTE or derived table the
+    columns it names and those its own stars surely return. Checked on
+    DuckDB: three item rows, each order's total once in each.
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    exclude = "EXCEPT" if dialect == "clickhouse" else "EXCLUDE"
+    query = sql.format(EXCLUDE=exclude, joined=joined)
+    findings = validator.validate(query, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, query
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(

@@ -676,9 +676,15 @@ def test_clickhouse_reads_columns_and_apply_where_they_stand(
             "SELECT email FROM (SELECT lower(COLUMNS('name|email')) FROM customers)",
             ["customers.email"],
         ),
+        # Both named x: read as x and x_1, in the table's order.
         (
             "SELECT x FROM (SELECT lower(COLUMNS('name|email')) AS x FROM customers)",
-            ["customers.email", "customers.name"],
+            ["customers.name"],
+        ),
+        (
+            "SELECT x_1 FROM (SELECT lower(COLUMNS('name|email')) AS x "
+            "FROM customers)",
+            ["customers.email"],
         ),
         (
             "SELECT label FROM (SELECT concat(COLUMNS('^name$'), ' <', email, '>') "
@@ -785,6 +791,24 @@ def test_duckdb_repeats_an_output_for_each_column_matched(
             "FROM (SELECT * FROM customers))",
             ["customers.email", "customers.name"],
         ),
+        # Two outputs of one name are read apart: value (id), value_1 (email).
+        (
+            "SELECT value_1 FROM (SELECT COLUMNS('id|email') AS value "
+            "FROM customers)",
+            ["customers.email"],
+        ),
+        ("SELECT value FROM (SELECT COLUMNS('id|email') AS value FROM customers)", []),
+        (
+            "SELECT b FROM (SELECT COLUMNS('id|email') AS value FROM customers) "
+            "t(a, b)",
+            ["customers.email"],
+        ),
+        # Where the pattern is not read, which is which is open.
+        (
+            "SELECT value_1 FROM (SELECT COLUMNS('[[:alpha:]]+') AS value "
+            "FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
         # Still, n is b's: DuckDB refuses a name two relations have.
         (
             r"""SELECT n FROM (SELECT COLUMNS('([[:alpha:]]+)') AS "\1" """
@@ -835,6 +859,66 @@ def test_a_pattern_is_read_only_where_python_reads_it_as_re2(
     pattern: str, read: bool
 ) -> None:
     assert (_as_re2(pattern) is not None) is read
+
+
+@pytest.fixture(scope="module")
+def mixed_case() -> OBQCValidator:
+    """SHOP with accounts.Email: another column than customers.email."""
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([*SHOP, _table("accounts", ["id", "Email", "note"])]).graph,
+        "http://example.com/ontology/",
+    )
+    return validator
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # Email and email are two names: neither is qualified.
+        (
+            "SELECT email FROM (SELECT d.email FROM accounts c "
+            "JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT email FROM (SELECT * FROM accounts c "
+            "JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT Email FROM (SELECT * FROM accounts c "
+            "JOIN customers d ON c.id = d.id)",
+            ["accounts.Email"],
+        ),
+        (
+            "SELECT `toString(email)` FROM (SELECT * APPLY(toString) "
+            "FROM accounts c JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT `UPPER(Email)` FROM (SELECT COLUMNS('mail') APPLY(UPPER) "
+            "FROM accounts)",
+            ["accounts.Email"],
+        ),
+        # EXCEPT (email) keeps Email, REPLACE (... AS email) leaves it be.
+        (
+            "SELECT * EXCEPT (email) FROM accounts c JOIN customers d "
+            "ON c.id = d.id",
+            ["accounts.Email", "customers.name"],
+        ),
+        (
+            "SELECT Email FROM (SELECT * REPLACE (1 AS email) FROM accounts c "
+            "JOIN customers d ON c.id = d.id)",
+            ["accounts.Email"],
+        ),
+    ],
+)
+def test_clickhouse_tells_names_apart_by_case(
+    mixed_case: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    """Checked on ClickHouse 25.8: Email, email, UPPER(email) as written."""
+    assert _returned(mixed_case, sql, "clickhouse") == expected
 
 
 @pytest.mark.parametrize(
