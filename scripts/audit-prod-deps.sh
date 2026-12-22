@@ -39,8 +39,15 @@ set -euo pipefail
 #   - loads() key collision / use-after-free (4403, 4405): still reachable via
 #     clickhouse-driver, which decodes ClickHouse JSON columns with orjson.
 #     4405 needs a released memoryview, which that path does not pass.
-# GitHub's GHSA entries are unreviewed, so Dependabot has raised no alert to
-# dismiss. Remove these as soon as orjson ships a fix and the lock moves to it.
+# Dependabot raised them on 2026-12-22 once GitHub reviewed the GHSA entries;
+# dismissed as tolerable_risk (alerts #119-#122). Remove these as soon as
+# orjson ships a fix and the lock moves to it.
+#
+# pillow 13.0.0 -- CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9), no fixed release
+# (affected through 13.0.0, the latest): ImageMath's integer divide and
+# modulo crash on INT32_MIN / -1 from a crafted mode-I image. Not reachable:
+# nothing in src/ imports PIL, let alone ImageMath. Dismissed as not_used on
+# 2026-12-22 (alert #123). Drop it the moment Pillow ships a fix.
 IGNORED=(
   PYSEC-2026-311   # CVE-2026-45829
   CVE-2026-45830
@@ -50,6 +57,7 @@ IGNORED=(
   PYSEC-2026-4404  # orjson, CVE-2026-111186
   PYSEC-2026-4405  # orjson, CVE-2026-111189
   PYSEC-2026-4406  # orjson, CVE-2026-120506
+  CVE-2026-137940  # pillow, GHSA-rr9w-vmjp-9cg9
 )
 
 REQUIREMENTS="$(mktemp -t prod-requirements.XXXXXX)"
