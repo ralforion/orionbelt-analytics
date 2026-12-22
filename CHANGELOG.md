@@ -113,8 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and known stars beside it and what `WHERE` fixes still count, so do the
   columns each relation surely returns -- all of a table whose star is
   known, and of a CTE or derived table those it names and those its own
-  stars surely return (`SELECT item_id, * EXCLUDE (item_id)`) -- and a
-  `USING` join keeps them known. And a left-out column no longer comes back from a star in the
+  stars surely return (`SELECT item_id, * EXCLUDE (item_id)`), less what
+  `EXCEPT` leaves out, a ClickHouse string there read as the pattern it is
+  -- and a `USING` or inner `NATURAL` join keeps them known. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's
   `COLUMNS(...)` matching it, is still warned; `c.COLUMNS(...)` is now
   read as matching `c`'s columns, a `COLUMNS(...)` inside a function as
@@ -129,7 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values a count returns. A column two relations of a ClickHouse query
   have is named as ClickHouse names it, `d.email` (of the second of two,
   of each of more), through `*`, `COLUMNS(...)`, `APPLY` or by name, and
-  ClickHouse names are told apart by case (`Email`, `email`).
+  ClickHouse names are told apart by case (`Email`, `email`), also of two
+  columns of one table.
 - **A workspace whose schema has a personal-data column is restored
   again.** The saved schema reports what a column's name says it holds
   (`personal_data`), which restoring passed on to a column that has no

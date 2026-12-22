@@ -744,6 +744,9 @@ class TableSchema:
     label: str | None = None
     # How many columns SELECT * returns from it, from oba:starColumnCount.
     star_columns: int | None = None
+    # Every column, as the ontology records it -- also two whose names differ
+    # in case only, ClickHouse's Email and email, which *columns* keys as one.
+    all_columns: list[ColumnSchema] = field(default_factory=list)
 
     def star_width(self) -> int | None:
         """How many columns SELECT * returns, where their places are known.
@@ -1319,6 +1322,7 @@ class OBQCValidator:
                             break
 
                     schema.tables[table_key].columns[column_name.lower()] = col_schema
+                    schema.tables[table_key].all_columns.append(col_schema)
                     if col_schema.personal_data:
                         schema.personal_columns[
                             (schema.tables[table_key].name, column_name)
@@ -4810,7 +4814,8 @@ class OBQCValidator:
             table = tables.get(node.name.lower())
             if table is None:
                 return None
-            columns = [(table.name, c.name) for c in table.columns.values()]
+            every = table.all_columns or list(table.columns.values())
+            columns = [(table.name, c.name) for c in every]
             # The ontology's own order is no database's: only ordinals say
             # where SELECT * puts each column, and only where the ontology
             # says how many it returns (TableSchema.star_width). A column with
@@ -4818,17 +4823,13 @@ class OBQCValidator:
             if self._star_width(table) is None:
                 return Known(tuple(columns), ordered=False)
             placed = sorted(
-                (c for c in table.columns.values() if c.ordinal is not None),
+                (c for c in every if c.ordinal is not None),
                 key=lambda column: column.ordinal or 0,
             )
             return Known(
                 tuple((table.name, c.name) for c in placed),
                 ordered=True,
-                hidden=tuple(
-                    (table.name, c.name)
-                    for c in table.columns.values()
-                    if c.ordinal is None
-                ),
+                hidden=tuple((table.name, c.name) for c in every if c.ordinal is None),
             )
 
         try:

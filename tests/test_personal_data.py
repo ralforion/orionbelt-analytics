@@ -33,7 +33,7 @@ from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 from src.personal_data import DETECT_VARIABLE, category, tagged
-from src.result_lineage import _as_re2
+from src.group_grain import as_re2
 from src.server_state import ServerState
 
 # --- Names --------------------------------------------------------------------------
@@ -858,18 +858,71 @@ def test_duckdb_reads_a_pattern_as_the_database_does(
 def test_a_pattern_is_read_only_where_python_reads_it_as_re2(
     pattern: str, read: bool
 ) -> None:
-    assert (_as_re2(pattern) is not None) is read
+    assert (as_re2(pattern) is not None) is read
 
 
 @pytest.fixture(scope="module")
 def mixed_case() -> OBQCValidator:
-    """SHOP with accounts.Email: another column than customers.email."""
+    """SHOP with accounts.Email, another column than customers.email, people
+    with both, and users with an id alone."""
     validator = OBQCValidator()
     validator.load_ontology(
-        _ontology([*SHOP, _table("accounts", ["id", "Email", "note"])]).graph,
+        _ontology(
+            [
+                *SHOP,
+                _table("accounts", ["id", "Email", "note"]),
+                _table("people", ["id", "Email", "email"]),
+                _table("users", ["id", "note"]),
+            ]
+        ).graph,
         "http://example.com/ontology/",
     )
     return validator
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "expected"),
+    [
+        # A USING or NATURAL join returns id once: contact is email (DuckDB).
+        (
+            "SELECT contact FROM (SELECT COLUMNS('id|email') FROM users u "
+            "JOIN customers c USING (id)) t(k, contact)",
+            "duckdb",
+            ["customers.email"],
+        ),
+        (
+            "SELECT contact FROM (SELECT COLUMNS('id|email') FROM users u "
+            "NATURAL JOIN customers c) t(k, contact)",
+            "duckdb",
+            ["customers.email"],
+        ),
+        (
+            "SELECT contact FROM (SELECT COLUMNS('id|email') FROM users u "
+            "JOIN customers c ON u.id = c.id) t(k, j, contact)",
+            "duckdb",
+            ["customers.email"],
+        ),
+        # ClickHouse reads a string in EXCEPT as a pattern: b is email.
+        (
+            "SELECT b FROM (SELECT * EXCEPT ('^id$') FROM customers) t(a, b)",
+            "clickhouse",
+            ["customers.email"],
+        ),
+        ("SELECT * EXCEPT ('mail') FROM customers", "clickhouse", ["customers.name"]),
+        # One not read here: any may be left out, and b any column.
+        (
+            "SELECT b FROM (SELECT * EXCEPT ('[[:alpha:]]d') FROM customers) "
+            "t(a, b)",
+            "clickhouse",
+            ["customers.email", "customers.name"],
+        ),
+    ],
+)
+def test_a_star_or_columns_keeps_each_output_in_its_place(
+    mixed_case: OBQCValidator, sql: str, dialect: str, expected: list[str]
+) -> None:
+    """Checked on DuckDB and ClickHouse 25.8."""
+    assert _returned(mixed_case, sql, dialect) == expected
 
 
 @pytest.mark.parametrize(
@@ -901,6 +954,10 @@ def mixed_case() -> OBQCValidator:
             "FROM accounts)",
             ["accounts.Email"],
         ),
+        # Two of one table.
+        ("SELECT Email FROM people", ["people.Email"]),
+        ("SELECT email FROM people", ["people.email"]),
+        ("SELECT * FROM people", ["people.Email", "people.email"]),
         # EXCEPT (email) keeps Email, REPLACE (... AS email) leaves it be.
         (
             "SELECT * EXCEPT (email) FROM accounts c JOIN customers d "

@@ -22,10 +22,8 @@ operation, an alias list) takes every column the star could have put there.
 
 from __future__ import annotations
 
-import functools
 import logging
 import re
-import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -34,7 +32,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .group_grain import matched_table, spreading_columns
+from .group_grain import as_re2, matched_table, spreading_columns
 
 logger = logging.getLogger(__name__)
 
@@ -159,89 +157,13 @@ def _template_names(alias: str, picks: Iterable[_Pick]) -> list[str]:
     return names
 
 
-#: The longest ``COLUMNS(...)`` pattern and column name tried here, and the most
-#: repetitions a pattern may hold, without bound (``*``, ``+``, ``{n,}``) and
-#: in all: Python's re backtracks, and RE2 -- the databases' -- does not.
-_LONGEST_PATTERN = 200
+#: The longest column name a ``COLUMNS(...)`` pattern is tried on here: Python's
+#: re backtracks (:func:`~src.group_grain.as_re2`).
 _LONGEST_NAME = 64
-_MOST_UNBOUNDED = 2
-_MOST_REPEATS = 4
-
-#: A repetition's bounds: ``{2}``, ``{2,}``, ``{2,5}``.
-_BOUNDS = re.compile(r"\{(\d+)(,(\d*))?\}")
-
-
-@functools.lru_cache(maxsize=256)
-def _as_re2(pattern: str) -> re.Pattern[str] | None:
-    """*pattern* as Python's re reads it, where that is as RE2 reads it.
-
-    DuckDB and ClickHouse match ``COLUMNS('...')`` with RE2: anywhere in a
-    column's name, case and all. re finds the same columns and groups for a
-    pattern of ASCII characters, ``.``, anchors, groups (``(...)``,
-    ``(?:...)``), alternatives, classes and repetitions, and ``\\d``,
-    ``\\w``, ``\\s`` (ASCII in both), with ``(?i)`` only in front. Anything
-    else is None -- POSIX classes (``[[:alpha:]]``), ``\\pL``, ``\\Q``,
-    ``\\z``, backreferences, lookaround, named groups, other flags -- and so
-    is a pattern re could take long over: a repeated group, more than two
-    repetitions without bound, more than four in all.
-    """
-    if len(pattern) > _LONGEST_PATTERN or not pattern.isascii():
-        return None
-    body = pattern.removeprefix("(?i)")
-    unbounded = repeats = 0
-    in_class = False
-    # What came before: an "atom", a "group" closed, a "repeat", or "lazy".
-    last = ""
-    at = 0
-    while at < len(body):
-        char = body[at]
-        if char == "\\":
-            escaped = body[at + 1 : at + 2]
-            if not escaped or (escaped.isalnum() and escaped not in "dDwWsS"):
-                return None
-            at, last = at + 2, "atom"
-        elif in_class:
-            # A set within a set, or what re would read as one ([[:alpha:]]).
-            if char == "[" or body.startswith(("&&", "~~", "||", "--"), at):
-                return None
-            in_class, at, last = char != "]", at + 1, "atom"
-        elif char == "[":
-            in_class, at = True, at + 1
-            at += body.startswith("^", at)
-            at += body.startswith("]", at)
-        elif char == "(":
-            if body.startswith("(?", at) and not body.startswith("(?:", at):
-                return None
-            at, last = at + (3 if body.startswith("(?:", at) else 1), ""
-        elif char in "*+?{":
-            if char == "?" and last == "repeat":
-                at, last = at + 1, "lazy"
-                continue
-            if last in ("repeat", "lazy", "group"):
-                return None
-            bounds = _BOUNDS.match(body, at) if char == "{" else None
-            if char == "{" and bounds is None:
-                return None
-            if bounds is not None:
-                unbounded += bool(bounds.group(2)) and not bounds.group(3)
-                at = bounds.end()
-            else:
-                unbounded, at = unbounded + (char != "?"), at + 1
-            repeats, last = repeats + 1, "repeat"
-        else:
-            at, last = at + 1, "group" if char == ")" else "atom"
-    if in_class or unbounded > _MOST_UNBOUNDED or repeats > _MOST_REPEATS:
-        return None
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            return re.compile(pattern, re.ASCII)
-    except (re.error, Warning):
-        return None
 
 
 def _matcher_pattern(matcher: exp.Expr) -> re.Pattern[str] | None:
-    """The pattern of ``COLUMNS('...')`` *matcher*, where :func:`_as_re2` reads it."""
+    """The pattern of ``COLUMNS('...')`` *matcher*, where :func:`as_re2` reads it."""
     call = matcher.expression if isinstance(matcher, exp.Dot) else matcher
     if isinstance(call, exp.Columns):
         argument = call.this
@@ -251,7 +173,7 @@ def _matcher_pattern(matcher: exp.Expr) -> re.Pattern[str] | None:
         return None
     if not (isinstance(argument, exp.Literal) and argument.is_string):
         return None
-    return _as_re2(argument.name)
+    return as_re2(argument.name)
 
 
 #: What answers about values, returning none of them: a count, a comparison,
@@ -543,7 +465,12 @@ class _Lineage:
             read = [
                 (m, self._picks(scope, m)) for m in matchers[: 1 if lockstep else None]
             ]
-            ordered = lockstep and all(in_order for _, (_, _, in_order) in read)
+            # A USING or NATURAL join returns the two columns of a name as one.
+            ordered = (
+                lockstep
+                and all(in_order for _, (_, _, in_order) in read)
+                and not self._merges_columns(scope)
+            )
             picks = [(m, pick) for m, (found, _, _) in read for pick in found]
             names: list[str] = []
             made: list[frozenset[Column]] = []
@@ -658,11 +585,23 @@ class _Lineage:
         scope: Scope,
         open_places: bool,
     ) -> _Outputs:
-        excluded = {
-            self._fold(column.name)
-            for key in ("except_", "except")
-            for column in star.args.get(key) or []
-        }
+        excluded: set[str] = set()
+        patterns: list[re.Pattern[str]] = []
+        for column in star.args.get("except_") or []:
+            literal = isinstance(column, exp.Literal) and column.is_string
+            if literal and self._dialect != "duckdb":
+                # ClickHouse reads a string as a pattern, found anywhere in a
+                # column's name, case and all (EXCEPT ('^id$')). One not read
+                # here may leave out any: each is kept, none in its place.
+                # Where the dialect is not known, it may be a name too.
+                pattern = as_re2(column.name)
+                if self._dialect == "clickhouse" and pattern is not None:
+                    patterns.append(pattern)
+                    continue
+                open_places = True
+                if self._dialect == "clickhouse":
+                    continue
+            excluded.add(self._fold(column.name))
         # REPLACE (lower(email) AS email): the output keeps its name and place
         # and holds the replacement's value.
         replaced = {
@@ -683,7 +622,7 @@ class _Lineage:
         seen = set()
         for node, part in parts:
             for name, found in part.items:
-                if name in excluded:
+                if name in excluded or any(p.search(name) for p in patterns):
                     continue
                 seen.add(name)
                 value = replaced.get(name, found)
@@ -849,7 +788,7 @@ class _Lineage:
 
         Each as the source it is of, its name, what the pattern captured in it
         (:data:`_Pick`) and what it holds. Over a table the catalog knows, by
-        a pattern Python reads as RE2 does (:func:`_as_re2`), only the columns
+        a pattern Python reads as RE2 does (:func:`as_re2`), only the columns
         it matches, as the database spells them, in its order -- known if the
         catalog knows the table's and none matched is one ``*`` leaves out;
         elsewhere any column may be one, and what it captured is not known.

@@ -78,6 +78,9 @@ p2.order_id = o.id)`` sums each order once. Only what is certain counts:
 
 from __future__ import annotations
 
+import functools
+import re
+import warnings
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import product
@@ -1080,6 +1083,86 @@ def _equalities(
     for test in _conjuncts(where.this if where is not None else None):
         read(test, None, "")
     return edges, pinned
+
+
+#: The longest pattern :func:`as_re2` reads, and the most repetitions it may
+#: hold, without bound (``*``, ``+``, ``{n,}``) and in all: Python's re
+#: backtracks, and RE2 -- the databases' -- does not.
+_LONGEST_PATTERN = 200
+_MOST_UNBOUNDED = 2
+_MOST_REPEATS = 4
+
+#: A repetition's bounds: ``{2}``, ``{2,}``, ``{2,5}``.
+_BOUNDS = re.compile(r"\{(\d+)(,(\d*))?\}")
+
+
+@functools.lru_cache(maxsize=256)
+def as_re2(pattern: str) -> re.Pattern[str] | None:
+    """*pattern* as Python's re reads it, where that is as RE2 reads it.
+
+    DuckDB and ClickHouse match ``COLUMNS('...')`` with RE2: anywhere in a
+    column's name, case and all. re finds the same columns and groups for a
+    pattern of ASCII characters, ``.``, anchors, groups (``(...)``,
+    ``(?:...)``), alternatives, classes and repetitions, and ``\\d``,
+    ``\\w``, ``\\s`` (ASCII in both), with ``(?i)`` only in front. Anything
+    else is None -- POSIX classes (``[[:alpha:]]``), ``\\pL``, ``\\Q``,
+    ``\\z``, backreferences, lookaround, named groups, other flags -- and so
+    is a pattern re could take long over: a repeated group, more than two
+    repetitions without bound, more than four in all.
+    """
+    if len(pattern) > _LONGEST_PATTERN or not pattern.isascii():
+        return None
+    body = pattern.removeprefix("(?i)")
+    unbounded = repeats = 0
+    in_class = False
+    # What came before: an "atom", a "group" closed, a "repeat", or "lazy".
+    last = ""
+    at = 0
+    while at < len(body):
+        char = body[at]
+        if char == "\\":
+            escaped = body[at + 1 : at + 2]
+            if not escaped or (escaped.isalnum() and escaped not in "dDwWsS"):
+                return None
+            at, last = at + 2, "atom"
+        elif in_class:
+            # A set within a set, or what re would read as one ([[:alpha:]]).
+            if char == "[" or body.startswith(("&&", "~~", "||", "--"), at):
+                return None
+            in_class, at, last = char != "]", at + 1, "atom"
+        elif char == "[":
+            in_class, at = True, at + 1
+            at += body.startswith("^", at)
+            at += body.startswith("]", at)
+        elif char == "(":
+            if body.startswith("(?", at) and not body.startswith("(?:", at):
+                return None
+            at, last = at + (3 if body.startswith("(?:", at) else 1), ""
+        elif char in "*+?{":
+            if char == "?" and last == "repeat":
+                at, last = at + 1, "lazy"
+                continue
+            if last in ("repeat", "lazy", "group"):
+                return None
+            bounds = _BOUNDS.match(body, at) if char == "{" else None
+            if char == "{" and bounds is None:
+                return None
+            if bounds is not None:
+                unbounded += bool(bounds.group(2)) and not bounds.group(3)
+                at = bounds.end()
+            else:
+                unbounded, at = unbounded + (char != "?"), at + 1
+            repeats, last = repeats + 1, "repeat"
+        else:
+            at, last = at + 1, "group" if char == ")" else "atom"
+    if in_class or unbounded > _MOST_UNBOUNDED or repeats > _MOST_REPEATS:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            return re.compile(pattern, re.ASCII)
+    except (re.error, Warning):
+        return None
 
 
 def matched_table(expr: exp.Expr) -> str | None:

@@ -50,6 +50,7 @@ which of them a star returns.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Collection, Iterator, Mapping
 from itertools import islice
 
@@ -62,6 +63,7 @@ from sqlglot.schema import MappingSchema, normalize_name
 
 from .group_grain import (
     ROW_GENERATORS,
+    as_re2,
     expands,
     grouping_position,
     holds_star,
@@ -646,9 +648,10 @@ class _StarJudge:
         The columns it surely returns: all of each relation whose star is
         known (a :data:`_STAR_KEYS` key, written out once sqlglot has), and
         of each other those :meth:`_surely` finds -- ``item_id`` of ``SELECT
-        item_id, * EXCLUDE (item_id) ...``. Not one a ``USING`` or
-        ``NATURAL`` join folds into another, nor one of a relation a ``SEMI``
-        or ``ANTI`` join tests for, which DuckDB's ``*`` leaves out.
+        item_id, * EXCLUDE (item_id) ...``. Not one a ``USING`` join folds
+        into another, nor any of an outer ``NATURAL`` join, which may fold
+        any (an inner one folds two of one value), nor one of a relation a
+        ``SEMI`` or ``ANTI`` join tests for, which DuckDB's ``*`` leaves out.
         """
         from_ = _arg(select, "from")
         joins = list(select.args.get("joins") or [])
@@ -657,8 +660,9 @@ class _StarJudge:
             for join in joins
             if (join.kind or "").upper() not in ("SEMI", "ANTI")
         ]
-        natural = any(
-            (join.args.get("method") or "").upper() == "NATURAL" for join in joins
+        outer_natural = any(
+            (join.args.get("method") or "").upper() == "NATURAL" and join.side
+            for join in joins
         )
         folded = {
             column.name.lower()
@@ -666,7 +670,8 @@ class _StarJudge:
             for column in join.args.get("using") or []
         }
         if isinstance(projection, exp.Star) and not any(projection.args.values()):
-            pass
+            if outer_natural:
+                return []
         elif (
             isinstance(projection, exp.Column)
             and isinstance(projection.this, exp.Star)
@@ -680,7 +685,7 @@ class _StarJudge:
             ]
             if len(relations) != 1:
                 return []
-            natural, folded = False, set()
+            folded = set()
         else:
             return []
         keys: list[exp.Expr] = []
@@ -692,7 +697,7 @@ class _StarJudge:
             if self._relation(relation):
                 star = exp.Column(this=exp.Star(), table=table.copy())
                 keys.append(exp.Anonymous(this=_STAR_KEYS, expressions=[star]))
-            elif not natural:
+            else:
                 keys += [
                     exp.Column(this=name.copy(), table=table.copy())
                     for name in self._surely(relation)
@@ -783,9 +788,9 @@ class _StarJudge:
                     ]
                     if len(read) != 1:
                         continue
-                left_out = {
-                    column.name.lower() for column in star.args.get("except_") or []
-                }
+                left_out = self._left_out(star)
+                if left_out is None:
+                    continue
                 renamed = {
                     alias.this.name.lower(): alias.args["alias"]
                     for alias in star.args.get("rename") or []
@@ -796,7 +801,7 @@ class _StarJudge:
                     renamed.get(name.name.lower(), name).copy()
                     for relation in read
                     for name in self._surely(relation)
-                    if name.name.lower() not in left_out
+                    if not left_out(name.name)
                 ]
             elif expands(output, self._dialect):
                 continue
@@ -809,6 +814,31 @@ class _StarJudge:
             ):
                 names.append(output.this.copy())
         return names
+
+    def _left_out(self, star: exp.Star) -> Callable[[str], bool] | None:
+        """Whether *star*'s ``EXCEPT`` or ``EXCLUDE`` leaves a column out.
+
+        By its name -- or, in ClickHouse, by a pattern found anywhere in it,
+        case and all (``* EXCEPT ('^item_id$')``), and so too where the
+        dialect is not known. None where such a pattern is not read here
+        (:func:`~src.group_grain.as_re2`): which it leaves is not known.
+        """
+        names: set[str] = set()
+        patterns: list[re.Pattern[str]] = []
+        for entry in star.args.get("except_") or []:
+            names.add(entry.name.lower())
+            if (
+                isinstance(entry, exp.Literal)
+                and entry.is_string
+                and self._dialect != "duckdb"
+            ):
+                pattern = as_re2(entry.name)
+                if pattern is None:
+                    return None
+                patterns.append(pattern)
+        return lambda name: name.lower() in names or any(
+            p.search(name) for p in patterns
+        )
 
     def _query(self, query: exp.Expr) -> bool:
         if id(query) not in self._queries:

@@ -3048,6 +3048,75 @@ def test_group_by_all_keeps_what_each_relation_surely_returns(
     assert bool(findings) is fans_out, query
 
 
+@pytest.mark.parametrize(
+    ("dialect", "left_out", "fans_out"),
+    [
+        # ClickHouse reads a string as a pattern: item_id is left out, and two
+        # items of one qty are one group -- 200 for an order of 100 (25.8).
+        ("clickhouse", "('^item_id$')", True),
+        ("clickhouse", "('id')", True),
+        ("clickhouse", "('^qty$')", False),
+        # A pattern not read here may leave out any column.
+        ("clickhouse", "('[[:alpha:]]q')", True),
+        ("clickhouse", "(qty)", False),
+        # DuckDB reads it as a name.
+        ("duckdb", "('item_id')", True),
+        ("duckdb", "('qty')", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+def test_group_by_all_reads_except_as_the_database_does(
+    dialect: str, left_out: str, fans_out: bool, joined: str
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    modifier = "EXCEPT" if dialect == "clickhouse" else "EXCLUDE"
+    sql = (
+        f"WITH x AS (SELECT * {modifier} {left_out} FROM order_items) "
+        f"SELECT i.*, SUM(o.total) FROM orders o JOIN x i {joined} GROUP BY ALL"
+    )
+    findings = validator.validate(sql, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "fans_out"),
+    [
+        # An inner NATURAL join folds two columns of one value: item_id holds.
+        (
+            "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
+            "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL",
+            False,
+        ),
+        (
+            "WITH r AS (SELECT * EXCLUDE (customer_id) FROM orders) "
+            "SELECT *, SUM(o.total) FROM r o NATURAL JOIN order_items i "
+            "GROUP BY ALL",
+            False,
+        ),
+        (
+            "WITH x AS (SELECT * EXCLUDE (item_id) FROM order_items) "
+            "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL",
+            True,
+        ),
+        # An outer one may fold any column with what it fills in: none holds.
+        (
+            "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
+            "SELECT *, SUM(o.total) FROM orders o NATURAL LEFT JOIN x i "
+            "GROUP BY ALL",
+            True,
+        ),
+    ],
+)
+def test_group_by_all_over_a_natural_join(sql: str, fans_out: bool) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(
