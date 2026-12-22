@@ -23,6 +23,7 @@ operation, an alias list) takes every column the star could have put there.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -79,11 +80,56 @@ class _Outputs:
         return frozenset(c for _, found in items for c in found)
 
     def named(self, name: str) -> frozenset[Column] | None:
-        hits = [found for output, found in self.items + self.hidden if output == name]
+        """What the outputs of *name* hold, and those that may be called it."""
+        hits = [
+            found
+            for output, found in self.items + self.hidden
+            if output == name
+            or (
+                output.startswith(_UNNAMED)
+                and re.fullmatch(output[len(_UNNAMED) :], name) is not None
+            )
+        ]
         return frozenset(c for found in hits for c in found) if hits else None
+
+    def has(self, name: str) -> bool:
+        """Whether an output is known to be called *name*."""
+        return any(output == name for output, _ in self.items + self.hidden)
 
     def names(self, hidden: bool = False) -> list[str]:
         return [name for name, _ in self.items + (self.hidden if hidden else ())]
+
+
+#: Before a pattern, the name of an output called any name it matches: DuckDB's
+#: ``COLUMNS(...) AS "x_\1"`` puts a group the pattern captured after ``x_``
+#: (:func:`_template_names`).
+_UNNAMED = "\x00"
+
+
+def _template_names(alias: str, columns: Iterable[str]) -> list[str]:
+    """The names DuckDB gives ``COLUMNS(...) AS alias``, for *columns* matched.
+
+    The alias is a template: ``\\0`` is the column's name, ``\\1`` to ``\\9``
+    groups the pattern captured, which are not known here, and ``\\\\`` a
+    backslash -- ``"col_\\0"`` names ``col_email``, ``"x_\\1"`` any name
+    after ``x_`` (:data:`_UNNAMED`). Without them every output takes the alias.
+    """
+    parts = re.split(r"(\\\\|\\\d)", alias.lower())
+    if len(parts) == 1:
+        return [alias.lower()]
+    names: list[str] = []
+    for column in dict.fromkeys(columns):
+        literal, pattern, captured = "", "", False
+        for part in parts:
+            if part == "\\\\":
+                literal, pattern = literal + "\\", pattern + re.escape("\\")
+            elif re.fullmatch(r"\\\d", part) and part != "\\0":
+                pattern, captured = pattern + ".*", True
+            else:
+                text = column if part == "\\0" else part
+                literal, pattern = literal + text, pattern + re.escape(text)
+        names.append(_UNNAMED + pattern if captured else literal)
+    return names
 
 
 #: What answers about values, returning none of them: a count, a comparison,
@@ -163,7 +209,7 @@ def _as_read(outputs: _Outputs) -> _Outputs:
     named: list[_Item] = []
     for name, found in outputs.items:
         unique, suffix = name, 0
-        while unique in used:
+        while unique in used and not name.startswith(_UNNAMED):
             suffix += 1
             unique = f"{name}_{suffix}"
         used.add(unique)
@@ -324,11 +370,20 @@ class _Lineage:
             sources = self._named(scope, table) if table else _selected(scope)
             merged = not table and self._merges_columns(scope)
             outputs = self._star(star, sources, scope, open_places=merged or pattern)
-            if self._applies_values(projection):
+            applied = self._applied(projection)
+            if not applied:
                 return outputs
-            # * APPLY(count): a count of each column, none of its values.
+            # * APPLY(upper): upper(name), upper(email) -- and APPLY(count) a
+            # count of each column, none of its values.
+            values = self._applies_values(projection)
             return _Outputs(
-                tuple((name, frozenset()) for name, _ in outputs.items),
+                tuple(
+                    (
+                        self._applied_name(name, applied),
+                        found if values else frozenset(),
+                    )
+                    for name, found in outputs.items
+                ),
                 outputs.ordered,
             )
         matchers = spreading_matchers(projection, self._dialect)
@@ -338,14 +393,15 @@ class _Lineage:
             # all after the alias (DuckDB). Elsewhere it is one output, of its
             # name or alias, its arguments read by _value.
             every = frozenset(self._value(projection, scope))
-            if isinstance(projection, exp.Alias) and projection.alias:
-                return _spread([projection.alias.lower()], every)
+            applied = self._applied(projection)
             names = [
-                n
+                self._applied_name(n, applied)
                 for matched in matchers
                 for node, s in self._matched(scope, matched)
                 for n in self._source(node, s).names(hidden=True)
             ]
+            if isinstance(projection, exp.Alias) and projection.alias:
+                names = _template_names(projection.alias, names)
             return _spread(names, every)
         name = projection.alias_or_name.lower()
         return _Outputs(((name, frozenset(self._value(projection, scope))),))
@@ -374,25 +430,44 @@ class _Lineage:
             return star, node.table, pattern or star.args.get("ilike") is not None
         return None, "", False
 
+    @staticmethod
+    def _applied(projection: exp.Expr) -> list[exp.Expr]:
+        """The functions of the ``APPLY`` around *projection*, innermost first."""
+        functions: list[exp.Expr] = []
+        node = projection
+        while isinstance(node, exp.Apply):
+            functions.insert(0, node.expression)
+            node = node.this
+        return functions
+
+    def _applied_name(self, name: str, functions: list[exp.Expr]) -> str:
+        """*name* as ClickHouse names it through *functions*: ``upper(email)``."""
+        for function in functions:
+            called = (
+                function.name
+                if isinstance(function, (exp.Var, exp.Identifier, exp.Column))
+                else function.sql(self._dialect)
+            )
+            name = f"{called}({name})"
+        return name.lower()
+
     def _applies_values(self, projection: exp.Expr) -> bool:
         """Whether each ``APPLY(f)`` around *projection* returns values.
 
         ``f`` of a column, read as :meth:`_value` reads it: ``count``,
         ``countIf`` and ``uniq`` answer about the values, returning none.
         """
-        node = projection
-        while isinstance(node, exp.Apply):
-            function = node.expression
+        for function in self._applied(projection):
+            called: exp.Expr | None = function
             if isinstance(function, (exp.Var, exp.Identifier, exp.Column)):
                 try:
-                    function = exp.func(
+                    called = exp.func(
                         function.name, exp.column("_"), dialect=self._dialect
                     )
                 except (SqlglotError, ValueError, TypeError, KeyError):
-                    function = None
-            if isinstance(function, _ANSWERS):
+                    called = None
+            if isinstance(called, _ANSWERS):
                 return False
-            node = node.this
         return True
 
     def _star(
@@ -492,6 +567,9 @@ class _Lineage:
         name = column.name.lower()
         qualifier = column.table
         current: Scope | None = scope
+        # What outputs whose names are not known hold: the name may be one
+        # of theirs, or read further out.
+        unnamed: set[Column] = set()
         while current is not None:
             if qualifier:
                 sources = self._named(current, qualifier)
@@ -504,21 +582,24 @@ class _Lineage:
             else:
                 found: set[Column] | None = None
                 for node, source in _selected(current):
-                    hit = self._source(node, source).named(name)
-                    if hit is not None:
+                    outputs = self._source(node, source)
+                    hit = outputs.named(name)
+                    if hit is not None and outputs.has(name):
                         found = (found or set()) | hit
+                    elif hit is not None:
+                        unnamed |= hit
                 if found is not None:
-                    return found
+                    return found | unnamed
                 # A whole row: SELECT to_json(u) FROM users u.
                 rows = self._named(current, name)
                 if rows:
-                    return self._everything(rows)
+                    return self._everything(rows) | unnamed
                 # An earlier output of the same SELECT (DuckDB, Snowflake).
                 earlier = self._output_named(current, name, column)
                 if earlier is not None:
-                    return earlier
+                    return earlier | unnamed
             current = current.parent if current.is_subquery else None
-        return set()
+        return unnamed
 
     def _output_named(
         self, scope: Scope, name: str, column: exp.Column

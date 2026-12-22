@@ -1141,6 +1141,11 @@ def expands(projection: exp.Expr, dialect: str = "") -> bool:
     A star a function takes is one output (``COUNT(*)``, ``struct_pack(*)``),
     and so is a subquery's (``(SELECT * ...)``).
     """
+    return holds_star(projection) or bool(spreading_matchers(projection, dialect))
+
+
+def holds_star(projection: exp.Expr) -> bool:
+    """Whether *projection* is a star that stands for outputs (:func:`expands`)."""
     select = projection.parent
     for star in projection.find_all(exp.Star):
         node = star.parent
@@ -1152,7 +1157,7 @@ def expands(projection: exp.Expr, dialect: str = "") -> bool:
             node = node.parent
         else:
             return True
-    return bool(spreading_matchers(projection, dialect))
+    return False
 
 
 def output_at(

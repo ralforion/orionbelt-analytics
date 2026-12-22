@@ -2915,6 +2915,36 @@ def test_group_by_all_keeps_a_known_star_beside_columns(
         assert bool(findings) is fans_out, sql
 
 
+@pytest.mark.parametrize(
+    "matcher", ["abs(COLUMNS('qty'))", "COLUMNS('qty')"], ids=["in-function", "alone"]
+)
+@pytest.mark.parametrize("relation", ["cte", "derived"])
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_group_by_all_keeps_the_columns_named_beside_columns_in_a_relation(
+    matcher: str, relation: str, joined: str, dialect: str
+) -> None:
+    """item_id beside COLUMNS(...) in a CTE is still among what i.* returns.
+
+    Checked on DuckDB: three item rows, 100 each. Without item_id, two items
+    of one qty are one group, and the order's total is summed twice.
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    for outputs, fans_out in (("item_id, order_id", False), ("order_id", True)):
+        body = f"SELECT {outputs}, {matcher} FROM order_items"
+        items = "x" if relation == "cte" else f"({body})"
+        with_ = f"WITH x AS ({body}) " if relation == "cte" else ""
+        sql = (
+            f"{with_}SELECT i.*, SUM(o.total) FROM orders o "
+            f"JOIN {items} i {joined} GROUP BY ALL"
+        )
+        findings = validator.validate(sql, dialect).fan_trap_findings
+        assert bool(findings) is fans_out, sql
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(

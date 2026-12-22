@@ -643,6 +643,14 @@ def test_a_column_star_leaves_out_is_returned_by_name_only(
         ("SELECT * APPLY(uniq) FROM customers", []),
         ("SELECT COLUMNS('mail') APPLY(count) FROM customers", []),
         ("SELECT * APPLY(count) APPLY(toString) FROM customers", []),
+        # Each named as ClickHouse names it: count(name), not name.
+        (
+            "SELECT name FROM (SELECT * APPLY(count), argMax(c.name, c.id) "
+            "AS name FROM customers c)",
+            ["name"],
+        ),
+        ("SELECT `count(name)` FROM (SELECT * APPLY(count) FROM customers)", []),
+        ("SELECT `upper(name)` FROM (SELECT * APPLY(upper) FROM customers)", ["name"]),
     ],
 )
 def test_clickhouse_reads_columns_and_apply_where_they_stand(
@@ -684,6 +692,28 @@ def test_clickhouse_reads_columns_and_apply_where_they_stand(
         # Unpacked, the columns are the function's arguments: one output.
         (
             "SELECT segment FROM (SELECT concat(*COLUMNS('name|email'), '!') AS l, "
+            "segment FROM customers)",
+            [],
+        ),
+        # The alias a template: \0 the column's name, \1 a captured group.
+        (
+            r"""SELECT email FROM (SELECT lower(COLUMNS('name|email')) AS "\0" """
+            "FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
+        (
+            r"""SELECT mail_e FROM (SELECT lower(COLUMNS('(e)(mail)')) AS "\2_\1" """
+            "FROM customers)",
+            ["customers.email", "customers.name"],
+        ),
+        (
+            r"""SELECT d.x_email FROM (SELECT COLUMNS('(.*)') AS "x_\1" """
+            "FROM customers) d",
+            ["customers.email", "customers.name"],
+        ),
+        # No name the template makes: segment is the column's own.
+        (
+            r"""SELECT segment FROM (SELECT lower(COLUMNS('(e)(mail)')) AS "\2_\1", """
             "segment FROM customers)",
             [],
         ),

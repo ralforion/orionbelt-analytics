@@ -117,8 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `c.COLUMNS(...)` is now read as matching `c`'s columns, a `COLUMNS(...)`
   inside a function as ClickHouse reads it (the function's arguments,
   under the output's alias) or DuckDB does (the output repeated for each
-  column), and `* APPLY(f)` as the star's columns through `f`, none of
-  whose values a count returns.
+  column, under a name its alias's `\0` or `\1` may make), and
+  `* APPLY(f)` as the star's columns through `f`, named `f(column)`, none
+  of whose values a count returns.
 - **A workspace whose schema has a personal-data column is restored
   again.** The saved schema reports what a column's name says it holds
   (`personal_data`), which restoring passed on to a column that has no

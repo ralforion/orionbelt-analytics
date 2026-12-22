@@ -64,6 +64,7 @@ from .group_grain import (
     ROW_GENERATORS,
     expands,
     grouping_position,
+    holds_star,
     only_tests,
     unplace,
 )
@@ -471,7 +472,7 @@ def _group_by_columns(
     keys: list[exp.Expr] = []
     for projection in select.selects:
         if expands(projection, dialect):
-            if stars.known(projection, select):
+            if holds_star(projection) and stars.known(projection, select):
                 keys.append(
                     exp.Anonymous(this=_STAR_KEYS, expressions=[projection.copy()])
                 )
@@ -515,12 +516,12 @@ def _write_star_keys(tree: exp.Expr) -> None:
                 keys.append(key)
                 continue
             star = key.expressions[0]
-            table = star.table.lower() if isinstance(star, exp.Column) else None
-            keys += [
-                column.copy()
-                for column in columns
-                if table is None or column.table.lower() == table
-            ]
+            if isinstance(star, exp.Column):
+                keys += [
+                    c.copy() for c in columns if c.table.lower() == star.table.lower()
+                ]
+            elif isinstance(star, exp.Star):
+                keys += [c.copy() for c in columns]
         group.set("expressions", keys)
 
 
@@ -533,7 +534,9 @@ class _StarJudge:
     and derived tables whose own stars are, and joined without ``USING``,
     ``NATURAL`` or a SEMI or ANTI join, whose columns a star reads
     differently by dialect. Without, only which columns: a ``USING`` or
-    ``NATURAL`` join folds two into one, of the same value.
+    ``NATURAL`` join folds two into one, of the same value, and a
+    ``COLUMNS(...)`` -- which sqlglot leaves as one output, an expression --
+    is no column it could take for another.
 
     Each CTE and query is judged once: a chain of CTEs, each reading the one
     before twice, is judged in steps rather than along every path through
@@ -588,7 +591,8 @@ class _StarJudge:
                 if (r.alias_or_name or "").lower() == projection.table.lower()
             ]
             return len(named) == 1 and self._relation(named[0])
-        return False
+        # COLUMNS(...); a star with EXCEPT or REPLACE, a pattern, APPLY.
+        return not self._places and not holds_star(projection)
 
     def _query(self, query: exp.Expr) -> bool:
         if id(query) not in self._queries:
