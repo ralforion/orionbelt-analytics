@@ -33,6 +33,7 @@ from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 from src.personal_data import DETECT_VARIABLE, category, tagged
+from src.result_lineage import _as_re2
 from src.server_state import ServerState
 
 # --- Names --------------------------------------------------------------------------
@@ -197,10 +198,10 @@ def shop() -> OBQCValidator:
     return validator
 
 
-def _returned(validator: OBQCValidator, sql: str) -> list[str]:
+def _returned(validator: OBQCValidator, sql: str, dialect: str = "duckdb") -> list[str]:
     issues = [
         i
-        for i in validator.validate(sql, dialect="duckdb").issues
+        for i in validator.validate(sql, dialect=dialect).issues
         if i.issue_type == OBQCIssueType.PERSONAL_DATA
     ]
     assert len(issues) <= 1
@@ -589,10 +590,11 @@ def email_left_out() -> OBQCValidator:
         ("SELECT c.email FROM customers c", ["email"]),
         ("SELECT x.email FROM (SELECT email FROM customers) x", ["email"]),
         ("SELECT * FROM (SELECT *, email FROM customers) x", ["email", "name"]),
-        # COLUMNS() matches it in ClickHouse: any column may be one it picks.
-        ("SELECT COLUMNS('email') FROM customers", ["email", "name"]),
-        ("SELECT c.COLUMNS('mail') FROM customers c", ["email", "name"]),
-        # Not of a derived table, whose star returned none.
+        # COLUMNS() matches it in ClickHouse, and only what its pattern does.
+        ("SELECT COLUMNS('email') FROM customers", ["email"]),
+        ("SELECT c.COLUMNS('mail') FROM customers c", ["email"]),
+        # Not of a derived table, whose star returned none -- and there any
+        # column may be one the pattern matches.
         ("SELECT COLUMNS('email') FROM (SELECT * FROM customers) x", ["name"]),
     ],
 )
@@ -636,7 +638,7 @@ def test_a_column_star_leaves_out_is_returned_by_name_only(
         ),
         # With APPLY, an output each, through the function: a count of each
         # returns none of its values (checked on ClickHouse 25.8).
-        ("SELECT COLUMNS('mail') APPLY(upper) FROM customers", ["email", "name"]),
+        ("SELECT COLUMNS('mail') APPLY(upper) FROM customers", ["email"]),
         ("SELECT * APPLY(upper) FROM customers", ["name"]),
         ("SELECT c.* APPLY(max) FROM customers c", ["name"]),
         ("SELECT * APPLY(count) FROM customers", []),
@@ -672,7 +674,7 @@ def test_clickhouse_reads_columns_and_apply_where_they_stand(
         # after it -- or all after the alias.
         (
             "SELECT email FROM (SELECT lower(COLUMNS('name|email')) FROM customers)",
-            ["customers.email", "customers.name"],
+            ["customers.email"],
         ),
         (
             "SELECT x FROM (SELECT lower(COLUMNS('name|email')) AS x FROM customers)",
@@ -699,17 +701,17 @@ def test_clickhouse_reads_columns_and_apply_where_they_stand(
         (
             r"""SELECT email FROM (SELECT lower(COLUMNS('name|email')) AS "\0" """
             "FROM customers)",
-            ["customers.email", "customers.name"],
+            ["customers.email"],
         ),
         (
             r"""SELECT mail_e FROM (SELECT lower(COLUMNS('(e)(mail)')) AS "\2_\1" """
             "FROM customers)",
-            ["customers.email", "customers.name"],
+            ["customers.email"],
         ),
         (
             r"""SELECT d.x_email FROM (SELECT COLUMNS('(.*)') AS "x_\1" """
             "FROM customers) d",
-            ["customers.email", "customers.name"],
+            ["customers.email"],
         ),
         # No name the template makes: segment is the column's own.
         (
@@ -723,6 +725,182 @@ def test_duckdb_repeats_an_output_for_each_column_matched(
     shop: OBQCValidator, sql: str, expected: list[str]
 ) -> None:
     assert _returned(shop, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # A group's name, renamed: contact holds the addresses.
+        (
+            r"""WITH raw AS (SELECT lower(COLUMNS('^(.*)mail$')) AS "\1mail" """
+            "FROM customers), renamed AS (SELECT * RENAME (email AS contact) "
+            "FROM raw) SELECT contact FROM renamed",
+            ["customers.email"],
+        ),
+        # n is no name the pattern makes: ^(e)mail$ captures e.
+        (
+            r"""SELECT n FROM (SELECT lower(COLUMNS('^(e)mail$')) AS "\1", """
+            "COUNT(*) OVER () AS n FROM customers)",
+            [],
+        ),
+        # Nor is segment a column 'mail' matches.
+        (
+            "SELECT segment FROM (SELECT lower(COLUMNS('mail')), segment "
+            "FROM customers)",
+            [],
+        ),
+        # Each output holds its own column.
+        (
+            r"""SELECT x_segment FROM (SELECT COLUMNS('(.*)') AS "x_\1" """
+            "FROM customers)",
+            [],
+        ),
+        ("SELECT COLUMNS('^id$') FROM customers", []),
+        ("SELECT count(COLUMNS('name|email')) FROM customers", []),
+        # Case and all, as RE2 matches; (?i) folds it.
+        (
+            r"""SELECT e FROM (SELECT lower(COLUMNS('^(E)mail$')) AS "\1" """
+            "FROM customers)",
+            [],
+        ),
+        (
+            r"""SELECT e FROM (SELECT lower(COLUMNS('(?i)^(E)mail$')) AS "\1" """
+            "FROM customers)",
+            ["customers.email"],
+        ),
+        # A pattern Python does not read as RE2 does: any column, any group.
+        (
+            r"""WITH raw AS (SELECT lower(COLUMNS('^([[:alpha:]]*)mail$')) """
+            r"""AS "\1mail" FROM customers) SELECT contact FROM """
+            "(SELECT * RENAME (email AS contact) FROM raw)",
+            ["customers.email", "customers.name"],
+        ),
+        (
+            "SELECT COLUMNS('[[:alpha:]]') FROM customers",
+            ["customers.email", "customers.name"],
+        ),
+        # Nor where the catalog does not spell the names: a derived table.
+        (
+            r"""SELECT e FROM (SELECT lower(COLUMNS('^(e)mail$')) AS "\1" """
+            "FROM (SELECT * FROM customers))",
+            ["customers.email", "customers.name"],
+        ),
+        # Still, n is b's: DuckDB refuses a name two relations have.
+        (
+            r"""SELECT n FROM (SELECT COLUMNS('([[:alpha:]]+)') AS "\1" """
+            "FROM customers) a, (SELECT 1 AS n) b",
+            [],
+        ),
+    ],
+)
+def test_duckdb_reads_a_pattern_as_the_database_does(
+    shop: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    """Checked on DuckDB: RE2, anywhere in the name, case and all."""
+    assert _returned(shop, sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "read"),
+    [
+        ("mail", True),
+        ("^(.*)mail$", True),
+        ("(?i)^e", True),
+        ("name|email", True),
+        (r"^\w+_id$", True),
+        ("[a-z]{2,5}", True),
+        ("(?:e)(mail)", True),
+        ("a.*?b", True),
+        ("", True),
+        # RE2's own, or Python's: read otherwise, or refused by one.
+        ("[[:alpha:]]", False),
+        (r"\pL", False),
+        (r"\Qa.b\E", False),
+        (r"a\z", False),
+        (r"(a)\1", False),
+        ("(?=a)", False),
+        ("(?P<n>a)", False),
+        ("a(?i)b", False),
+        ("a{,3}", False),
+        ("a*+", False),
+        ("[a", False),
+        ("é", False),
+        # Backtracking Python would take long over.
+        ("(a*)*b", False),
+        (".*.*.*b", False),
+        ("x" * 201, False),
+    ],
+)
+def test_a_pattern_is_read_only_where_python_reads_it_as_re2(
+    pattern: str, read: bool
+) -> None:
+    assert (_as_re2(pattern) is not None) is read
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # A column two relations have: d.email of the second (ClickHouse 25.8).
+        (
+            "SELECT `toString(d.email)` FROM (SELECT * APPLY(toString) "
+            "FROM customers c JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT `d.email` FROM (SELECT * FROM customers c "
+            "JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT d.email FROM (SELECT * FROM customers c "
+            "JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT `d.email` FROM (SELECT c.id, d.email FROM customers c "
+            "JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT `toString(d.email)` FROM (SELECT COLUMNS('mail') "
+            "APPLY(toString) FROM customers c JOIN customers d ON c.id = d.id)",
+            ["customers.email"],
+        ),
+        # Of more than two, each one's -- and before 24.3 every column.
+        (
+            "SELECT `c.email` FROM (SELECT * FROM customers c JOIN orders o "
+            "ON o.customer_id = c.id JOIN customers d ON d.id = c.id)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT `c.name` FROM (SELECT * FROM customers c JOIN orders o "
+            "ON o.customer_id = c.id JOIN customers d ON d.id = c.id)",
+            ["customers.name"],
+        ),
+        # A USING column is one; the rest are still two.
+        (
+            "SELECT `d.name` FROM (SELECT * FROM customers c "
+            "JOIN customers d USING (id))",
+            ["customers.name"],
+        ),
+        # A column one relation has keeps its name.
+        (
+            "SELECT `toString(billing_address)` FROM (SELECT * APPLY(toString) "
+            "FROM customers c JOIN orders o ON o.customer_id = c.id)",
+            ["orders.billing_address"],
+        ),
+        (
+            "SELECT `d.email` FROM (SELECT c.id, d.segment AS email "
+            "FROM customers c JOIN customers d ON c.id = d.id)",
+            [],
+        ),
+    ],
+)
+def test_clickhouse_names_a_column_two_relations_have_by_its_relation(
+    shop: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    """Checked on ClickHouse 25.8, and with enable_analyzer = 0."""
+    assert _returned(shop, sql, "clickhouse") == expected
 
 
 def test_a_replacement_in_a_table_the_ontology_lacks_is_still_returned(

@@ -465,9 +465,10 @@ def _group_by_columns(
 
     Every output that is a column, however aliased or parenthesised; each
     star *stars* knows the columns of, which :func:`_write_star_keys` writes
-    out once sqlglot has; and a key that stands for the rest
-    (:func:`src.group_grain.unplace`): the columns of a star not known --
-    or of ``COLUMNS(...)`` -- and expressions, which fix no column.
+    out once sqlglot has, and of each it does not, the columns it surely
+    returns (:meth:`_StarJudge.named`); and a key that stands for the rest
+    (:func:`src.group_grain.unplace`): the other columns of a star not known
+    -- or of ``COLUMNS(...)`` -- and expressions, which fix no column.
     """
     keys: list[exp.Expr] = []
     for projection in select.selects:
@@ -476,6 +477,8 @@ def _group_by_columns(
                 keys.append(
                     exp.Anonymous(this=_STAR_KEYS, expressions=[projection.copy()])
                 )
+            else:
+                keys += stars.named(projection, select)
             continue
         node = projection.this if isinstance(projection, exp.Alias) else projection
         while isinstance(node, exp.Paren):
@@ -594,6 +597,95 @@ class _StarJudge:
         # COLUMNS(...); a star with EXCEPT or REPLACE, a pattern, APPLY.
         return not self._places and not holds_star(projection)
 
+    def named(self, projection: exp.Expr, select: exp.Select) -> list[exp.Column]:
+        """The columns *projection*, a plain star of *select*, surely returns.
+
+        Each output a CTE or derived table it reads names -- ``item_id`` of
+        ``SELECT item_id, * EXCLUDE (item_id) ...`` -- whatever a star there
+        returns beside it. Not one a ``USING`` or ``NATURAL`` join folds into
+        another, nor one of a relation a ``SEMI`` or ``ANTI`` join tests for,
+        which DuckDB's ``*`` leaves out, nor one a column alias list renames.
+        """
+        from_ = _arg(select, "from")
+        joins = list(select.args.get("joins") or [])
+        relations = ([from_.this] if from_ is not None else []) + [
+            join.this
+            for join in joins
+            if (join.kind or "").upper() not in ("SEMI", "ANTI")
+        ]
+        folded: set[str] = set()
+        if isinstance(projection, exp.Star) and not any(projection.args.values()):
+            if any(
+                (join.args.get("method") or "").upper() == "NATURAL" for join in joins
+            ):
+                return []
+            folded = {
+                column.name.lower()
+                for join in joins
+                for column in join.args.get("using") or []
+            }
+        elif (
+            isinstance(projection, exp.Column)
+            and isinstance(projection.this, exp.Star)
+            and not any(projection.this.args.values())
+            and projection.table
+        ):
+            relations = [
+                r
+                for r in relations
+                if (r.alias_or_name or "").lower() == projection.table.lower()
+            ]
+            if len(relations) != 1:
+                return []
+        else:
+            return []
+        keys: list[exp.Column] = []
+        for relation in relations:
+            body = self._body(relation)
+            alias = relation.args.get("alias")
+            table = alias.this if isinstance(alias, exp.TableAlias) else relation.this
+            if body is None or not isinstance(table, exp.Identifier):
+                continue
+            for output in body.selects:
+                if expands(output, self._dialect):
+                    continue
+                name = (
+                    output.args.get("alias")
+                    if isinstance(output, exp.Alias)
+                    else output.this if isinstance(output, exp.Column) else None
+                )
+                if isinstance(name, exp.Identifier) and name.name.lower() not in folded:
+                    keys.append(exp.Column(this=name.copy(), table=table.copy()))
+        return keys
+
+    def _body(self, relation: exp.Expr) -> exp.Select | None:
+        """The SELECT a derived table or CTE *relation* reads, its names kept.
+
+        None for a table, a union, a relation a column alias list renames,
+        and a name that may be read as a table, as either of two CTEs, or as
+        a CTE it does not see (:func:`_sees`).
+        """
+        if _listed(relation.args.get("alias")):
+            return None
+        body: exp.Expr | None = None
+        if isinstance(relation, exp.Subquery):
+            body = relation.this
+        elif (
+            isinstance(relation, exp.Table)
+            and isinstance(relation.this, exp.Identifier)
+            and not relation.db
+            and self._star_known(relation) is None
+        ):
+            bodies = self._ctes.get(relation.name.lower()) or []
+            cte = bodies[0].parent if len(bodies) == 1 else None
+            if (
+                isinstance(cte, exp.CTE)
+                and not _listed(cte.args.get("alias"))
+                and _sees(relation, cte)
+            ):
+                body = bodies[0]
+        return body if isinstance(body, exp.Select) else None
+
     def _query(self, query: exp.Expr) -> bool:
         if id(query) not in self._queries:
             self._queries[id(query)] = self._judge(query)
@@ -630,6 +722,29 @@ class _StarJudge:
             # Whichever CTE of the name it reads, or the table, if it is one.
             return table is not False and self._cte(name)
         return table is True
+
+
+def _listed(alias: exp.Expr | None) -> bool:
+    """Whether *alias* renames a relation's columns: ``AS x(a, b)``."""
+    return isinstance(alias, exp.TableAlias) and bool(alias.args.get("columns"))
+
+
+def _sees(relation: exp.Expr, cte: exp.CTE) -> bool:
+    """Whether *relation* may read *cte*.
+
+    Only inside the query its WITH belongs to, and there not inside a CTE of
+    that WITH declared before it, which sees only those before itself.
+    """
+    with_ = cte.parent
+    if not isinstance(with_, exp.With) or with_.parent is None:
+        return False
+    node: exp.Expr | None = relation
+    while node is not None and node is not with_.parent:
+        if isinstance(node, exp.CTE) and node.parent is with_:
+            order = [id(c) for c in with_.expressions]
+            return order.index(id(node)) > order.index(id(cte))
+        node = node.parent
+    return node is not None
 
 
 def _expand_ctes(tree: exp.Expr) -> None:

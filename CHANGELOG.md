@@ -110,16 +110,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any output. `GROUP BY ALL` over a star no longer groups by a left-out
   column -- a ClickHouse sorting key may be one -- nor, where it is not
   known which columns the star returns, by any of them; the plain columns
-  and known stars beside it and what `WHERE` fixes still count, and a
-  `USING` join keeps them known. And a left-out column no longer comes
-  back from a star in the personal-data check, while a query naming it,
-  or ClickHouse's `COLUMNS(...)` matching it, is still warned;
-  `c.COLUMNS(...)` is now read as matching `c`'s columns, a `COLUMNS(...)`
-  inside a function as ClickHouse reads it (the function's arguments,
-  under the output's alias) or DuckDB does (the output repeated for each
-  column, under a name its alias's `\0` or `\1` may make), and
-  `* APPLY(f)` as the star's columns through `f`, named `f(column)`, none
-  of whose values a count returns.
+  and known stars beside it and what `WHERE` fixes still count, so do the
+  columns a CTE or derived table names beside a star of its own
+  (`SELECT item_id, * EXCLUDE (item_id)`), and a `USING` join keeps them
+  known. And a left-out column no longer comes back from a star in the
+  personal-data check, while a query naming it, or ClickHouse's
+  `COLUMNS(...)` matching it, is still warned; `c.COLUMNS(...)` is now
+  read as matching `c`'s columns, a `COLUMNS(...)` inside a function as
+  ClickHouse reads it (the function's arguments, under the output's
+  alias) or DuckDB does (the output repeated for each column, under a
+  name its alias's `\0` or `\1` makes, which `RENAME` may rename), its
+  pattern matched as RE2 matches it -- case and all, each output holding
+  its own column -- where Python reads it alike and the catalog spells
+  the table's columns (elsewhere any column may match), and `* APPLY(f)`
+  as the star's columns through `f`, named `f(column)`, none of whose
+  values a count returns. A column two relations of a ClickHouse query
+  have is named as ClickHouse names it, `d.email` (of the second of two,
+  of each of more), through `*`, `COLUMNS(...)`, `APPLY` or by name.
 - **A workspace whose schema has a personal-data column is restored
   again.** The saved schema reports what a column's name says it holds
   (`personal_data`), which restoring passed on to a column that has no

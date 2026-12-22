@@ -16,7 +16,7 @@ import pytest
 import sqlglot
 
 from src.database_manager import ColumnInfo, TableInfo
-from src.derived_inlining import MAX_VARIANTS, inlined, worth_inlining
+from src.derived_inlining import MAX_VARIANTS, _sees, inlined, worth_inlining
 from src.obqc_validator import OBQCSeverity, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 
@@ -743,3 +743,23 @@ def test_an_output_of_the_tested_table_is_read_only_through_its_relation(
     )
     (merged,) = inlined(parsed, "clickhouse")
     assert ("LEFT JOIN order_items AS i" in merged.sql("clickhouse")) is written
+
+
+@pytest.mark.parametrize(
+    ("sql", "sees"),
+    [
+        ("WITH x AS (SELECT 1) SELECT * FROM x", True),
+        ("WITH x AS (SELECT 1) SELECT * FROM (SELECT * FROM x) t", True),
+        ("WITH x AS (SELECT 1), a AS (SELECT * FROM x) SELECT * FROM a", True),
+        # A CTE sees only those declared before it.
+        ("WITH a AS (SELECT * FROM x), x AS (SELECT 1) SELECT * FROM a", False),
+        # Nor does a query see the WITH of a subquery of its own.
+        ("SELECT * FROM x WHERE 1 IN (WITH x AS (SELECT 1) SELECT * FROM x)", False),
+    ],
+)
+def test_a_reference_reads_only_a_cte_it_sees(sql: str, sees: bool) -> None:
+    """Which reference to x reads the CTE: the first one written."""
+    parsed = sqlglot.parse_one(sql)
+    cte = next(c for c in parsed.find_all(sqlglot.exp.CTE) if c.alias == "x")
+    reference = next(t for t in parsed.find_all(sqlglot.exp.Table) if t.name == "x")
+    assert _sees(reference, cte) is sees

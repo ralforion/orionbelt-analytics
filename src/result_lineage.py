@@ -22,8 +22,11 @@ operation, an alias list) takes every column the star could have put there.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
+import warnings
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -31,7 +34,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .group_grain import matched_table, spreading_matchers
+from .group_grain import matched_table, spreading_columns
 
 logger = logging.getLogger(__name__)
 
@@ -106,30 +109,149 @@ class _Outputs:
 _UNNAMED = "\x00"
 
 
-def _template_names(alias: str, columns: Iterable[str]) -> list[str]:
-    """The names DuckDB gives ``COLUMNS(...) AS alias``, for *columns* matched.
+#: A column ``COLUMNS(...)`` matched: its name and what the pattern captured in
+#: it -- the name, then each group (``\0``, ``\1``, ...) -- or None where
+#: that is not known (:meth:`_Lineage._picks`).
+_Pick = tuple[str, tuple[str, ...] | None]
+#: A :data:`_Pick` with the source it is of and the columns it holds.
+_Picked = tuple[exp.Expr, str, tuple[str, ...] | None, frozenset[Column]]
+
+
+def _template_names(alias: str, picks: Iterable[_Pick]) -> list[str]:
+    """The name DuckDB gives ``COLUMNS(...) AS alias`` for each of the *picks*.
 
     The alias is a template: ``\\0`` is the column's name, ``\\1`` to ``\\9``
-    groups the pattern captured, which are not known here, and ``\\\\`` a
-    backslash -- ``"col_\\0"`` names ``col_email``, ``"x_\\1"`` any name
-    after ``x_`` (:data:`_UNNAMED`). Without them every output takes the alias.
+    groups the pattern captured (empty where none), and ``\\\\`` a backslash
+    -- ``"col_\\0"`` names ``col_email``, and ``"x_\\1"`` for ``^(.*)mail$``
+    ``x_e``. Where the groups are not known, ``"x_\\1"`` names any name after
+    ``x_`` (:data:`_UNNAMED`) -- and ``"x_\\1_\\2_y"`` any after ``x_`` and
+    before ``_y``, a pattern of one ``.*`` that matches in linear time. Without
+    them every output takes the alias.
     """
     parts = re.split(r"(\\\\|\\\d)", alias.lower())
-    if len(parts) == 1:
-        return [alias.lower()]
     names: list[str] = []
-    for column in dict.fromkeys(columns):
-        literal, pattern, captured = "", "", False
+    for column, groups in picks:
+        literal, suffix, captured = "", "", False
         for part in parts:
             if part == "\\\\":
-                literal, pattern = literal + "\\", pattern + re.escape("\\")
-            elif re.fullmatch(r"\\\d", part) and part != "\\0":
-                pattern, captured = pattern + ".*", True
+                text = "\\"
+            elif not re.fullmatch(r"\\\d", part):
+                text = part
+            elif groups is not None:
+                number = int(part[1])
+                text = groups[number].lower() if number < len(groups) else ""
+            elif part == "\\0" and not column.startswith(_UNNAMED):
+                text = column
             else:
-                text = column if part == "\\0" else part
-                literal, pattern = literal + text, pattern + re.escape(text)
-        names.append(_UNNAMED + pattern if captured else literal)
+                # A group not known, or the name of an output that is not:
+                # any text, and what came since the last is any text too.
+                captured, suffix = True, ""
+                continue
+            if captured:
+                suffix += text
+            else:
+                literal += text
+        names.append(
+            _UNNAMED + re.escape(literal) + ".*" + re.escape(suffix)
+            if captured
+            else literal
+        )
     return names
+
+
+#: The longest ``COLUMNS(...)`` pattern and column name tried here, and the most
+#: repetitions a pattern may hold, without bound (``*``, ``+``, ``{n,}``) and
+#: in all: Python's re backtracks, and RE2 -- the databases' -- does not.
+_LONGEST_PATTERN = 200
+_LONGEST_NAME = 64
+_MOST_UNBOUNDED = 2
+_MOST_REPEATS = 4
+
+#: A repetition's bounds: ``{2}``, ``{2,}``, ``{2,5}``.
+_BOUNDS = re.compile(r"\{(\d+)(,(\d*))?\}")
+
+
+@functools.lru_cache(maxsize=256)
+def _as_re2(pattern: str) -> re.Pattern[str] | None:
+    """*pattern* as Python's re reads it, where that is as RE2 reads it.
+
+    DuckDB and ClickHouse match ``COLUMNS('...')`` with RE2: anywhere in a
+    column's name, case and all. re finds the same columns and groups for a
+    pattern of ASCII characters, ``.``, anchors, groups (``(...)``,
+    ``(?:...)``), alternatives, classes and repetitions, and ``\\d``,
+    ``\\w``, ``\\s`` (ASCII in both), with ``(?i)`` only in front. Anything
+    else is None -- POSIX classes (``[[:alpha:]]``), ``\\pL``, ``\\Q``,
+    ``\\z``, backreferences, lookaround, named groups, other flags -- and so
+    is a pattern re could take long over: a repeated group, more than two
+    repetitions without bound, more than four in all.
+    """
+    if len(pattern) > _LONGEST_PATTERN or not pattern.isascii():
+        return None
+    body = pattern.removeprefix("(?i)")
+    unbounded = repeats = 0
+    in_class = False
+    # What came before: an "atom", a "group" closed, a "repeat", or "lazy".
+    last = ""
+    at = 0
+    while at < len(body):
+        char = body[at]
+        if char == "\\":
+            escaped = body[at + 1 : at + 2]
+            if not escaped or (escaped.isalnum() and escaped not in "dDwWsS"):
+                return None
+            at, last = at + 2, "atom"
+        elif in_class:
+            # A set within a set, or what re would read as one ([[:alpha:]]).
+            if char == "[" or body.startswith(("&&", "~~", "||", "--"), at):
+                return None
+            in_class, at, last = char != "]", at + 1, "atom"
+        elif char == "[":
+            in_class, at = True, at + 1
+            at += body.startswith("^", at)
+            at += body.startswith("]", at)
+        elif char == "(":
+            if body.startswith("(?", at) and not body.startswith("(?:", at):
+                return None
+            at, last = at + (3 if body.startswith("(?:", at) else 1), ""
+        elif char in "*+?{":
+            if char == "?" and last == "repeat":
+                at, last = at + 1, "lazy"
+                continue
+            if last in ("repeat", "lazy", "group"):
+                return None
+            bounds = _BOUNDS.match(body, at) if char == "{" else None
+            if char == "{" and bounds is None:
+                return None
+            if bounds is not None:
+                unbounded += bool(bounds.group(2)) and not bounds.group(3)
+                at = bounds.end()
+            else:
+                unbounded, at = unbounded + (char != "?"), at + 1
+            repeats, last = repeats + 1, "repeat"
+        else:
+            at, last = at + 1, "group" if char == ")" else "atom"
+    if in_class or unbounded > _MOST_UNBOUNDED or repeats > _MOST_REPEATS:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            return re.compile(pattern, re.ASCII)
+    except (re.error, Warning):
+        return None
+
+
+def _matcher_pattern(matcher: exp.Expr) -> re.Pattern[str] | None:
+    """The pattern of ``COLUMNS('...')`` *matcher*, where :func:`_as_re2` reads it."""
+    call = matcher.expression if isinstance(matcher, exp.Dot) else matcher
+    if isinstance(call, exp.Columns):
+        argument = call.this
+    elif isinstance(call, exp.Anonymous) and len(call.expressions) == 1:
+        argument = call.expressions[0]
+    else:
+        return None
+    if not (isinstance(argument, exp.Literal) and argument.is_string):
+        return None
+    return _as_re2(argument.name)
 
 
 #: What answers about values, returning none of them: a count, a comparison,
@@ -268,6 +390,8 @@ class _Lineage:
         self._reread: set[int] = set()
         # Projections being followed: SELECT e AS e names itself.
         self._following: set[int] = set()
+        # COLUMNS(...) read for one column it matches, and what that holds.
+        self._bound: dict[int, frozenset[Column]] = {}
         # Each table read, as the catalog knows it.
         self._tables: dict[int, _Outputs] = {}
 
@@ -326,12 +450,14 @@ class _Lineage:
             return self._set_operation(scope, node)
         if isinstance(node, exp.Select):
             items: list[_Item] = []
+            hidden: list[_Item] = []
             ordered = True
             for projection in node.selects:
                 part = self._projection(projection, scope)
                 items.extend(part.items)
+                hidden.extend(part.hidden)
                 ordered = ordered and part.ordered
-            return _Outputs(tuple(items), ordered)
+            return _Outputs(tuple(items), ordered, tuple(hidden))
         return _Outputs()
 
     def _set_operation(self, scope: Scope, node: exp.SetOperation) -> _Outputs:
@@ -376,35 +502,70 @@ class _Lineage:
             # * APPLY(upper): upper(name), upper(email) -- and APPLY(count) a
             # count of each column, none of its values.
             values = self._applies_values(projection)
-            return _Outputs(
-                tuple(
+
+            def through(items: tuple[_Item, ...]) -> tuple[_Item, ...]:
+                return tuple(
                     (
                         self._applied_name(name, applied),
                         found if values else frozenset(),
                     )
-                    for name, found in outputs.items
-                ),
-                outputs.ordered,
+                    for name, found in items
+                )
+
+            return _Outputs(
+                through(outputs.items), outputs.ordered, through(outputs.hidden)
             )
-        matchers = spreading_matchers(projection, self._dialect)
+        matchers = spreading_columns(projection, self._dialect)
         if matchers:
             # COLUMNS(...) making an output per column it matches -- in
             # ClickHouse a column * leaves out too -- each named after it, or
-            # all after the alias (DuckDB). Elsewhere it is one output, of its
-            # name or alias, its arguments read by _value.
-            every = frozenset(self._value(projection, scope))
+            # all after the alias (DuckDB), and made of it as the output is
+            # (a count of it of none). Elsewhere it is one output, of its name
+            # or alias, its arguments read by _value.
             applied = self._applied(projection)
-            names = [
-                self._applied_name(n, applied)
-                for matched in matchers
-                for node, s in self._matched(scope, matched)
-                for n in self._source(node, s).names(hidden=True)
-            ]
+            joined = self._join_names(scope)
+            picks = [(m, pick) for m in matchers for pick in self._picks(scope, m)[0]]
+            names: list[str] = []
+            made: list[frozenset[Column]] = []
+            others: list[_Item] = []
+            for matcher, (node, name, _, found) in picks:
+                self._bound[id(matcher)] = found
+                try:
+                    value = frozenset(self._value(projection, scope))
+                finally:
+                    del self._bound[id(matcher)]
+                named, also = self._as_joined(name, joined.get(id(node)))
+                names.append(self._applied_name(named, applied))
+                made.append(value)
+                others += [(self._applied_name(n, applied), value) for n in also]
             if isinstance(projection, exp.Alias) and projection.alias:
-                names = _template_names(projection.alias, names)
-            return _spread(names, every)
+                names = _template_names(
+                    projection.alias, [(n, groups) for _, (_, n, groups, _) in picks]
+                )
+            held: dict[str, frozenset[Column]] = {}
+            for name, value in zip(names, made, strict=True):
+                held[name] = held.get(name, frozenset()) | value
+            if not held:
+                held[""] = frozenset(self._value(projection, scope))
+            return _Outputs(
+                tuple(held.items()), ordered=False, hidden=tuple(dict.fromkeys(others))
+            )
+        found = frozenset(self._value(projection, scope))
         name = projection.alias_or_name.lower()
-        return _Outputs(((name, frozenset(self._value(projection, scope))),))
+        if (
+            isinstance(projection, exp.Column)
+            and projection.table
+            and not isinstance(projection.this, exp.Star)
+        ):
+            # ClickHouse names d.email so where another relation has an email.
+            joined = self._join_names(scope)
+            relations = self._named(scope, projection.table)
+            if len(relations) == 1:
+                name, also = self._as_joined(name, joined.get(id(relations[0][0])))
+                return _Outputs(
+                    ((name, found),), hidden=tuple((n, found) for n in also)
+                )
+        return _Outputs(((name, found),))
 
     @staticmethod
     def _star_of(projection: exp.Expr) -> tuple[exp.Star | None, str, bool]:
@@ -494,22 +655,35 @@ class _Lineage:
             for alias in star.args.get("rename") or []
             if isinstance(alias, exp.Alias)
         }
-        parts = [self._source(node, source) for node, source in sources]
-        ordered = not open_places and all(part.ordered for part in parts)
+        joined = self._join_names(scope)
+        parts = [(node, self._source(node, source)) for node, source in sources]
+        ordered = not open_places and all(part.ordered for _, part in parts)
         items: list[_Item] = []
+        others: list[_Item] = []
         seen = set()
-        for part in parts:
+        for node, part in parts:
             for name, found in part.items:
                 if name in excluded:
                     continue
                 seen.add(name)
-                items.append((renamed.get(name, name), replaced.get(name, found)))
+                value = replaced.get(name, found)
+                named, also = self._as_joined(
+                    renamed.get(name, name), joined.get(id(node))
+                )
+                items.append((named, value))
+                others += [(n, value) for n in also]
+                if name.startswith(_UNNAMED):
+                    # An output whose name is not known may be one RENAME names.
+                    for old, new in renamed.items():
+                        if re.fullmatch(name[len(_UNNAMED) :], old):
+                            items.append((new, found))
+                            ordered = False
         for name, found in replaced.items():
             # A column the catalog lacks: its replacement is still returned.
             if name not in seen and name not in excluded:
                 items.append((name, found))
                 ordered = False
-        return _Outputs(tuple(items), ordered)
+        return _Outputs(tuple(items), ordered, tuple(others))
 
     @staticmethod
     def _merges_columns(scope: Scope) -> bool:
@@ -522,14 +696,15 @@ class _Lineage:
 
     def _value(self, expr: exp.Expr, scope: Scope) -> set[Column]:
         """The real columns *expr*'s value is made of."""
+        if id(expr) in self._bound:
+            return set(self._bound[id(expr)])
         if isinstance(expr, exp.Column):
             if isinstance(expr.this, exp.Star):
                 return self._everything(self._named(scope, expr.table))
             return self._column(expr, scope)
-        table = matched_table(expr)
-        if table is not None:
+        if matched_table(expr) is not None:
             # ClickHouse matches a column * leaves out too (MATERIALIZED, ALIAS).
-            return self._everything(self._matched(scope, table), hidden=True)
+            return self._picks(scope, expr)[1]
         # A count, a comparison or a test answers about values, returning none.
         if isinstance(expr, _ANSWERS):
             return set()
@@ -579,17 +754,39 @@ class _Lineage:
                         for node, source in sources
                         for c in self._source(node, source).named(name) or ()
                     }
+                if self._dialect == "clickhouse":
+                    # d.email of a subquery: the output ClickHouse names so
+                    # (_join_names), as `d.email` would read it.
+                    hits = [
+                        hit
+                        for node, source in _selected(current)
+                        if (
+                            hit := self._source(node, source).named(
+                                f"{qualifier.lower()}.{name}"
+                            )
+                        )
+                        is not None
+                    ]
+                    if hits:
+                        return {c for hit in hits for c in hit}
             else:
                 found: set[Column] | None = None
+                here: set[Column] = set()
                 for node, source in _selected(current):
                     outputs = self._source(node, source)
                     hit = outputs.named(name)
                     if hit is not None and outputs.has(name):
                         found = (found or set()) | hit
                     elif hit is not None:
-                        unnamed |= hit
+                        here |= hit
                 if found is not None:
+                    # DuckDB refuses a name two relations hold: an output of
+                    # another whose name is not known is not it -- unless a
+                    # USING or NATURAL join folds the two into one.
+                    if self._dialect != "duckdb" or self._merges_columns(current):
+                        found |= here
                     return found | unnamed
+                unnamed |= here
                 # A whole row: SELECT to_json(u) FROM users u.
                 rows = self._named(current, name)
                 if rows:
@@ -624,6 +821,108 @@ class _Lineage:
     def _matched(self, scope: Scope, table: str) -> list[tuple[exp.Expr, _Source]]:
         """The sources ``COLUMNS(...)`` of *table* matches: all, for ``""``."""
         return self._named(scope, table) if table else _selected(scope)
+
+    def _picks(
+        self, scope: Scope, matcher: exp.Expr
+    ) -> tuple[list[_Picked], set[Column]]:
+        """The columns ``COLUMNS(...)`` *matcher* matches, and what they hold.
+
+        Each as the source it is of, its name, what the pattern captured in it
+        (:data:`_Pick`) and what it holds. Over a table the catalog knows, by
+        a pattern Python reads as RE2 does (:func:`_as_re2`), only the columns
+        it matches, as the database spells them; elsewhere any column may be
+        one, and what it captured is not known.
+        """
+        pattern = _matcher_pattern(matcher)
+        picks: list[_Picked] = []
+        for node, source in self._matched(scope, matched_table(matcher) or ""):
+            spelled = self._spelled(node, source) if pattern is not None else None
+            if pattern is None or spelled is None:
+                outputs = self._source(node, source)
+                picks += [
+                    (node, name, None, found)
+                    for name, found in outputs.items + outputs.hidden
+                ]
+                continue
+            for column in spelled:
+                match = pattern.search(column[1])
+                if match is not None:
+                    groups = (column[1], *(group or "" for group in match.groups()))
+                    picks.append((node, column[1].lower(), groups, frozenset({column})))
+        return picks, {column for *_, found in picks for column in found}
+
+    def _spelled(self, node: exp.Expr, source: _Source) -> list[Column] | None:
+        """A table's columns, as the catalog spells them; None if not all known.
+
+        Only where every one is short ASCII (:data:`_LONGEST_NAME`) and keeps
+        its name: no column alias list renames it.
+        """
+        if not isinstance(source, exp.Table):
+            return None
+        alias = node.args.get("alias")
+        if isinstance(alias, exp.TableAlias) and alias.args.get("columns"):
+            return None
+        outputs = self._table(source)
+        columns = [c for _, found in outputs.items + outputs.hidden for c in found]
+        if any(
+            len(name) > _LONGEST_NAME or not (name.isascii() and name.isprintable())
+            for _, name in columns
+        ):
+            return None
+        return columns
+
+    def _join_names(self, scope: Scope) -> dict[int, tuple[str, frozenset[str], bool]]:
+        """How ClickHouse names each relation's columns among *scope*'s outputs.
+
+        By the relation's node: its alias or name, the columns another
+        relation has one of the name of (a ``USING`` column aside), and if
+        there are more than two. ClickHouse calls such a column ``d.email``
+        -- of the second relation of two, of each of more -- wherever it is
+        an output, through ``*``, ``COLUMNS(...)`` or ``d.email``, and before
+        24.3 every column of more than two (``c.name``). {} elsewhere.
+        """
+        node = scope.expression
+        if self._dialect != "clickhouse" or not isinstance(node, exp.Select):
+            return {}
+        relations = list(scope.selected_sources.items())
+        if len(relations) < 2:
+            return {}
+        merged = {
+            column.name.lower()
+            for join in node.args.get("joins") or []
+            for column in join.args.get("using") or []
+        }
+        held = [
+            frozenset(self._source(relation, source).names(hidden=True))
+            for _, (relation, source) in relations
+        ]
+        counts = Counter(name for names in held for name in names)
+        shared = {name for name, count in counts.items() if count > 1} - merged
+        many = len(relations) > 2
+        return {
+            id(relation): (
+                key.lower(),
+                held[i] & shared if many or i else frozenset(),
+                many,
+            )
+            for i, (key, (relation, _)) in enumerate(relations)
+        }
+
+    @staticmethod
+    def _as_joined(
+        name: str, joined: tuple[str, frozenset[str], bool] | None
+    ) -> tuple[str, list[str]]:
+        """*name* as ClickHouse names the output (:meth:`_join_names`).
+
+        With the names it may have instead, which a reference may read it by:
+        before 24.3, each output of more than two relations is qualified.
+        """
+        if joined is None:
+            return name, []
+        key, shared, many = joined
+        if name in shared:
+            return f"{key}.{name}", []
+        return name, [f"{key}.{name}"] if many else []
 
     @staticmethod
     def _named(scope: Scope, name: str) -> list[tuple[exp.Expr, _Source]]:

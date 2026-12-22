@@ -2945,6 +2945,46 @@ def test_group_by_all_keeps_the_columns_named_beside_columns_in_a_relation(
         assert bool(findings) is fans_out, sql
 
 
+@pytest.mark.parametrize(
+    "modified",
+    ["* EXCLUDE (item_id)", "* REPLACE (qty + 1 AS qty)"],
+    ids=["exclude", "replace"],
+)
+@pytest.mark.parametrize("star", ["i.*", "*"])
+@pytest.mark.parametrize("relation", ["cte", "derived"])
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
+def test_group_by_all_keeps_the_columns_named_beside_a_modified_star(
+    modified: str, star: str, relation: str, joined: str, dialect: str
+) -> None:
+    """item_id beside * EXCLUDE (item_id) in a CTE is still among what i.* returns.
+
+    A star with EXCLUDE or REPLACE fixes no key, but the outputs named beside
+    it are returned all the same. Checked on DuckDB: three item rows, the
+    order's total once in each. Without item_id, two items of one qty are one
+    group, and the total is summed twice.
+    """
+    if dialect == "clickhouse":
+        modified = modified.replace("EXCLUDE", "EXCEPT")
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    cases = [("item_id, ", False), ("item_id AS k, ", False)]
+    if "item_id" in modified:
+        cases.append(("", True))
+    for outputs, fans_out in cases:
+        body = f"SELECT {outputs}{modified} FROM order_items"
+        items = "x" if relation == "cte" else f"({body})"
+        with_ = f"WITH x AS ({body}) " if relation == "cte" else ""
+        sql = (
+            f"{with_}SELECT {star}, SUM(o.total) FROM orders o "
+            f"JOIN {items} i {joined} GROUP BY ALL"
+        )
+        findings = validator.validate(sql, dialect).fan_trap_findings
+        assert bool(findings) is fans_out, sql
+
+
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])
 @pytest.mark.parametrize("dialect", ["duckdb", "clickhouse"])
 def test_a_schema_named_like_its_table_hides_no_column_of_it(

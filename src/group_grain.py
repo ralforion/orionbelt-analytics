@@ -1104,6 +1104,20 @@ def matched_table(expr: exp.Expr) -> str | None:
 def spreading_matchers(projection: exp.Expr, dialect: str = "") -> list[str]:
     """The tables of the ``COLUMNS(...)`` making *projection* many outputs.
 
+    See :func:`spreading_columns`.
+    """
+    return list(
+        dict.fromkeys(
+            table
+            for node in spreading_columns(projection, dialect)
+            if (table := matched_table(node)) is not None
+        )
+    )
+
+
+def spreading_columns(projection: exp.Expr, dialect: str = "") -> list[exp.Expr]:
+    """The ``COLUMNS(...)`` making *projection* many outputs.
+
     One output per column matched (see :func:`matched_table`). In
     ClickHouse only where it is the output itself, in parentheses or with
     ``APPLY``: inside a function or an operator the columns are its
@@ -1119,16 +1133,15 @@ def spreading_matchers(projection: exp.Expr, dialect: str = "") -> list[str]:
         while isinstance(node, (exp.Paren, exp.Apply)):
             node = node.this
         table = matched_table(node)
-        return [] if table is None or node.args.get("unpack") else [table]
+        return [] if table is None or node.args.get("unpack") else [node]
     owner = projection.find_ancestor(exp.Query)
-    tables = [
-        table
+    return [
+        node
         for node in projection.find_all(exp.Columns, exp.Dot)
-        if (table := matched_table(node)) is not None
+        if matched_table(node) is not None
         and not node.args.get("unpack")
         and node.find_ancestor(exp.Query) is owner
     ]
-    return list(dict.fromkeys(tables))
 
 
 def expands(projection: exp.Expr, dialect: str = "") -> bool:
