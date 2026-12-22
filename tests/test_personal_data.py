@@ -23,6 +23,7 @@ from rdflib.namespace import OWL, RDF
 import src.main as main_module
 import src.server_state as state_module
 from src.database_manager import ColumnInfo, TableInfo
+from src.group_grain import as_re2
 from src.handlers import connection as connection_handler
 from src.handlers.schema import (
     MAX_LISTED_PERSONAL_TABLES,
@@ -33,7 +34,6 @@ from src.main import mcp
 from src.obqc_validator import OBQCIssueType, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 from src.personal_data import DETECT_VARIABLE, category, tagged
-from src.group_grain import as_re2
 from src.server_state import ServerState
 
 # --- Names --------------------------------------------------------------------------
