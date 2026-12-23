@@ -679,7 +679,7 @@ def _grain(
     # What each key may stand for: one reading, or several when a name is
     # both a column and an alias.
     keys = (
-        _output_readings(names)
+        _output_readings(names, dialect)
         if every_output
         else [_group_readings(key, names, dialect) for key in group_keys]
     )
@@ -693,7 +693,7 @@ def _grain(
     return _Grain(tables, edges, pinned, keys, windowed)
 
 
-def _output_readings(names: _Names) -> list[list[Ref | None]]:
+def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]:
     """The columns a bare GROUP BY ALL groups by: its unaggregated outputs.
 
     Every dialect with GROUP BY ALL groups by each output holding no
@@ -705,11 +705,18 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
     are left out -- they fix no column -- and so are stars with EXCLUDE,
     REPLACE or RENAME, which may drop or change a key.
 
+    ``*`` returns a column a USING or NATURAL join folds once, of the value
+    the database reads it from: each table's column folded in where all
+    hold one kind -- an integer and a float compare equal across two keys,
+    and a database may cast the column to their common type -- and none
+    after a FULL join, whose column is the COALESCE of two.
+
     Returns:
         Per output key, what it may stand for (see :meth:`_Names.readings`).
     """
     tables = names.tables
     keys: list[list[Ref | None]] = []
+    merged: Merged | None = None
     for projection in names.select.selects:
         own = projection if isinstance(projection, exp.Alias) else None
         node = _unwrapped(projection.this if own is not None else projection)
@@ -717,10 +724,35 @@ def _output_readings(names: _Names) -> list[list[Ref | None]]:
         if isinstance(star, exp.Star):
             if any(star.args.values()):
                 continue
-            aliases = [node.table.lower()] if isinstance(node, exp.Column) else tables
+            plain = not isinstance(node, exp.Column)
+            if plain and merged is None:
+                merged = folded(
+                    names.select,
+                    lambda relation: (
+                        tables[(relation.alias or relation.name).lower()][1].columns
+                        if isinstance(relation, exp.Table)
+                        and (relation.alias or relation.name).lower() in tables
+                        else None
+                    ),
+                    dialect,
+                ).read_at()
+            aliases = (
+                [node.table.lower()] if isinstance(node, exp.Column) else list(tables)
+            )
             for alias in aliases:
                 returned = tables[alias][1].star if alias in tables else None
-                keys.extend([[(alias, c)] for c in returned or ()])
+                for c in returned or ():
+                    if not plain or c not in (merged or {}):
+                        keys.append([(alias, c)])
+                        continue
+                    members, readers = (merged or {})[c]
+                    if alias != min(members) or len(readers) != 1:
+                        continue
+                    kinds = {
+                        tables[m][1].kind(c) if m in tables else "" for m in members
+                    }
+                    if len(kinds) == 1 and "" not in kinds:
+                        keys.extend([[(m, c)] for m in sorted(members) if m in tables])
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
     return keys

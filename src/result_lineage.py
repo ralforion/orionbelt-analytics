@@ -182,9 +182,27 @@ _ANSWERS = (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate)
 
 
 def _spread(names: Iterable[str], every: frozenset[Column]) -> _Outputs:
-    """Outputs whose places are unknown: each may hold any of *every*."""
-    items = tuple((name, every) for name in dict.fromkeys(names))
+    """Outputs whose places are unknown: each may hold any of *every*.
+
+    One for each of *names*, a name given twice twice: DuckDB reads the two
+    as ``value`` and ``value_1`` (:func:`_as_read`).
+    """
+    items = tuple((name, every) for name in names)
     return _Outputs(items or (("", every),), ordered=False)
+
+
+def _joined_names(*lists: list[str]) -> list[str]:
+    """The names of *lists* together, each as often as in the list most has it."""
+    names: list[str] = []
+    held: Counter[str] = Counter()
+    for listed in lists:
+        seen: Counter[str] = Counter()
+        for name in listed:
+            seen[name] += 1
+            if seen[name] > held[name]:
+                names.append(name)
+                held[name] += 1
+    return names
 
 
 def _renamed(
@@ -243,7 +261,10 @@ def _grown(before: _Outputs, after: _Outputs) -> _Outputs:
             ),
             ordered=False,
         )
-    return _spread(names, before.everything() | after.everything())
+    return _spread(
+        _joined_names(before.names(), after.names()),
+        before.everything() | after.everything(),
+    )
 
 
 def _as_read(outputs: _Outputs) -> _Outputs:
@@ -421,7 +442,7 @@ class _Lineage:
             )
         # By position, with a place left open: every output may be any.
         return _spread(
-            [name for b in branches for name in b.names()],
+            _joined_names(*(b.names() for b in branches)),
             frozenset(c for b in branches for c in b.everything()),
         )
 

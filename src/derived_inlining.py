@@ -604,7 +604,7 @@ class _StarJudge:
         self._judged: dict[str, bool] = {}
         self._judging: set[str] = set()
         # What each query surely returns (_returned), and those being found.
-        self._returned_by: dict[int, list[exp.Identifier]] = {}
+        self._returned_by: dict[int, tuple[list[exp.Identifier], bool]] = {}
         self._returning: set[int] = set()
 
     def known(self, projection: exp.Expr, select: exp.Select) -> bool:
@@ -649,9 +649,11 @@ class _StarJudge:
         known (a :data:`_STAR_KEYS` key, written out once sqlglot has), and
         of each other those :meth:`_surely` finds -- ``item_id`` of ``SELECT
         item_id, * EXCLUDE (item_id) ...``. Not one a ``USING`` join folds
-        into another, nor any of an outer ``NATURAL`` join, which may fold
-        any (an inner one folds two of one value), nor one of a relation a
-        ``SEMI`` or ``ANTI`` join tests for, which DuckDB's ``*`` leaves out.
+        into another, nor one of a relation a ``SEMI`` or ``ANTI`` join tests
+        for, which DuckDB's ``*`` leaves out. A ``NATURAL`` join folds each
+        name two relations have, and an equality across types (an integer
+        and a float) may hold of two keys: there a column counts only where
+        each other relation's columns are all known and none has its name.
         """
         from_ = _arg(select, "from")
         joins = list(select.args.get("joins") or [])
@@ -660,9 +662,8 @@ class _StarJudge:
             for join in joins
             if (join.kind or "").upper() not in ("SEMI", "ANTI")
         ]
-        outer_natural = any(
-            (join.args.get("method") or "").upper() == "NATURAL" and join.side
-            for join in joins
+        natural = any(
+            (join.args.get("method") or "").upper() == "NATURAL" for join in joins
         )
         folded = {
             column.name.lower()
@@ -670,8 +671,7 @@ class _StarJudge:
             for column in join.args.get("using") or []
         }
         if isinstance(projection, exp.Star) and not any(projection.args.values()):
-            if outer_natural:
-                return []
+            pass
         elif (
             isinstance(projection, exp.Column)
             and isinstance(projection.this, exp.Star)
@@ -685,44 +685,54 @@ class _StarJudge:
             ]
             if len(relations) != 1:
                 return []
-            folded = set()
+            natural, folded = False, set()
         else:
             return []
+        read = [(relation, *self._surely(relation)) for relation in relations]
         keys: list[exp.Expr] = []
-        for relation in relations:
+        for relation, names, _ in read:
             alias = relation.args.get("alias")
             table = alias.this if isinstance(alias, exp.TableAlias) else relation.this
             if not isinstance(table, exp.Identifier):
                 continue
-            if self._relation(relation):
+            if natural:
+                others = [other for other in read if other[0] is not relation]
+                if not all(complete for _, _, complete in others):
+                    continue
+                left = folded | {
+                    name.name.lower() for _, theirs, _ in others for name in theirs
+                }
+            elif self._relation(relation):
                 star = exp.Column(this=exp.Star(), table=table.copy())
                 keys.append(exp.Anonymous(this=_STAR_KEYS, expressions=[star]))
+                continue
             else:
-                keys += [
-                    exp.Column(this=name.copy(), table=table.copy())
-                    for name in self._surely(relation)
-                    if name.name.lower() not in folded
-                ]
+                left = folded
+            keys += [
+                exp.Column(this=name.copy(), table=table.copy())
+                for name in names
+                if name.name.lower() not in left
+            ]
         return keys
 
-    def _surely(self, relation: exp.Expr) -> list[exp.Identifier]:
-        """The columns a star over *relation* surely returns.
+    def _surely(self, relation: exp.Expr) -> tuple[list[exp.Identifier], bool]:
+        """The columns a star over *relation* surely returns, and if all are.
 
-        Of a table whose star is known, its columns; of a CTE or derived
-        table, what its query surely returns (:meth:`_returned`); under a
-        column alias list, the names it gives. None of a name that may be
-        read as either of two CTEs.
+        Of a table whose star is known, its columns, all of them; of a CTE or
+        derived table, what its query surely returns (:meth:`_returned`);
+        under a column alias list, the names it gives. None of a name that
+        may be read as either of two CTEs.
         """
         listed = _listed(relation.args.get("alias"))
         if listed is not None:
-            return listed
+            return listed, False
         if isinstance(relation, exp.Subquery):
             return self._returned(relation.this)
         if not (
             isinstance(relation, exp.Table)
             and isinstance(relation.this, exp.Identifier)
         ):
-            return []
+            return [], False
         if not relation.db:
             ctes = [
                 body.parent
@@ -730,28 +740,34 @@ class _StarJudge:
                 if isinstance(body.parent, exp.CTE) and _sees(relation, body.parent)
             ]
             if len(ctes) > 1:
-                return []
+                return [], False
             if ctes:
                 listed = _listed(ctes[0].args.get("alias"))
-                return self._returned(ctes[0].this) if listed is None else listed
+                if listed is not None:
+                    return listed, False
+                return self._returned(ctes[0].this)
         columns = self._star_columns(relation) if self._star_known(relation) else None
-        return [exp.to_identifier(c, quoted=True) for c in columns or ()]
+        if columns is None:
+            return [], False
+        return [exp.to_identifier(c, quoted=True) for c in columns], True
 
-    def _returned(self, query: exp.Expr) -> list[exp.Identifier]:
-        """The outputs *query* surely returns, by name.
+    def _returned(self, query: exp.Expr) -> tuple[list[exp.Identifier], bool]:
+        """The outputs *query* surely returns, by name, and if those are all.
 
         Each it names -- an alias, a column -- and those its stars surely
         return (:meth:`_surely`): of a star with ``EXCLUDE`` or ``EXCEPT``,
         less those, with ``RENAME``, renamed, with ``REPLACE``, all (of
         other values). A union's, its first branch's. Not those of a pattern
         (``* ILIKE``, ``COLUMNS(...)``), of ``APPLY``, or of a relation a
-        ``SEMI`` or ``ANTI`` join tests for. Each query is read once.
+        ``SEMI`` or ``ANTI`` join tests for, nor an expression's, which the
+        database names: with any of those they are not all. Each query is
+        read once.
         """
         key = id(query)
         if key in self._returned_by:
             return self._returned_by[key]
         if key in self._returning:
-            return []
+            return [], False
         self._returning.add(key)
         try:
             found = self._returns(query)
@@ -760,25 +776,25 @@ class _StarJudge:
         self._returned_by[key] = found
         return found
 
-    def _returns(self, query: exp.Expr) -> list[exp.Identifier]:
+    def _returns(self, query: exp.Expr) -> tuple[list[exp.Identifier], bool]:
         while isinstance(query, exp.Subquery):
             query = query.this
         if isinstance(query, exp.SetOperation):
             return self._returned(query.left)
         if not isinstance(query, exp.Select):
-            return []
+            return [], False
         from_ = _arg(query, "from")
+        joins = list(query.args.get("joins") or [])
         relations = ([from_.this] if from_ is not None else []) + [
             join.this
-            for join in query.args.get("joins") or []
+            for join in joins
             if (join.kind or "").upper() not in ("SEMI", "ANTI")
         ]
         names: list[exp.Identifier] = []
+        complete = len(relations) == len(joins) + (from_ is not None)
         for output in query.selects:
             star = output.this if isinstance(output, exp.Column) else output
             if isinstance(star, exp.Star):
-                if star.args.get("ilike"):
-                    continue
                 read = relations
                 if isinstance(output, exp.Column):
                     read = [
@@ -786,10 +802,12 @@ class _StarJudge:
                         for r in relations
                         if (r.alias_or_name or "").lower() == output.table.lower()
                     ]
-                    if len(read) != 1:
-                        continue
                 left_out = self._left_out(star)
-                if left_out is None:
+                if star.args.get("ilike") or len(read) < 1 or left_out is None:
+                    complete = False
+                    continue
+                if isinstance(output, exp.Column) and len(read) != 1:
+                    complete = False
                     continue
                 renamed = {
                     alias.this.name.lower(): alias.args["alias"]
@@ -797,14 +815,16 @@ class _StarJudge:
                     if isinstance(alias, exp.Alias)
                     and isinstance(alias.args.get("alias"), exp.Identifier)
                 }
-                names += [
-                    renamed.get(name.name.lower(), name).copy()
-                    for relation in read
-                    for name in self._surely(relation)
-                    if not left_out(name.name)
-                ]
+                for relation in read:
+                    theirs, whole = self._surely(relation)
+                    complete = complete and whole
+                    names += [
+                        renamed.get(name.name.lower(), name).copy()
+                        for name in theirs
+                        if not left_out(name.name)
+                    ]
             elif expands(output, self._dialect):
-                continue
+                complete = False
             elif isinstance(output, exp.Alias) and isinstance(
                 output.args.get("alias"), exp.Identifier
             ):
@@ -813,31 +833,38 @@ class _StarJudge:
                 output.this, exp.Identifier
             ):
                 names.append(output.this.copy())
-        return names
+            else:
+                complete = False
+        return names, complete
 
     def _left_out(self, star: exp.Star) -> Callable[[str], bool] | None:
         """Whether *star*'s ``EXCEPT`` or ``EXCLUDE`` leaves a column out.
 
-        By its name -- or, in ClickHouse, by a pattern found anywhere in it,
-        case and all (``* EXCEPT ('^item_id$')``), and so too where the
-        dialect is not known. None where such a pattern is not read here
+        In ClickHouse by its name, case and all, or by a pattern found
+        anywhere in it, case and all too (``* EXCEPT ('^item_id$')``);
+        elsewhere by its name, and where the dialect is not known by a string
+        both ways. None where such a pattern is not read here
         (:func:`~src.group_grain.as_re2`): which it leaves is not known.
         """
+        exact: set[str] = set()
         names: set[str] = set()
         patterns: list[re.Pattern[str]] = []
         for entry in star.args.get("except_") or []:
-            names.add(entry.name.lower())
-            if (
-                isinstance(entry, exp.Literal)
-                and entry.is_string
-                and self._dialect != "duckdb"
-            ):
+            literal = isinstance(entry, exp.Literal) and entry.is_string
+            if literal and self._dialect != "duckdb":
                 pattern = as_re2(entry.name)
                 if pattern is None:
                     return None
                 patterns.append(pattern)
-        return lambda name: name.lower() in names or any(
-            p.search(name) for p in patterns
+            if self._dialect == "clickhouse":
+                if not literal:
+                    exact.add(entry.name)
+            else:
+                names.add(entry.name.lower())
+        return lambda name: (
+            name in exact
+            or name.lower() in names
+            or any(p.search(name) for p in patterns)
         )
 
     def _query(self, query: exp.Expr) -> bool:

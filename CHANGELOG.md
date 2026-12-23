@@ -114,8 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   columns each relation surely returns -- all of a table whose star is
   known, and of a CTE or derived table those it names and those its own
   stars surely return (`SELECT item_id, * EXCLUDE (item_id)`), less what
-  `EXCEPT` leaves out, a ClickHouse string there read as the pattern it is
-  -- and a `USING` or inner `NATURAL` join keeps them known. And a left-out column no longer comes back from a star in the
+  `EXCEPT` leaves out, a ClickHouse string there read as the pattern it is,
+  case and all -- and a `USING` join keeps them known, a `NATURAL` join
+  those no other relation may have. A column a `USING` or `NATURAL` join
+  folds, which `*` returns once, is a key only where the tables folded
+  into it hold one kind of value: a float and an integer compare equal
+  across two keys. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's
   `COLUMNS(...)` matching it, is still warned; `c.COLUMNS(...)` is now
   read as matching `c`'s columns, a `COLUMNS(...)` inside a function as

@@ -3082,9 +3082,45 @@ def test_group_by_all_reads_except_as_the_database_does(
 
 
 @pytest.mark.parametrize(
+    ("left_out", "fans_out"),
+    [
+        # Case and all: EXCEPT ('item_id') leaves out item_id_note, not
+        # Item_ID (25.8, MergeTree).
+        ("('item_id')", False),
+        ("('^Item_ID$')", True),
+        ("(Item_ID)", True),
+        ("(item_id)", False),
+        ("('(?i)item_id')", True),
+    ],
+)
+@pytest.mark.parametrize(
+    "joined", ["USING (order_id)", "ON i.order_id = o.order_id"], ids=["using", "on"]
+)
+def test_clickhouse_except_tells_names_apart_by_case(
+    left_out: str, fans_out: bool, joined: str
+) -> None:
+    items = _table(
+        "order_items",
+        ["Item_ID", "order_id", "qty", "item_id_note"],
+        pk=["Item_ID"],
+        fks=[_named_fk("order_id", "orders")],
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([NAMED[1], items]).graph, "http://example.com/ontology/"
+    )
+    sql = (
+        f"WITH x AS (SELECT * EXCEPT {left_out} FROM order_items) "
+        f"SELECT i.*, SUM(o.total) FROM orders o JOIN x i {joined} GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "clickhouse").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
     ("sql", "fans_out"),
     [
-        # An inner NATURAL join folds two columns of one value: item_id holds.
+        # A NATURAL join folds no column orders lacks: item_id holds.
         (
             "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
             "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL",
@@ -3101,12 +3137,11 @@ def test_group_by_all_reads_except_as_the_database_does(
             "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL",
             True,
         ),
-        # An outer one may fold any column with what it fills in: none holds.
         (
             "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
             "SELECT *, SUM(o.total) FROM orders o NATURAL LEFT JOIN x i "
             "GROUP BY ALL",
-            True,
+            False,
         ),
     ],
 )
@@ -3115,6 +3150,46 @@ def test_group_by_all_over_a_natural_join(sql: str, fans_out: bool) -> None:
     validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
     findings = validator.validate(sql, "duckdb").fan_trap_findings
     assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
+        "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL",
+        "WITH x AS (SELECT * EXCLUDE (qty) FROM order_items) "
+        "SELECT *, SUM(o.total) FROM orders o NATURAL LEFT JOIN x i GROUP BY ALL",
+        "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN order_items i "
+        "GROUP BY ALL",
+        "SELECT *, SUM(o.total) FROM orders o "
+        "JOIN order_items i USING (order_id, item_id) GROUP BY ALL",
+    ],
+)
+@pytest.mark.parametrize("kind", ["FLOAT", "INTEGER"])
+def test_group_by_all_takes_a_folded_key_only_of_one_kind(sql: str, kind: str) -> None:
+    """orders.item_id FLOAT folds two item keys into one: 16777216 and
+    16777217 both equal 16777216.0, and the order's total is summed twice
+    (200 for 100, reproduced through MCP). Of one kind, the join pairs each
+    order with one item at most.
+    """
+    orders = _table(
+        "orders",
+        ["order_id", "total", "item_id"],
+        pk=["order_id"],
+        types={"item_id": kind},
+    )
+    items = _table(
+        "order_items",
+        ["item_id", "order_id", "qty"],
+        pk=["item_id"],
+        fks=[_named_fk("order_id", "orders")],
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([orders, items]).graph, "http://example.com/ontology/"
+    )
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is (kind == "FLOAT"), sql
 
 
 @pytest.mark.parametrize("read", _ORDERS_READ, ids=["table", "cte", "derived"])

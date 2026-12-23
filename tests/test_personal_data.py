@@ -902,6 +902,13 @@ def mixed_case() -> OBQCValidator:
             "duckdb",
             ["customers.email"],
         ),
+        # Across a union whose places are open, value is still there twice.
+        (
+            "SELECT value_1 FROM (SELECT COLUMNS('name|email') AS value FROM users "
+            "JOIN customers USING (id) UNION ALL SELECT 'n', 'e')",
+            "duckdb",
+            ["customers.email", "customers.name"],
+        ),
         # ClickHouse reads a string in EXCEPT as a pattern: b is email.
         (
             "SELECT b FROM (SELECT * EXCEPT ('^id$') FROM customers) t(a, b)",
