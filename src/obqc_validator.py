@@ -748,6 +748,16 @@ class TableSchema:
     # in case only, ClickHouse's Email and email, which *columns* keys as one.
     all_columns: list[ColumnSchema] = field(default_factory=list)
 
+    def case_twins(self) -> set[str]:
+        """Lower-cased names two of its columns have, but for case.
+
+        ClickHouse's ``Item_ID`` and ``item_id`` are two columns, and so are
+        two quoted names elsewhere; read by lower-cased name, as the rules
+        read columns, either may be taken for the other.
+        """
+        counts = Counter(column.name.lower() for column in self.all_columns)
+        return {name for name, count in counts.items() if count > 1}
+
     def star_width(self) -> int | None:
         """How many columns SELECT * returns, where their places are known.
 
@@ -1327,6 +1337,18 @@ class OBQCValidator:
                         schema.personal_columns[
                             (schema.tables[table_key].name, column_name)
                         ] = col_schema.personal_data
+
+        # A key over a name two columns share but for case proves nothing: the
+        # query's item_id may be the other column, of repeated values.
+        for table_schema in schema.tables.values():
+            twins = table_schema.case_twins()
+            if any(key.lower() in twins for key in table_schema.primary_keys):
+                logger.debug(
+                    "Table %s: key %s shares a name with another column",
+                    table_schema.name,
+                    table_schema.primary_keys,
+                )
+                table_schema.primary_keys = []
 
         # Extract relationships (owl:ObjectProperty with oba:foreignKeyColumn)
         for subject in self._graph.subjects(RDF.type, OWL.ObjectProperty):
@@ -3167,10 +3189,15 @@ class OBQCValidator:
                 return None
             name = node.name.lower()
             width = self._star_width(table)
+            # A name two columns share but for case fixes neither.
+            twins = table.case_twins()
             return Keyed(
                 tuple(k.lower() for k in table.primary_keys),
                 tuple(table.columns),
-                tuple(kind(name, c) for c in table.columns.values()),
+                tuple(
+                    "" if n in twins else kind(name, c)
+                    for n, c in table.columns.items()
+                ),
                 width,
                 (
                     None

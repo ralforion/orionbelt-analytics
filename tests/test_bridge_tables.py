@@ -3118,6 +3118,69 @@ def test_clickhouse_except_tells_names_apart_by_case(
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # ClickHouse leaves out Item_ID, the key; item_id repeats (25.8: 200
+        # for an order of 100).
+        "WITH x AS (SELECT Item_ID, item_id, order_id FROM order_items), "
+        "y AS (SELECT * EXCEPT (Item_ID) FROM x) "
+        "SELECT i.*, SUM(o.total) FROM orders o JOIN y i USING (order_id) "
+        "GROUP BY ALL",
+        "SELECT i.item_id, SUM(o.total) FROM orders o "
+        "JOIN order_items i USING (order_id) GROUP BY i.item_id",
+        "SELECT i.item_id, i.order_id, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id GROUP BY ALL",
+        # Read by lower-cased name, the key itself proves nothing either.
+        "SELECT i.Item_ID, SUM(o.total) FROM orders o "
+        "JOIN order_items i USING (order_id) GROUP BY i.Item_ID",
+    ],
+)
+def test_a_name_two_columns_share_but_for_case_proves_no_key(sql: str) -> None:
+    items = _table(
+        "order_items",
+        ["Item_ID", "order_id", "item_id"],
+        pk=["Item_ID"],
+        fks=[_named_fk("order_id", "orders")],
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology([NAMED[1], items]).graph, "http://example.com/ontology/"
+    )
+    assert validator.validate(sql, "clickhouse").fan_trap_findings, sql
+
+
+def test_a_column_of_a_relation_outside_a_fold_is_its_own_key() -> None:
+    """orders and users fold id; order_items keeps its own (DuckDB: two ids)."""
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology(
+            [
+                _table("users", ["id", "name"], pk=["id"]),
+                _table("orders", ["id", "total"], pk=["id"]),
+                _table(
+                    "lines",
+                    ["id", "order_id", "qty"],
+                    pk=["id"],
+                    fks=[
+                        {
+                            "column": "order_id",
+                            "referenced_table": "orders",
+                            "referenced_column": "id",
+                        }
+                    ],
+                ),
+            ]
+        ).graph,
+        "http://example.com/ontology/",
+    )
+    sql = (
+        "SELECT *, SUM(o.total) FROM orders o JOIN users u USING (id) "
+        "JOIN lines i ON o.id = i.order_id GROUP BY ALL"
+    )
+    assert validator.validate(sql, "duckdb").fan_trap_findings == []
+
+
+@pytest.mark.parametrize(
     ("sql", "fans_out"),
     [
         # A NATURAL join folds no column orders lacks: item_id holds.

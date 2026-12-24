@@ -451,7 +451,13 @@ class _Lineage:
         if star is not None:
             sources = self._named(scope, table) if table else _selected(scope)
             merged = not table and self._merges_columns(scope)
-            outputs = self._star(star, sources, scope, open_places=merged or pattern)
+            outputs = self._star(
+                star,
+                sources,
+                scope,
+                open_places=merged or pattern,
+                once=self._once(scope) if not table else frozenset(),
+            )
             applied = self._applied(projection)
             if not applied:
                 return outputs
@@ -493,6 +499,8 @@ class _Lineage:
                 and not self._merges_columns(scope)
             )
             picks = [(m, pick) for m, (found, _, _) in read for pick in found]
+            if any(matched_table(m) == "" for m in matchers):
+                picks = self._folded_once(picks, self._once(scope))
             names: list[str] = []
             made: list[frozenset[Column]] = []
             others: list[_Item] = []
@@ -605,7 +613,9 @@ class _Lineage:
         sources: list[tuple[exp.Expr, _Source]],
         scope: Scope,
         open_places: bool,
+        once: frozenset[str] = frozenset(),
     ) -> _Outputs:
+        """The outputs *star* makes of *sources*, a column in *once* only once."""
         excluded: set[str] = set()
         patterns: list[re.Pattern[str]] = []
         for column in star.args.get("except_") or []:
@@ -641,12 +651,20 @@ class _Lineage:
         items: list[_Item] = []
         others: list[_Item] = []
         seen = set()
+        # A column a USING or NATURAL join folds: where it is, of both values.
+        first: dict[str, int] = {}
         for node, part in parts:
             for name, found in part.items:
                 if name in excluded or any(p.search(name) for p in patterns):
                     continue
                 seen.add(name)
                 value = replaced.get(name, found)
+                if name in once and name in first:
+                    at = first[name]
+                    items[at] = (items[at][0], items[at][1] | value)
+                    continue
+                if name in once:
+                    first[name] = len(items)
                 named, also = self._as_joined(
                     renamed.get(name, name), joined.get(id(node))
                 )
@@ -664,6 +682,54 @@ class _Lineage:
                 items.append((name, found))
                 ordered = False
         return _Outputs(tuple(items), ordered, tuple(others))
+
+    def _once(self, scope: Scope) -> frozenset[str]:
+        """The columns a USING or NATURAL join of *scope* folds into one.
+
+        ``*`` and ``COLUMNS(...)`` return each once -- DuckDB reads
+        ``SELECT COLUMNS('^id$') AS value, email AS value_1 ... USING (id)``
+        as ``value`` and ``value_1``, the email. NATURAL folds each name the
+        joined relation shares with those before it.
+        """
+        node = scope.expression
+        if not isinstance(node, exp.Select):
+            return frozenset()
+        held = {
+            id(relation): set(self._source(relation, source).names())
+            for relation, source in scope.selected_sources.values()
+        }
+        from_ = node.args.get("from_") or node.args.get("from")
+        before = set(held.get(id(from_.this), ())) if from_ is not None else set()
+        once: set[str] = set()
+        for join in node.args.get("joins") or []:
+            theirs = held.get(id(join.this), set())
+            if join.args.get("using"):
+                once |= {self._fold(column.name) for column in join.args["using"]}
+            elif (join.args.get("method") or "").upper() == "NATURAL":
+                once |= theirs & before
+            before |= theirs
+        return frozenset(once)
+
+    @staticmethod
+    def _folded_once(
+        picks: list[tuple[exp.Expr, _Picked]], once: frozenset[str]
+    ) -> list[tuple[exp.Expr, _Picked]]:
+        """*picks* with each column in *once* once, holding what each did."""
+        kept: list[tuple[exp.Expr, _Picked]] = []
+        first: dict[str, int] = {}
+        for matcher, (node, name, groups, found) in picks:
+            if name in once and name in first:
+                at = first[name]
+                held_by, (kept_node, kept_name, kept_groups, kept_found) = kept[at]
+                kept[at] = (
+                    held_by,
+                    (kept_node, kept_name, kept_groups, kept_found | found),
+                )
+                continue
+            if name in once:
+                first[name] = len(kept)
+            kept.append((matcher, (node, name, groups, found)))
+        return kept
 
     @staticmethod
     def _merges_columns(scope: Scope) -> bool:

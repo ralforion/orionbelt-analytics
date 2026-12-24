@@ -742,10 +742,11 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
             for alias in aliases:
                 returned = tables[alias][1].star if alias in tables else None
                 for c in returned or ():
-                    if not plain or c not in (merged or {}):
+                    members, readers = (merged or {}).get(c, (frozenset(), ()))
+                    if not plain or alias not in members:
+                        # Not folded, or folded of others: its own column.
                         keys.append([(alias, c)])
                         continue
-                    members, readers = (merged or {})[c]
                     if alias != min(members) or len(readers) != 1:
                         continue
                     kinds = {

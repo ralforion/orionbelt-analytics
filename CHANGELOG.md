@@ -119,14 +119,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those no other relation may have. A column a `USING` or `NATURAL` join
   folds, which `*` returns once, is a key only where the tables folded
   into it hold one kind of value: a float and an integer compare equal
-  across two keys. And a left-out column no longer comes back from a star in the
+  across two keys -- a relation outside the fold keeps its own column of
+  that name. A name two columns of one table share but for case
+  (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
+  over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's
   `COLUMNS(...)` matching it, is still warned; `c.COLUMNS(...)` is now
   read as matching `c`'s columns, a `COLUMNS(...)` inside a function as
   ClickHouse reads it (the function's arguments, under the output's
   alias) or DuckDB does (the output repeated for each column, under a
   name its alias's `\0` or `\1` makes, which `RENAME` may rename, two of
-  one name read apart as `x` and `x_1`), its
+  one name read apart as `x` and `x_1`, a column a `USING` or `NATURAL`
+  join folds once, as `*` returns it), its
   pattern matched as RE2 matches it -- case and all, each output holding
   its own column -- where Python reads it alike and the catalog spells
   the table's columns (elsewhere any column may match), and `* APPLY(f)`

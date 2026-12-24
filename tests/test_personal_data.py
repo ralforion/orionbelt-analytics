@@ -909,6 +909,31 @@ def mixed_case() -> OBQCValidator:
             "duckdb",
             ["customers.email", "customers.name"],
         ),
+        # A folded column comes once: value_1 and id_1 are the email.
+        (
+            "SELECT value_1 FROM (SELECT COLUMNS('^id$') AS value, email AS value_1 "
+            "FROM users JOIN customers USING (id))",
+            "duckdb",
+            ["customers.email"],
+        ),
+        (
+            "SELECT value FROM (SELECT COLUMNS('^id$') AS value, email AS value_1 "
+            "FROM users JOIN customers USING (id))",
+            "duckdb",
+            [],
+        ),
+        (
+            "SELECT id_1 FROM (SELECT *, email AS id_1 FROM users "
+            "JOIN customers USING (id))",
+            "duckdb",
+            ["customers.email"],
+        ),
+        (
+            "SELECT id_1 FROM (SELECT *, email AS id_1 FROM users "
+            "NATURAL JOIN customers)",
+            "duckdb",
+            ["customers.email"],
+        ),
         # ClickHouse reads a string in EXCEPT as a pattern: b is email.
         (
             "SELECT b FROM (SELECT * EXCEPT ('^id$') FROM customers) t(a, b)",
