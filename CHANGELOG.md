@@ -121,7 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into it hold one kind of value: a float and an integer compare equal
   across two keys -- a relation outside the fold keeps its own column of
   that name, and where which relations a join folds is not known (another
-  relation of the name stands beside an earlier fold), none is a key. A name two columns of one table share but for case
+  relation of the name stands beside an earlier fold), none is a key. A
+  star with `EXCLUDE`, `REPLACE` or `RENAME` in the query's own output
+  groups by what it surely returns. A CTE made by `COLUMNS('...')`, or one
+  that returns a name twice (DuckDB reads the second as `order_id_1`), was
+  never written into its reader, and an order's total summed across its
+  lines passed: it is now read like any other, a test running such queries
+  on DuckDB itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's

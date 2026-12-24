@@ -3210,6 +3210,34 @@ def test_a_fold_of_unknown_members_proves_no_key(
     assert bool(findings) is fans_out, sql
 
 
+@pytest.mark.parametrize(
+    ("outputs", "fans_out"),
+    [
+        # What the star surely returns, less what it leaves out or replaces.
+        ("i.* EXCLUDE (qty)", False),
+        ("i.* REPLACE (qty + 1 AS qty)", False),
+        ("i.* RENAME (item_id AS k)", False),
+        ("i.* EXCLUDE (item_id)", True),
+        ("i.* REPLACE (0 AS item_id)", True),
+        ("* EXCLUDE (qty)", False),
+        ("* EXCLUDE (item_id)", True),
+    ],
+)
+@pytest.mark.parametrize("read", ["order_items", "x"], ids=["table", "cte"])
+def test_group_by_all_over_a_modified_star_of_its_own(
+    outputs: str, fans_out: bool, read: str
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    with_ = "WITH x AS (SELECT * FROM order_items) " if read == "x" else ""
+    sql = (
+        f"{with_}SELECT {outputs}, SUM(o.total) FROM orders o "
+        f"JOIN {read} i USING (order_id) GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
 def test_a_column_of_a_relation_outside_a_fold_is_its_own_key() -> None:
     """orders and users fold id; order_items keeps its own (DuckDB: two ids)."""
     validator = OBQCValidator()

@@ -67,6 +67,8 @@ from .group_grain import (
     expands,
     grouping_position,
     holds_star,
+    matched_table,
+    matcher_pattern,
     only_tests,
     unplace,
 )
@@ -260,20 +262,41 @@ def _qualified(
         # The last attempt may have the copy itself: one copy each.
         tree = spread if number == len(attempts) else spread.copy()
         try:
+            _write_columns(
+                tree,
+                _star_known(attempt, visible),
+                _star_columns(attempt, visible),
+                _star_columns(attempt, None),
+                dialect,
+            )
             _unplace_positions(
                 tree,
                 _star_known(attempt, visible),
                 dialect,
                 _star_columns(attempt, visible),
             )
+            sqlglot_schema = (
+                _sqlglot_schema(attempt, visible, dialect) if attempt else None
+            )
             qualified: exp.Expr = qualify(
                 tree,
                 dialect=dialect,
-                schema=_sqlglot_schema(attempt, visible, dialect) if attempt else None,
+                schema=sqlglot_schema,
                 validate_qualify_columns=False,
                 quote_identifiers=False,
                 identify=False,
             )
+            if dialect == "duckdb" and _name_repeats_apart(qualified):
+                # The stars reading a relation that had a name twice are
+                # written out now that each name is once.
+                qualified = qualify(
+                    qualified,
+                    dialect=dialect,
+                    schema=sqlglot_schema,
+                    validate_qualify_columns=False,
+                    quote_identifiers=False,
+                    identify=False,
+                )
             _write_star_keys(qualified)
             return qualified
         except _FAILURES as error:
@@ -427,6 +450,147 @@ def _star_columns(
         return found[0] if len(found) == 1 else None
 
     return star_columns
+
+
+def _name_repeats_apart(tree: exp.Expr) -> bool:
+    """Name each output a CTE or derived table repeats as DuckDB reads it.
+
+    ``SELECT order_id, qty, order_id`` is read as ``order_id``, ``qty`` and
+    ``order_id_1`` -- a third as ``order_id_2``, one already called
+    ``order_id_1`` as ``order_id_1_1`` -- and ``i.order_id`` is the first.
+    sqlglot finds the name twice and writes no star reading it out: such a
+    relation was never written into its reader, and a total summed across
+    it passed. Of a union, the first branch names the outputs.
+
+    Returns:
+        Whether any output was renamed.
+    """
+    bodies = [cte.this for cte in tree.find_all(exp.CTE)] + [
+        subquery.this
+        for subquery in tree.find_all(exp.Subquery)
+        if isinstance(subquery.parent, (exp.From, exp.Join))
+    ]
+    renamed = False
+    for body in bodies:
+        while isinstance(body, (exp.SetOperation, exp.Subquery)):
+            body = body.left if isinstance(body, exp.SetOperation) else body.this
+        if not isinstance(body, exp.Select):
+            continue
+        used: set[str] = set()
+        outputs: list[exp.Expr] = []
+        changed = False
+        for projection in body.expressions:
+            name = projection.alias_or_name
+            unique, suffix = name, 0
+            while unique.lower() in used and name:
+                suffix += 1
+                unique = f"{name}_{suffix}"
+            used.add(unique.lower())
+            if unique != name:
+                node = (
+                    projection.this if isinstance(projection, exp.Alias) else projection
+                )
+                projection = exp.alias_(node.copy(), unique)
+                changed = True
+            outputs.append(projection)
+        if changed:
+            body.set("expressions", outputs)
+            renamed = True
+    return renamed
+
+
+def _write_columns(
+    tree: exp.Expr,
+    star_known: Callable[[exp.Table], bool | None],
+    star_columns: Callable[[exp.Table], tuple[str, ...] | None],
+    all_columns: Callable[[exp.Table], tuple[str, ...] | None],
+    dialect: str = "",
+) -> None:
+    """Each ``COLUMNS('...')`` output written out as the columns it returns.
+
+    sqlglot reads ``SELECT COLUMNS('order_id|qty') FROM order_items`` as one
+    output, ``_col_0``, which no reader can follow to a column: a CTE so made
+    was never written into the query reading it, and an order's total summed
+    across its lines passed. Written out -- ``order_items.order_id,
+    order_items.qty`` -- it is a CTE like any other. Only an output that is
+    the matcher itself, unaliased (an alias is a template in DuckDB), with a
+    pattern Python reads as RE2 does (:func:`~src.group_grain.as_re2`), over
+    relations whose columns are all known (:meth:`_StarJudge._surely`) --
+    in ClickHouse, which matches a column ``*`` leaves out too, tables with
+    none -- and joined by no ``USING``, ``NATURAL``, ``SEMI`` or ``ANTI``.
+    """
+    ctes: dict[str, list[exp.Expr]] = {}
+    for cte in tree.find_all(exp.CTE):
+        ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
+    # Inner queries first: an outer one may read what they write out.
+    for select in reversed(list(tree.find_all(exp.Select))):
+        joins = list(select.args.get("joins") or [])
+        if any(
+            join.args.get("using")
+            or join.args.get("method")
+            or (join.kind or "").upper() in ("SEMI", "ANTI")
+            for join in joins
+        ):
+            continue
+        from_ = _arg(select, "from")
+        relations = ([from_.this] if from_ is not None else []) + [
+            join.this for join in joins
+        ]
+        judge = _StarJudge(
+            ctes, star_known, places=False, dialect=dialect, star_columns=star_columns
+        )
+        written: list[exp.Expr] = []
+        changed = False
+        for projection in select.expressions:
+            columns = _columns_of(projection, relations, judge, all_columns, dialect)
+            if columns is None:
+                written.append(projection)
+            else:
+                written += columns
+                changed = True
+        if changed:
+            select.set("expressions", written)
+
+
+def _columns_of(
+    projection: exp.Expr,
+    relations: list[exp.Expr],
+    judge: _StarJudge,
+    all_columns: Callable[[exp.Table], tuple[str, ...] | None],
+    dialect: str,
+) -> list[exp.Expr] | None:
+    """The columns ``COLUMNS('...')`` *projection* returns (:func:`_write_columns`)."""
+    table = matched_table(projection)
+    if table is None or projection.args.get("unpack"):
+        return None
+    pattern = matcher_pattern(projection)
+    if pattern is None:
+        return None
+    if table:
+        relations = [
+            r for r in relations if (r.alias_or_name or "").lower() == table.lower()
+        ]
+        if len(relations) != 1:
+            return None
+    columns: list[exp.Expr] = []
+    for relation in relations:
+        alias = relation.args.get("alias")
+        name = alias.this if isinstance(alias, exp.TableAlias) else relation.this
+        if not isinstance(name, exp.Identifier):
+            return None
+        names, complete = judge._surely(relation)
+        if not complete:
+            return None
+        if dialect == "clickhouse" and isinstance(relation, exp.Table):
+            every = all_columns(relation)
+            if every is not None and len(every) != len(names):
+                return None
+        columns += [
+            exp.Column(this=column.copy(), table=name.copy())
+            for column in names
+            if pattern.search(column.name)
+        ]
+    return columns or None
 
 
 def _unplace_positions(
@@ -643,12 +807,15 @@ class _StarJudge:
         return not self._places and not holds_star(projection)
 
     def named(self, projection: exp.Expr, select: exp.Select) -> list[exp.Expr]:
-        """Grouping keys for *projection*, a plain star of *select* not known.
+        """Grouping keys for *projection*, a star of *select* not known.
 
         The columns it surely returns: all of each relation whose star is
         known (a :data:`_STAR_KEYS` key, written out once sqlglot has), and
         of each other those :meth:`_surely` finds -- ``item_id`` of ``SELECT
-        item_id, * EXCLUDE (item_id) ...``. Not one a ``USING`` join folds
+        item_id, * EXCLUDE (item_id) ...``. Of a star with ``EXCLUDE`` or
+        ``EXCEPT``, ``REPLACE`` or ``RENAME``, those less what it leaves out
+        or replaces (a renamed column groups as itself); of a pattern
+        (``ILIKE``) or ``APPLY``, none. Not one a ``USING`` join folds
         into another, nor one of a relation a ``SEMI`` or ``ANTI`` join tests
         for, which DuckDB's ``*`` leaves out. A ``NATURAL`` join folds each
         name two relations have, and an equality across types (an integer
@@ -670,14 +837,23 @@ class _StarJudge:
             for join in joins
             for column in join.args.get("using") or []
         }
-        if isinstance(projection, exp.Star) and not any(projection.args.values()):
+        star = projection.this if isinstance(projection, exp.Column) else projection
+        if not isinstance(star, exp.Star) or {
+            key for key, value in star.args.items() if value
+        } - {"except_", "replace", "rename"}:
+            return []
+        left_out = self._left_out(star)
+        if left_out is None:
+            return []
+        replaced = {
+            alias.alias.lower()
+            for alias in star.args.get("replace") or []
+            if isinstance(alias, exp.Alias)
+        }
+        modified = any(star.args.values())
+        if isinstance(projection, exp.Star):
             pass
-        elif (
-            isinstance(projection, exp.Column)
-            and isinstance(projection.this, exp.Star)
-            and not any(projection.this.args.values())
-            and projection.table
-        ):
+        elif isinstance(projection, exp.Column) and projection.table:
             relations = [
                 r
                 for r in relations
@@ -702,16 +878,16 @@ class _StarJudge:
                 left = folded | {
                     name.name.lower() for _, theirs, _ in others for name in theirs
                 }
-            elif self._relation(relation):
-                star = exp.Column(this=exp.Star(), table=table.copy())
-                keys.append(exp.Anonymous(this=_STAR_KEYS, expressions=[star]))
+            elif not modified and self._relation(relation):
+                every = exp.Column(this=exp.Star(), table=table.copy())
+                keys.append(exp.Anonymous(this=_STAR_KEYS, expressions=[every]))
                 continue
             else:
                 left = folded
             keys += [
                 exp.Column(this=name.copy(), table=table.copy())
                 for name in names
-                if name.name.lower() not in left
+                if name.name.lower() not in left | replaced and not left_out(name.name)
             ]
         return keys
 

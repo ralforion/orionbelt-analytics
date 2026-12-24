@@ -6736,7 +6736,9 @@ class OBQCValidator:
                 schema.setdefault(db, {})[table.name] = {
                     column.name: "text" for column in ordered
                 }
-                if table.star_width() is not None:
+                # Two columns of a name but for case are one here: what *
+                # returns is not known by name.
+                if table.star_width() is not None and not table.case_twins():
                     visible.setdefault(db, {})[table.name] = [
                         column.name for column in ordered if column.ordinal is not None
                     ]

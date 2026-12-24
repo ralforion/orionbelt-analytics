@@ -32,7 +32,13 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from .group_grain import as_re2, matched_table, only_tests, spreading_columns
+from .group_grain import (
+    as_re2,
+    matched_table,
+    matcher_pattern,
+    only_tests,
+    spreading_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,20 +166,6 @@ def _template_names(alias: str, picks: Iterable[_Pick]) -> list[str]:
 #: The longest column name a ``COLUMNS(...)`` pattern is tried on here: Python's
 #: re backtracks (:func:`~src.group_grain.as_re2`).
 _LONGEST_NAME = 64
-
-
-def _matcher_pattern(matcher: exp.Expr) -> re.Pattern[str] | None:
-    """The pattern of ``COLUMNS('...')`` *matcher*, where :func:`as_re2` reads it."""
-    call = matcher.expression if isinstance(matcher, exp.Dot) else matcher
-    if isinstance(call, exp.Columns):
-        argument = call.this
-    elif isinstance(call, exp.Anonymous) and len(call.expressions) == 1:
-        argument = call.expressions[0]
-    else:
-        return None
-    if not (isinstance(argument, exp.Literal) and argument.is_string):
-        return None
-    return as_re2(argument.name)
 
 
 #: What answers about values, returning none of them: a count, a comparison,
@@ -909,7 +901,7 @@ class _Lineage:
         catalog knows the table's and none matched is one ``*`` leaves out;
         elsewhere any column may be one, and what it captured is not known.
         """
-        pattern = _matcher_pattern(matcher)
+        pattern = matcher_pattern(matcher)
         picks: list[_Picked] = []
         ordered = True
         for node, source in self._matched(scope, matched_table(matcher) or ""):

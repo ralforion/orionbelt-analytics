@@ -702,8 +702,8 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
     of s's that it returns (:attr:`Keyed.star`), ``*`` every table's. Where
     which those are is not known, it stands for none: every column would
     take in a key that ClickHouse computes and ``*`` leaves out. Expressions
-    are left out -- they fix no column -- and so are stars with EXCLUDE,
-    REPLACE or RENAME, which may drop or change a key.
+    are left out -- they fix no column -- and a star with EXCLUDE, REPLACE
+    or RENAME stands for the rest (:func:`_left_out`).
 
     ``*`` returns a column a USING or NATURAL join folds once, of the value
     the database reads it from: each table's column folded in where all
@@ -723,7 +723,8 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
         node = _unwrapped(projection.this if own is not None else projection)
         star = node.this if isinstance(node, exp.Column) else node
         if isinstance(star, exp.Star):
-            if any(star.args.values()):
+            left_out = _left_out(star, dialect)
+            if left_out is None:
                 continue
             plain = not isinstance(node, exp.Column)
             if plain and merged is None:
@@ -745,7 +746,7 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
             for alias in aliases:
                 returned = tables[alias][1].star if alias in tables else None
                 for c in returned or ():
-                    if plain and (alias, c) in unsure:
+                    if c in left_out or (plain and (alias, c) in unsure):
                         continue
                     members, readers = (merged or {}).get(c, (frozenset(), ()))
                     if not plain or alias not in members:
@@ -762,6 +763,34 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
     return keys
+
+
+def _left_out(star: exp.Star, dialect: str = "") -> set[str] | None:
+    """The columns *star* does not group by itself: left out or replaced.
+
+    A star with ``EXCLUDE`` or ``EXCEPT``, ``REPLACE`` or ``RENAME`` still
+    returns the rest (a renamed column as itself), compared without case --
+    leaving out more where ClickHouse tells two names apart by it. None of a
+    pattern -- ``ILIKE``, or a string in ClickHouse's ``EXCEPT``, which
+    names no column -- whose columns are not known here.
+    """
+    if {key for key, value in star.args.items() if value} - {
+        "except_",
+        "replace",
+        "rename",
+    }:
+        return None
+    left: set[str] = set()
+    for entry in star.args.get("except_") or []:
+        if isinstance(entry, exp.Literal) and entry.is_string and dialect != "duckdb":
+            return None
+        left.add(entry.name.lower())
+    left |= {
+        alias.alias.lower()
+        for alias in star.args.get("replace") or []
+        if isinstance(alias, exp.Alias)
+    }
+    return left
 
 
 def _unsure(
@@ -1246,6 +1275,20 @@ def as_re2(pattern: str) -> re.Pattern[str] | None:
             return re.compile(pattern, re.ASCII)
     except (re.error, Warning):
         return None
+
+
+def matcher_pattern(matcher: exp.Expr) -> re.Pattern[str] | None:
+    """The pattern of ``COLUMNS('...')`` *matcher*, where :func:`as_re2` reads it."""
+    call = matcher.expression if isinstance(matcher, exp.Dot) else matcher
+    if isinstance(call, exp.Columns):
+        argument = call.this
+    elif isinstance(call, exp.Anonymous) and len(call.expressions) == 1:
+        argument = call.expressions[0]
+    else:
+        return None
+    if not (isinstance(argument, exp.Literal) and argument.is_string):
+        return None
+    return as_re2(argument.name)
 
 
 def matched_table(expr: exp.Expr) -> str | None:
