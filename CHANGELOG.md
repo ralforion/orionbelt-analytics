@@ -120,7 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folds, which `*` returns once, is a key only where the tables folded
   into it hold one kind of value: a float and an integer compare equal
   across two keys -- a relation outside the fold keeps its own column of
-  that name. A name two columns of one table share but for case
+  that name, and where which relations a join folds is not known (another
+  relation of the name stands beside an earlier fold), none is a key. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's
@@ -130,7 +131,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alias) or DuckDB does (the output repeated for each column, under a
   name its alias's `\0` or `\1` makes, which `RENAME` may rename, two of
   one name read apart as `x` and `x_1`, a column a `USING` or `NATURAL`
-  join folds once, as `*` returns it), its
+  join folds once, as `*` returns it, and another relation's of the name
+  apart), its
   pattern matched as RE2 matches it -- case and all, each output holding
   its own column -- where Python reads it alike and the catalog spells
   the table's columns (elsewhere any column may match), and `* APPLY(f)`

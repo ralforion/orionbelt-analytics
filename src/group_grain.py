@@ -717,6 +717,7 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
     tables = names.tables
     keys: list[list[Ref | None]] = []
     merged: Merged | None = None
+    unsure: set[Ref] = set()
     for projection in names.select.selects:
         own = projection if isinstance(projection, exp.Alias) else None
         node = _unwrapped(projection.this if own is not None else projection)
@@ -726,7 +727,7 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
                 continue
             plain = not isinstance(node, exp.Column)
             if plain and merged is None:
-                merged = folded(
+                shares = folded(
                     names.select,
                     lambda relation: (
                         tables[(relation.alias or relation.name).lower()][1].columns
@@ -735,13 +736,17 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
                         else None
                     ),
                     dialect,
-                ).read_at()
+                )
+                merged = shares.read_at()
+                unsure = _unsure(names.select, tables, shares, dialect)
             aliases = (
                 [node.table.lower()] if isinstance(node, exp.Column) else list(tables)
             )
             for alias in aliases:
                 returned = tables[alias][1].star if alias in tables else None
                 for c in returned or ():
+                    if plain and (alias, c) in unsure:
+                        continue
                     members, readers = (merged or {}).get(c, (frozenset(), ()))
                     if not plain or alias not in members:
                         # Not folded, or folded of others: its own column.
@@ -757,6 +762,51 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
     return keys
+
+
+def _unsure(
+    select: exp.Select,
+    tables: dict[str, tuple[str, Keyed]],
+    shares: Folds,
+    dialect: str = "",
+) -> set[Ref]:
+    """The columns a USING or NATURAL join names whose fold is not known.
+
+    Where :func:`folded` finds no one relation before the join a name is
+    read from -- two have it, not folded into one, as in ``o JOIN u USING
+    (id) JOIN x ON ... JOIN i USING (order_id, id)``, which DuckDB folds into
+    the earlier ``id`` and other databases may refuse or read otherwise --
+    each relation's column of that name, the joined one's too, may be the
+    one ``*`` returns folded: none is a key.
+    """
+    from_ = select.args.get("from_") or select.args.get("from")
+    before = [(from_.this.alias_or_name or "").lower()] if from_ is not None else []
+    unsure: set[Ref] = set()
+
+    def holds(alias: str, name: str) -> bool:
+        return alias in tables and name in tables[alias][1].columns
+
+    for index, join in enumerate(select.args.get("joins") or []):
+        joined = (join.this.alias_or_name or "").lower()
+        if join.args.get("using"):
+            listed = {
+                item.name.lower()
+                for item in join.args["using"]
+                if isinstance(item, (exp.Identifier, exp.Column)) and item.name
+            }
+        elif (join.args.get("method") or "").upper() == "NATURAL":
+            listed = {
+                c
+                for c in (tables[joined][1].columns if joined in tables else ())
+                if any(holds(alias, c) for alias in before)
+            }
+        else:
+            listed = set()
+        for name in listed - set(shares.compared.get(index, {})):
+            unsure |= {(a, name) for a in [*before, joined] if holds(a, name)}
+        if not only_tests(join, dialect):
+            before.append(joined)
+    return unsure
 
 
 def _windowed(names: _Names) -> set[str] | None:

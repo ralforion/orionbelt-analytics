@@ -3149,6 +3149,67 @@ def test_a_name_two_columns_share_but_for_case_proves_no_key(sql: str) -> None:
     assert validator.validate(sql, "clickhouse").fan_trap_findings, sql
 
 
+@pytest.mark.parametrize(
+    ("joins", "kind", "fans_out"),
+    [
+        # extra's id beside the id orders and users fold: DuckDB folds the
+        # items' id into theirs, a float -- 200 for an order of 100 -- and
+        # other databases may refuse it: no id is a key.
+        (
+            "JOIN users u USING (id) JOIN extra x ON o.extra_id = x.id "
+            "JOIN order_items i USING (order_id, id)",
+            "FLOAT",
+            True,
+        ),
+        (
+            "JOIN users u USING (id) JOIN extra x ON o.extra_id = x.id "
+            "JOIN order_items i USING (order_id, id)",
+            "INTEGER",
+            True,
+        ),
+        # Without it the fold is known: of one kind, a key.
+        (
+            "JOIN users u USING (id) JOIN order_items i USING (order_id, id)",
+            "FLOAT",
+            True,
+        ),
+        (
+            "JOIN users u USING (id) JOIN order_items i USING (order_id, id)",
+            "INTEGER",
+            False,
+        ),
+    ],
+)
+def test_a_fold_of_unknown_members_proves_no_key(
+    joins: str, kind: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology(
+            [
+                _table(
+                    "orders",
+                    ["order_id", "id", "extra_id", "total"],
+                    pk=["order_id"],
+                    types={"id": kind},
+                ),
+                _table("users", ["id", "name"], pk=["id"], types={"id": kind}),
+                _table("extra", ["id", "note"], pk=["id"]),
+                _table(
+                    "order_items",
+                    ["id", "order_id", "qty"],
+                    pk=["id"],
+                    fks=[_named_fk("order_id", "orders")],
+                ),
+            ]
+        ).graph,
+        "http://example.com/ontology/",
+    )
+    sql = f"SELECT *, SUM(o.total) FROM orders o {joins} GROUP BY ALL"
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
 def test_a_column_of_a_relation_outside_a_fold_is_its_own_key() -> None:
     """orders and users fold id; order_items keeps its own (DuckDB: two ids)."""
     validator = OBQCValidator()

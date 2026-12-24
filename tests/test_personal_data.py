@@ -934,6 +934,26 @@ def mixed_case() -> OBQCValidator:
             "duckdb",
             ["customers.email"],
         ),
+        # A third relation's email is its own: email_1 (DuckDB).
+        (
+            "SELECT email_1 FROM (SELECT * FROM customers c JOIN customers d "
+            "USING (email) JOIN customers e ON e.id = c.id)",
+            "duckdb",
+            ["customers.email"],
+        ),
+        (
+            "SELECT email_1 FROM (SELECT COLUMNS('email') FROM customers c "
+            "JOIN customers d USING (email) JOIN customers e ON e.id = c.id)",
+            "duckdb",
+            ["customers.email"],
+        ),
+        # A derived table folds as a table does.
+        (
+            "SELECT value_1 FROM (SELECT COLUMNS('^id$') AS value, email AS value_1 "
+            "FROM (SELECT id FROM users) u NATURAL JOIN customers c)",
+            "duckdb",
+            ["customers.email"],
+        ),
         # ClickHouse reads a string in EXCEPT as a pattern: b is email.
         (
             "SELECT b FROM (SELECT * EXCEPT ('^id$') FROM customers) t(a, b)",
