@@ -286,7 +286,9 @@ def _qualified(
                 quote_identifiers=False,
                 identify=False,
             )
-            if dialect == "duckdb" and _name_repeats_apart(qualified):
+            if dialect in ("duckdb", "clickhouse") and _name_repeats_apart(
+                qualified, dialect
+            ):
                 # The stars reading a relation that had a name twice are
                 # written out now that each name is once.
                 qualified = qualify(
@@ -452,15 +454,19 @@ def _star_columns(
     return star_columns
 
 
-def _name_repeats_apart(tree: exp.Expr) -> bool:
-    """Name each output a CTE or derived table repeats as DuckDB reads it.
+def _name_repeats_apart(tree: exp.Expr, dialect: str = "duckdb") -> bool:
+    """Name each output a CTE or derived table repeats apart, as DuckDB does.
 
     ``SELECT order_id, qty, order_id`` is read as ``order_id``, ``qty`` and
     ``order_id_1`` -- a third as ``order_id_2``, one already called
     ``order_id_1`` as ``order_id_1_1`` -- and ``i.order_id`` is the first.
     sqlglot finds the name twice and writes no star reading it out: such a
     relation was never written into its reader, and a total summed across
-    it passed. Of a union, the first branch names the outputs.
+    it passed. Of a union, the first branch names the outputs. ClickHouse
+    returns both under the name, and where one is an alias of something
+    else (``item_id, qty AS item_id``) reads the column as the alias: both
+    are ``qty``, which sqlglot does not see -- so the column is written as
+    the alias's value first (:func:`_read_as_aliases`).
 
     Returns:
         Whether any output was renamed.
@@ -476,16 +482,20 @@ def _name_repeats_apart(tree: exp.Expr) -> bool:
             body = body.left if isinstance(body, exp.SetOperation) else body.this
         if not isinstance(body, exp.Select):
             continue
+        if dialect == "clickhouse" and not _read_as_aliases(body):
+            continue
+        # ClickHouse tells Item_ID from item_id; DuckDB does not.
+        fold = _exact if dialect == "clickhouse" else str.lower
         used: set[str] = set()
         outputs: list[exp.Expr] = []
         changed = False
         for projection in body.expressions:
             name = projection.alias_or_name
             unique, suffix = name, 0
-            while unique.lower() in used and name:
+            while fold(unique) in used and name:
                 suffix += 1
                 unique = f"{name}_{suffix}"
-            used.add(unique.lower())
+            used.add(fold(unique))
             if unique != name:
                 node = (
                     projection.this if isinstance(projection, exp.Alias) else projection
@@ -497,6 +507,40 @@ def _name_repeats_apart(tree: exp.Expr) -> bool:
             body.set("expressions", outputs)
             renamed = True
     return renamed
+
+
+def _exact(name: str) -> str:
+    return name
+
+
+def _read_as_aliases(select: exp.Select) -> bool:
+    """Each output of *select* a ClickHouse alias of its name stands for.
+
+    ClickHouse reads a name as an alias of the same SELECT before a column
+    of it, case and all: ``SELECT item_id, qty AS item_id`` returns ``qty``
+    twice, ``SELECT item_id, qty AS Item_ID`` each its own. Such a
+    column output becomes the alias's value. False -- *select* as it was --
+    where two outputs of a name are aliases of two other values.
+    """
+    plain: dict[str, list[exp.Expr]] = {}
+    other: dict[str, list[exp.Expr]] = {}
+    for projection in select.expressions:
+        name = projection.alias_or_name
+        node = projection.this if isinstance(projection, exp.Alias) else projection
+        own = isinstance(node, exp.Column) and node.name == name
+        (plain if own else other).setdefault(name, []).append(projection)
+    for name, aliases in other.items():
+        if not plain.get(name):
+            continue
+        if len(aliases) > 1:
+            return False
+        value = aliases[0].this if isinstance(aliases[0], exp.Alias) else aliases[0]
+        for projection in plain[name]:
+            if isinstance(projection, exp.Alias):
+                projection.this.replace(value.copy())
+            else:
+                projection.replace(exp.alias_(value.copy(), projection.alias_or_name))
+    return True
 
 
 def _write_columns(

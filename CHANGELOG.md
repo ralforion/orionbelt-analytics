@@ -124,8 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   relation of the name stands beside an earlier fold), none is a key. A
   star with `EXCLUDE`, `REPLACE` or `RENAME` in the query's own output
   groups by what it surely returns. A CTE made by `COLUMNS('...')`, or one
-  that returns a name twice (DuckDB reads the second as `order_id_1`), was
-  never written into its reader, and an order's total summed across its
+  that returns a name twice (DuckDB reads the second as `order_id_1`;
+  ClickHouse returns both, and reads `item_id` beside `qty AS item_id` as
+  `qty`), was never written into its reader, and an order's total summed across its
   lines passed: it is now read like any other, a test running such queries
   on DuckDB itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key

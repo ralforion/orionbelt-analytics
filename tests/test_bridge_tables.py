@@ -3238,6 +3238,32 @@ def test_group_by_all_over_a_modified_star_of_its_own(
     assert bool(findings) is fans_out, sql
 
 
+@pytest.mark.parametrize(
+    ("body", "fans_out"),
+    [
+        # A name returned twice: both read (ClickHouse 25.8 returns both).
+        ("SELECT order_id, * EXCEPT (item_id) FROM order_items", True),
+        ("SELECT item_id, order_id, item_id FROM order_items", False),
+        # ClickHouse reads item_id as the alias beside it: qty, twice.
+        ("SELECT item_id, qty AS item_id, order_id FROM order_items", True),
+        # Case and all: Item_ID is another name, item_id the column.
+        ("SELECT item_id, qty AS Item_ID, order_id FROM order_items", False),
+    ],
+)
+@pytest.mark.parametrize("outputs", ["i.*", "*"])
+def test_clickhouse_reads_a_relation_returning_a_name_twice(
+    body: str, fans_out: bool, outputs: str
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        f"WITH x AS ({body}) SELECT {outputs}, SUM(o.total) FROM orders o "
+        "JOIN x i USING (order_id) GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "clickhouse").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
 def test_a_column_of_a_relation_outside_a_fold_is_its_own_key() -> None:
     """orders and users fold id; order_items keeps its own (DuckDB: two ids)."""
     validator = OBQCValidator()
