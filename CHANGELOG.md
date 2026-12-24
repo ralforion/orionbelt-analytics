@@ -123,12 +123,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that name, and where which relations a join folds is not known (another
   relation of the name stands beside an earlier fold), none is a key. A
   star with `EXCLUDE`, `REPLACE` or `RENAME` in the query's own output
-  groups by what it surely returns. A CTE made by `COLUMNS('...')`, or one
-  that returns a name twice (DuckDB reads the second as `order_id_1`;
-  ClickHouse returns both, and reads `item_id` beside `qty AS item_id` as
-  `qty`), was never written into its reader, and an order's total summed across its
-  lines passed: it is now read like any other, a test running such queries
-  on DuckDB itself. A name two columns of one table share but for case
+  groups by what it surely returns. A CTE made by `COLUMNS('...')` -- also
+  of one so made -- or one that returns a name twice was never written
+  into its reader, and an order's total summed across its lines passed:
+  it is now read like any other, as the database names its outputs.
+  DuckDB reads the second as `order_id_1`, also where the reader names
+  it so or joins it by `NATURAL` or `USING`, which still return the
+  folded column once. ClickHouse returns both, reads a name as an alias
+  of the same `SELECT` wherever an output reads it (`item_id` and
+  `item_id AS k` beside `qty AS item_id` are `qty`; within an alias read
+  through, the name is the column), and returns a column beside an alias
+  of its name -- qualified, of a star or of `COLUMNS(...)` -- as
+  `s.item_id`, the alias as `item_id`. Tests run such queries on DuckDB
+  itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's

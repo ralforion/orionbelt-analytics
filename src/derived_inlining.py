@@ -52,6 +52,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping
+from functools import partial as partial_call
 from itertools import islice
 
 from sqlglot import exp
@@ -254,56 +255,136 @@ def _qualified(
     """*parsed* with every column qualified by its relation, or None.
 
     The outputs that generate one row are written out first (:func:`_spread`),
-    so a reader's column of a struct's field resolves.
+    so a reader's column of a struct's field resolves. In DuckDB and
+    ClickHouse, a relation that returns a name twice has its outputs named
+    apart (:func:`_qualified_apart`); a reader's ``i.item_id_1`` is unknown to
+    sqlglot until then, so where the query does not qualify as it is, it is
+    tried again leaving such a name to be found once they are.
     """
-    spread = _spread(parsed.copy(), dialect)
     attempts = (schema, None) if schema else (None,)
-    for number, attempt in enumerate(attempts, 1):
-        # The last attempt may have the copy itself: one copy each.
-        tree = spread if number == len(attempts) else spread.copy()
-        try:
-            _write_columns(
-                tree,
-                _star_known(attempt, visible),
-                _star_columns(attempt, visible),
-                _star_columns(attempt, None),
-                dialect,
-            )
-            _unplace_positions(
-                tree,
-                _star_known(attempt, visible),
-                dialect,
-                _star_columns(attempt, visible),
-            )
-            sqlglot_schema = (
-                _sqlglot_schema(attempt, visible, dialect) if attempt else None
-            )
-            qualified: exp.Expr = qualify(
-                tree,
-                dialect=dialect,
-                schema=sqlglot_schema,
-                validate_qualify_columns=False,
-                quote_identifiers=False,
-                identify=False,
-            )
-            if dialect in ("duckdb", "clickhouse") and _name_repeats_apart(
-                qualified, dialect
-            ):
-                # The stars reading a relation that had a name twice are
-                # written out now that each name is once.
-                qualified = qualify(
-                    qualified,
-                    dialect=dialect,
-                    schema=sqlglot_schema,
-                    validate_qualify_columns=False,
-                    quote_identifiers=False,
-                    identify=False,
+    repeating = dialect in _REPEATING
+    for attempt in attempts:
+        for partial in (False, True) if repeating else (False,):
+            try:
+                qualified = _qualified_apart(
+                    partial_call(_prepared, parsed, dialect, attempt, visible),
+                    dialect,
+                    _sqlglot_schema(attempt, visible, dialect) if attempt else None,
+                    partial,
                 )
-            _write_star_keys(qualified)
-            return qualified
-        except _FAILURES as error:
-            logger.debug("Could not qualify the query: %s", error)
+                _write_star_keys(qualified)
+                return qualified
+            except _FAILURES as error:
+                logger.debug("Could not qualify the query: %s", error)
     return None
+
+
+#: The dialects that name apart the outputs a relation repeats
+#: (:func:`_name_repeats_apart`).
+_REPEATING = ("duckdb", "clickhouse")
+
+#: The most times a query is qualified again with its relations' outputs
+#: named apart: a relation reading one so named may then show a name twice.
+_MAX_APART_ROUNDS = 4
+
+
+def _prepared(
+    parsed: exp.Expr, dialect: str, schema: Schema | None, visible: Visible | None
+) -> exp.Expr:
+    """A copy of *parsed*, written as sqlglot is to qualify it.
+
+    The outputs that generate one row written out (:func:`_spread`),
+    ClickHouse's aliases read (:func:`_read_as_aliases`), ``COLUMNS()``
+    written out (:func:`_write_columns`) and grouping keys by position
+    with them (:func:`_unplace_positions`).
+    """
+    tree = _spread(parsed.copy(), dialect)
+    if dialect == "clickhouse":
+        for select in tree.find_all(exp.Select):
+            _read_as_aliases(select)
+    _write_columns(
+        tree,
+        _star_known(schema, visible),
+        _star_columns(schema, visible),
+        _star_columns(schema, None),
+        dialect,
+    )
+    _unplace_positions(
+        tree,
+        _star_known(schema, visible),
+        dialect,
+        _star_columns(schema, visible),
+    )
+    return tree
+
+
+def _qualify(
+    tree: exp.Expr, dialect: str, schema: MappingSchema | None, partial: bool
+) -> exp.Expr:
+    qualified: exp.Expr = qualify(
+        tree,
+        dialect=dialect,
+        schema=schema,
+        validate_qualify_columns=False,
+        quote_identifiers=False,
+        identify=False,
+        allow_partial_qualification=partial,
+    )
+    return qualified
+
+
+def _qualified_apart(
+    prepare: Callable[[], exp.Expr],
+    dialect: str,
+    schema: MappingSchema | None,
+    partial: bool,
+) -> exp.Expr:
+    """The query *prepare* writes, qualified, each relation's outputs apart.
+
+    sqlglot writes out no star reading a relation that returns a name twice,
+    and has by then written each ``USING`` and ``NATURAL`` join as an
+    ``ON``: qualified again, that star would return the column such a join
+    folds twice. So each relation whose outputs were named apart
+    (:func:`_name_repeats_apart`) is put, as qualified, into the query as
+    prepared anew, and that is qualified -- again, while a relation reading
+    one so named shows a name twice, at most :data:`_MAX_APART_ROUNDS`
+    times. With *partial*, a name sqlglot does not know is left; once the
+    outputs are apart, the query is qualified once more without.
+    """
+    qualified = _qualify(prepare(), dialect, schema, partial)
+    if dialect not in _REPEATING:
+        return qualified
+    for _ in range(_MAX_APART_ROUNDS):
+        holders = _relation_holders(qualified)
+        apart = _name_repeats_apart(qualified, dialect)
+        if not apart:
+            break
+        fresh = prepare()
+        anew = _relation_holders(fresh)
+        if [type(h) for h in anew] != [type(h) for h in holders] or any(
+            isinstance(h, exp.CTE) and h.alias_or_name != n.alias_or_name
+            for h, n in zip(holders, anew)
+        ):
+            # Not the same relations: qualified again as it is.
+            qualified = _qualify(qualified, dialect, schema, partial)
+            break
+        for number in apart:
+            anew[number].set("this", holders[number].this.copy())
+        qualified = _qualify(fresh, dialect, schema, partial)
+    else:
+        qualified = _qualify(qualified, dialect, schema, partial)
+    if partial:
+        qualified = _qualify(qualified, dialect, schema, False)
+    return qualified
+
+
+def _relation_holders(tree: exp.Expr) -> list[exp.Expr]:
+    """The CTEs and the derived tables of *tree*: each holds its query."""
+    return [*tree.find_all(exp.CTE)] + [
+        subquery
+        for subquery in tree.find_all(exp.Subquery)
+        if isinstance(subquery.parent, (exp.From, exp.Join))
+    ]
 
 
 class _StarSchema(MappingSchema):
@@ -454,7 +535,7 @@ def _star_columns(
     return star_columns
 
 
-def _name_repeats_apart(tree: exp.Expr, dialect: str = "duckdb") -> bool:
+def _name_repeats_apart(tree: exp.Expr, dialect: str = "duckdb") -> list[int]:
     """Name each output a CTE or derived table repeats apart, as DuckDB does.
 
     ``SELECT order_id, qty, order_id`` is read as ``order_id``, ``qty`` and
@@ -463,84 +544,221 @@ def _name_repeats_apart(tree: exp.Expr, dialect: str = "duckdb") -> bool:
     sqlglot finds the name twice and writes no star reading it out: such a
     relation was never written into its reader, and a total summed across
     it passed. Of a union, the first branch names the outputs. ClickHouse
-    returns both under the name, and where one is an alias of something
-    else (``item_id, qty AS item_id``) reads the column as the alias: both
-    are ``qty``, which sqlglot does not see -- so the column is written as
-    the alias's value first (:func:`_read_as_aliases`).
+    returns both under the name -- a name it read as an alias already is the
+    alias's value (:func:`_read_as_aliases`) -- but a column beside an alias
+    of its name, qualified or of a star (``SELECT s.item_id, qty AS
+    item_id``), under its relation's: ``s.item_id`` and ``item_id``, the
+    alias, as a reader's ``i.item_id`` reads it.
 
     Returns:
-        Whether any output was renamed.
+        The positions, in :func:`_relation_holders`, of those renamed.
     """
-    bodies = [cte.this for cte in tree.find_all(exp.CTE)] + [
-        subquery.this
-        for subquery in tree.find_all(exp.Subquery)
-        if isinstance(subquery.parent, (exp.From, exp.Join))
-    ]
-    renamed = False
-    for body in bodies:
+    renamed: list[int] = []
+    for number, holder in enumerate(_relation_holders(tree)):
+        body = holder.this
         while isinstance(body, (exp.SetOperation, exp.Subquery)):
             body = body.left if isinstance(body, exp.SetOperation) else body.this
         if not isinstance(body, exp.Select):
             continue
-        if dialect == "clickhouse" and not _read_as_aliases(body):
-            continue
-        # ClickHouse tells Item_ID from item_id; DuckDB does not.
-        fold = _exact if dialect == "clickhouse" else str.lower
-        used: set[str] = set()
-        outputs: list[exp.Expr] = []
         changed = False
-        for projection in body.expressions:
-            name = projection.alias_or_name
-            unique, suffix = name, 0
-            while fold(unique) in used and name:
-                suffix += 1
-                unique = f"{name}_{suffix}"
-            used.add(fold(unique))
-            if unique != name:
-                node = (
-                    projection.this if isinstance(projection, exp.Alias) else projection
-                )
-                projection = exp.alias_(node.copy(), unique)
-                changed = True
-            outputs.append(projection)
-        if changed:
+        if dialect == "clickhouse":
+            columns_named = _columns_apart_from_aliases(body)
+            if columns_named is None:
+                continue
+            changed = columns_named
+        names = [projection.alias_or_name for projection in body.expressions]
+        uniques = _apart(names, dialect)
+        if uniques != names:
+            outputs: list[exp.Expr] = []
+            for projection, name, unique in zip(body.expressions, names, uniques):
+                if unique != name:
+                    node = (
+                        projection.this
+                        if isinstance(projection, exp.Alias)
+                        else projection
+                    )
+                    projection = exp.alias_(node.copy(), unique)
+                outputs.append(projection)
             body.set("expressions", outputs)
-            renamed = True
+            changed = True
+        if changed:
+            renamed.append(number)
     return renamed
+
+
+def _apart(names: list[str], dialect: str) -> list[str]:
+    """*names* with each repeat named apart (:func:`_name_repeats_apart`)."""
+    # ClickHouse tells Item_ID from item_id; DuckDB does not.
+    fold = _exact if dialect == "clickhouse" else str.lower
+    used: set[str] = set()
+    unique_names: list[str] = []
+    for name in names:
+        unique, suffix = name, 0
+        while fold(unique) in used and name:
+            suffix += 1
+            unique = f"{name}_{suffix}"
+        used.add(fold(unique))
+        unique_names.append(unique)
+    return unique_names
 
 
 def _exact(name: str) -> str:
     return name
 
 
-def _read_as_aliases(select: exp.Select) -> bool:
-    """Each output of *select* a ClickHouse alias of its name stands for.
+#: The most nodes ClickHouse's aliases may grow a SELECT's outputs by, read
+#: through (:func:`_read_as_aliases`): a chain of aliases each reading the one
+#: before twice doubles at every link.
+_MAX_ALIAS_NODES = 2_000
 
-    ClickHouse reads a name as an alias of the same SELECT before a column
-    of it, case and all: ``SELECT item_id, qty AS item_id`` returns ``qty``
-    twice, ``SELECT item_id, qty AS Item_ID`` each its own. Such a
-    column output becomes the alias's value. False -- *select* as it was --
-    where two outputs of a name are aliases of two other values.
+#: The key of a ClickHouse output's ``meta`` that marks it an alias the query
+#: wrote, as against one sqlglot gave a column (:func:`_read_as_aliases`).
+_WRITTEN_ALIAS = "oba_written_alias"
+
+
+def _read_as_aliases(select: exp.Select) -> None:
+    """Each name *select* reads that ClickHouse reads as an alias, written as it.
+
+    ClickHouse reads a name, wherever an output reads it, as an alias of the
+    same SELECT before a column, case and all: ``SELECT item_id AS k, qty AS
+    item_id`` returns ``qty`` twice, ``... qty AS Item_ID`` each its own, and
+    ``s.item_id``, qualified, is the column. Within an alias's own value, and
+    one it was read through, the name is the column: ``SELECT order_id AS
+    qty, qty AS order_id`` returns each column under its own name. sqlglot
+    reads an alias declared after its reader in one version and not the
+    other, and refuses a cycle in one, so each name is written here as what
+    ClickHouse reads -- a column so read qualified by the SELECT's one
+    relation. Left as it is -- for sqlglot to read -- where two aliases of a
+    name have two values (ClickHouse refuses the query), where such a
+    column has more than one relation to come from, or past
+    :data:`_MAX_ALIAS_NODES`. Every alias the query wrote is marked
+    (:data:`_WRITTEN_ALIAS`): ``s.item_id AS item_id`` is one, and a column
+    beside it is named apart (:func:`_columns_apart_from_aliases`).
     """
-    plain: dict[str, list[exp.Expr]] = {}
-    other: dict[str, list[exp.Expr]] = {}
+    aliases: dict[str, exp.Expr] = {}
+    clash = False
+    for projection in select.expressions:
+        if isinstance(projection, exp.Alias) and projection.alias:
+            projection.meta[_WRITTEN_ALIAS] = True
+            if aliases.setdefault(projection.alias, projection.this) != projection.this:
+                clash = True
+    if clash or not aliases:
+        return
+    sole = _sole_relation(select)
+    left = [_MAX_ALIAS_NODES]
+
+    def read(value: exp.Expr, through: frozenset[str], depth: int) -> exp.Expr:
+        value = value.copy()
+        for column in list(value.find_all(exp.Column)):
+            if (
+                column.table
+                or column.name not in aliases
+                or column.find_ancestor(exp.Query, exp.Lambda) is not None
+            ):
+                continue
+            if column.name in through:
+                if sole is not None:
+                    column.set("table", exp.to_identifier(sole))
+                elif depth:
+                    # Read into another output, sqlglot would read it as
+                    # the alias again.
+                    raise _Abandon(f"{column.name} has more than one relation")
+                continue
+            alias = read(aliases[column.name], through | {column.name}, depth + 1)
+            left[0] -= _nodes(alias)
+            if left[0] < 0:
+                raise _Abandon("aliases read through grow too large")
+            if column is value:
+                return alias
+            column.replace(alias)
+        return value
+
+    values: list[exp.Expr | None] = []
+    try:
+        for projection in select.expressions:
+            if isinstance(projection, exp.Alias):
+                values.append(read(projection.this, frozenset({projection.alias}), 0))
+            elif isinstance(projection, exp.Star) or projection.find(exp.Star):
+                values.append(None)
+            else:
+                values.append(read(projection, frozenset(), 0))
+    except _Abandon as error:
+        logger.debug("Leaving ClickHouse's aliases to sqlglot: %s", error)
+        return
+    written: list[exp.Expr] = []
+    for projection, value in zip(select.expressions, values):
+        node = projection.this if isinstance(projection, exp.Alias) else projection
+        if value is None or value == node:
+            written.append(projection)
+        elif isinstance(projection, exp.Alias):
+            projection.set("this", value)
+            written.append(projection)
+        elif isinstance(projection, exp.Column):
+            # A name read as an alias returns the alias's value, by its name.
+            read_alias = exp.alias_(value, projection.this.copy())
+            read_alias.meta[_WRITTEN_ALIAS] = True
+            written.append(read_alias)
+        else:
+            written.append(value)
+    select.set("expressions", written)
+
+
+def _sole_relation(select: exp.Select) -> str | None:
+    """The name *select*'s columns are qualified by, if it reads one relation."""
+    from_ = _arg(select, "from")
+    if from_ is None or select.args.get("joins") or select.args.get("laterals"):
+        return None
+    relation = from_.this
+    if isinstance(relation, exp.Table) and not relation.args.get("pivots"):
+        return relation.alias_or_name or None
+    if isinstance(relation, exp.Subquery) and relation.alias:
+        return relation.alias
+    return None
+
+
+def _columns_apart_from_aliases(select: exp.Select) -> bool | None:
+    """Name each column ClickHouse returns beside an alias of its name apart.
+
+    *select* qualified: ``SELECT s.item_id, qty AS item_id`` returns
+    ``s.item_id`` -- the column, under its relation's name, as of a star or
+    a ``COLUMNS()`` -- and ``item_id``, the alias; so do ``SELECT *,
+    s.item_id AS item_id``, the alias being of the same column. Every name
+    ClickHouse read as an alias was already written as its value, and every
+    alias the query wrote marked (:func:`_read_as_aliases`).
+
+    Returns:
+        Whether a column was renamed; None where two aliases of a name have
+        two values, which ClickHouse refuses.
+    """
+    values: dict[str, exp.Expr] = {}
+    for projection in select.expressions:
+        if _is_column_output(projection):
+            continue
+        node = projection.this if isinstance(projection, exp.Alias) else projection
+        if values.setdefault(projection.alias_or_name, node) != node:
+            return None
+    written: list[exp.Expr] = []
+    renamed = False
     for projection in select.expressions:
         name = projection.alias_or_name
         node = projection.this if isinstance(projection, exp.Alias) else projection
-        own = isinstance(node, exp.Column) and node.name == name
-        (plain if own else other).setdefault(name, []).append(projection)
-    for name, aliases in other.items():
-        if not plain.get(name):
-            continue
-        if len(aliases) > 1:
-            return False
-        value = aliases[0].this if isinstance(aliases[0], exp.Alias) else aliases[0]
-        for projection in plain[name]:
-            if isinstance(projection, exp.Alias):
-                projection.this.replace(value.copy())
-            else:
-                projection.replace(exp.alias_(value.copy(), projection.alias_or_name))
-    return True
+        if name in values and _is_column_output(projection) and node.table:
+            projection = exp.alias_(
+                node.copy(), exp.to_identifier(f"{node.table}.{name}", quoted=True)
+            )
+            renamed = True
+        written.append(projection)
+    if renamed:
+        select.set("expressions", written)
+    return renamed
+
+
+def _is_column_output(projection: exp.Expr) -> bool:
+    """Whether *projection* is a column under its own name, no alias written."""
+    if projection.meta.get(_WRITTEN_ALIAS):
+        return False
+    node = projection.this if isinstance(projection, exp.Alias) else projection
+    return isinstance(node, exp.Column) and node.name == projection.alias_or_name
 
 
 def _write_columns(
@@ -566,8 +784,26 @@ def _write_columns(
     ctes: dict[str, list[exp.Expr]] = {}
     for cte in tree.find_all(exp.CTE):
         ctes.setdefault(cte.alias_or_name.lower(), []).append(cte.this)
-    # Inner queries first: an outer one may read what they write out.
-    for select in reversed(list(tree.find_all(exp.Select))):
+    selects = list(tree.find_all(exp.Select))
+    # Inner queries first: an outer one may read what they write out. A CTE
+    # may read one declared before it, which comes later here: round again
+    # until nothing more is written out -- each round that writes one out
+    # has one fewer to write.
+    while _wrote_columns(selects, ctes, star_known, star_columns, all_columns, dialect):
+        pass
+
+
+def _wrote_columns(
+    selects: list[exp.Select],
+    ctes: dict[str, list[exp.Expr]],
+    star_known: Callable[[exp.Table], bool | None],
+    star_columns: Callable[[exp.Table], tuple[str, ...] | None],
+    all_columns: Callable[[exp.Table], tuple[str, ...] | None],
+    dialect: str,
+) -> bool:
+    """One round of :func:`_write_columns`; whether it wrote any out."""
+    wrote = False
+    for select in reversed(selects):
         joins = list(select.args.get("joins") or [])
         if any(
             join.args.get("using")
@@ -594,6 +830,8 @@ def _write_columns(
                 changed = True
         if changed:
             select.set("expressions", written)
+            wrote = True
+    return wrote
 
 
 def _columns_of(
@@ -1010,7 +1248,8 @@ class _StarJudge:
             for join in joins
             if (join.kind or "").upper() not in ("SEMI", "ANTI")
         ]
-        names: list[exp.Identifier] = []
+        # Each name, with the relation of a column -- None for an alias.
+        names: list[tuple[exp.Identifier, str | None]] = []
         complete = len(relations) == len(joins) + (from_ is not None)
         for output in query.selects:
             star = output.this if isinstance(output, exp.Column) else output
@@ -1039,7 +1278,10 @@ class _StarJudge:
                     theirs, whole = self._surely(relation)
                     complete = complete and whole
                     names += [
-                        renamed.get(name.name.lower(), name).copy()
+                        (
+                            renamed.get(name.name.lower(), name).copy(),
+                            relation.alias_or_name,
+                        )
                         for name in theirs
                         if not left_out(name.name)
                     ]
@@ -1048,14 +1290,33 @@ class _StarJudge:
             elif isinstance(output, exp.Alias) and isinstance(
                 output.args.get("alias"), exp.Identifier
             ):
-                names.append(output.args["alias"].copy())
+                names.append((output.args["alias"].copy(), None))
             elif isinstance(output, exp.Column) and isinstance(
                 output.this, exp.Identifier
             ):
-                names.append(output.this.copy())
+                names.append((output.this.copy(), output.table))
             else:
                 complete = False
-        return names, complete
+        if self._dialect == "clickhouse":
+            # A column beside an alias of its name is under its relation's
+            # (:func:`_columns_apart_from_aliases`).
+            aliases = {name.name for name, relation in names if relation is None}
+            names = [
+                (
+                    (exp.to_identifier(f"{relation}.{name.name}", quoted=True), None)
+                    if relation and name.name in aliases
+                    else (name, relation)
+                )
+                for name, relation in names
+            ]
+        if self._dialect not in _REPEATING:
+            return [name for name, _ in names], complete
+        # A name repeated is read under another (:func:`_name_repeats_apart`).
+        spelled = [name.name for name, _ in names]
+        return [
+            name if unique == name.name else exp.to_identifier(unique, quoted=True)
+            for (name, _), unique in zip(names, _apart(spelled, self._dialect))
+        ], complete
 
     def _left_out(self, star: exp.Star) -> Callable[[str], bool] | None:
         """Whether *star*'s ``EXCEPT`` or ``EXCLUDE`` leaves a column out.

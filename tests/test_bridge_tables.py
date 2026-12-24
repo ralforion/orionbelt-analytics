@@ -3248,6 +3248,16 @@ def test_group_by_all_over_a_modified_star_of_its_own(
         ("SELECT item_id, qty AS item_id, order_id FROM order_items", True),
         # Case and all: Item_ID is another name, item_id the column.
         ("SELECT item_id, qty AS Item_ID, order_id FROM order_items", False),
+        # Qualified, or of a star, a column stays one -- returned as
+        # s.item_id beside the alias -- and each item keeps its group.
+        ("SELECT s.item_id, qty AS item_id, order_id FROM order_items s", False),
+        ("SELECT *, qty AS item_id FROM order_items", False),
+        ("SELECT *, s.item_id AS item_id FROM order_items s", False),
+        # The alias is read wherever a name is: k is qty.
+        ("SELECT item_id AS k, qty AS item_id, order_id FROM order_items", True),
+        # Within an alias read through, the name is the column: qty is qty,
+        # order_id order_id, and item_id is left to key the group.
+        ("SELECT order_id AS qty, qty AS order_id, item_id FROM order_items", False),
     ],
 )
 @pytest.mark.parametrize("outputs", ["i.*", "*"])
@@ -3261,6 +3271,129 @@ def test_clickhouse_reads_a_relation_returning_a_name_twice(
         "JOIN x i USING (order_id) GROUP BY ALL"
     )
     findings = validator.validate(sql, "clickhouse").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("dialect", "body", "outputs", "fans_out"),
+    [
+        # DuckDB: item_id, then the alias as item_id_1 -- qty.
+        (
+            "duckdb",
+            "SELECT item_id, qty AS item_id, order_id FROM order_items",
+            "i.item_id_1",
+            True,
+        ),
+        (
+            "duckdb",
+            "SELECT item_id, qty AS item_id, order_id FROM order_items",
+            "i.item_id",
+            False,
+        ),
+        (
+            "duckdb",
+            "SELECT order_id, * EXCLUDE (item_id) FROM order_items",
+            "i.order_id_1",
+            True,
+        ),
+        # ClickHouse: the qualified column returned as s.item_id, the alias
+        # as item_id.
+        (
+            "clickhouse",
+            "SELECT s.item_id, qty AS item_id, order_id FROM order_items s",
+            "i.item_id",
+            True,
+        ),
+        (
+            "clickhouse",
+            "SELECT s.item_id, qty AS item_id, order_id FROM order_items s",
+            "i.`s.item_id`",
+            False,
+        ),
+    ],
+)
+def test_a_name_a_relation_repeats_is_read_as_the_database_names_it(
+    dialect: str, body: str, outputs: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        f"WITH x AS ({body}) SELECT {outputs}, SUM(o.total) FROM orders o "
+        "JOIN x i USING (order_id) GROUP BY ALL"
+    )
+    findings = validator.validate(sql, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("kind", "fans_out"),
+    [
+        # DuckDB returns the folded item_id once, the float of orders: two
+        # lines of order 1 compare equal to it, and no key holds.
+        ("FLOAT", True),
+        ("INTEGER", False),
+    ],
+)
+def test_a_natural_join_to_a_relation_repeating_a_name_folds(
+    kind: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology(
+            [
+                _table(
+                    "orders",
+                    ["order_id", "total", "item_id"],
+                    pk=["order_id"],
+                    types={"item_id": kind},
+                ),
+                _table(
+                    "order_items",
+                    ["item_id", "order_id", "qty"],
+                    pk=["item_id"],
+                    fks=[_named_fk("order_id", "orders")],
+                ),
+            ]
+        ).graph,
+        "http://example.com/ontology/",
+    )
+    sql = (
+        "WITH x AS (SELECT item_id, qty AS item_id, order_id FROM order_items) "
+        "SELECT *, SUM(o.total) FROM orders o NATURAL JOIN x i GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("chain", "fans_out"),
+    [
+        (
+            "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
+            "x AS (SELECT COLUMNS('order_id|qty') FROM x0)",
+            True,
+        ),
+        (
+            "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
+            "x1 AS (SELECT COLUMNS('.*') FROM x0), "
+            "x AS (SELECT COLUMNS('order_id|qty') FROM x1)",
+            True,
+        ),
+        (
+            "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
+            "x AS (SELECT COLUMNS('id') FROM x0)",
+            False,
+        ),
+    ],
+)
+def test_columns_reading_columns_is_written_out(chain: str, fans_out: bool) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        f"WITH {chain} SELECT i.*, SUM(o.total) FROM orders o "
+        "JOIN x i USING (order_id) GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
     assert bool(findings) is fans_out, sql
 
 

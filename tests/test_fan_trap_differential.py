@@ -6,8 +6,8 @@
 
 Each query sums ``orders.total`` per ``GROUP BY ALL`` group across the order's
 lines, through stars and CTEs of every kind the rules read -- modified stars
-(``EXCLUDE``, ``REPLACE``, ``RENAME``), ``COLUMNS(...)``, a name repeated,
-CTEs reading CTEs -- joined by ``USING``, ``ON`` and ``NATURAL``, inner and
+(``EXCLUDE``, ``REPLACE``, ``RENAME``), ``COLUMNS(...)``, a name repeated and
+read under the name DuckDB gives it, CTEs reading CTEs -- joined by ``USING``, ``ON`` and ``NATURAL``, inner and
 outer. DuckDB runs it on data where any fan-out shows: an order with two
 lines of one ``qty``, and, with ``orders.item_id`` a ``FLOAT``, two line keys
 (16777216 and 16777217) that compare equal to it. Where a group holds more
@@ -50,13 +50,23 @@ _ITEMS = {
         "x",
     ),
     "repeated": ("x AS (SELECT order_id, * EXCLUDE (item_id) FROM order_items)", "x"),
+    # DuckDB names the second item_id_1: qty.
+    "aliased-twice": (
+        "x AS (SELECT item_id, qty AS item_id, order_id FROM order_items)",
+        "x",
+    ),
+    "columns-chained": (
+        "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
+        "x AS (SELECT COLUMNS('order_id|qty') FROM x0)",
+        "x",
+    ),
 }
 _ORDERS = {
     "table": ("", "orders"),
     "exclude": ("r AS (SELECT * EXCLUDE (customer_id) FROM orders)", "r"),
 }
 _JOINS = ["USING (order_id)", "ON", "NATURAL", "LEFT USING (order_id)", "NATURAL LEFT"]
-_OUTPUTS = ["*", "i.*", "o.*", "i.* EXCLUDE (qty)"]
+_OUTPUTS = ["*", "i.*", "o.*", "i.* EXCLUDE (qty)", "i.item_id_1"]
 
 
 def _table(
