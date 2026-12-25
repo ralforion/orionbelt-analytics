@@ -178,20 +178,14 @@ def inlined(
             continue
         try:
             _expand_ctes(tree)
-            these = []
+            these: list[exp.Expr] = []
             # Taken one at a time: each variant is a copy of the whole query.
             for variant in islice(_union_variants(tree), MAX_VARIANTS - len(merged)):
-                # Relations nested in relations first: a CTE filtering one that
-                # filters a table is then one filter of that table.
-                variant = merge_subqueries(variant)
-                selects = list(variant.find_all(exp.Select))
-                # Innermost first: a relation filtering one that repeats rows
-                # then reads the repeats (_mark_repeats) and passes them on.
-                for select in reversed(selects):
-                    _copies_in_place(select, dialect)
-                for select in selects:
-                    _derived_to_from(select)
-                these.append(merge_subqueries(variant))
+                written_in = _written_in(variant, dialect)
+                these.append(written_in)
+                inner = _outer_joins_inner(written_in)
+                if inner is not None and len(merged) + len(these) < MAX_VARIANTS:
+                    these.append(_written_in(inner, dialect))
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -204,6 +198,77 @@ def inlined(
                 written.add(text)
                 merged.append(variant)
     return merged
+
+
+def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
+    """*variant* with every relation that keeps its rows written in."""
+    # Relations nested in relations first: a CTE filtering one that filters
+    # a table is then one filter of that table.
+    variant = merge_subqueries(variant)
+    selects = list(variant.find_all(exp.Select))
+    # Innermost first: a relation filtering one that repeats rows then reads
+    # the repeats (_mark_repeats) and passes them on.
+    for select in reversed(selects):
+        _copies_in_place(select, dialect)
+    for select in selects:
+        _derived_to_from(select)
+    return merge_subqueries(variant)
+
+
+def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
+    """A copy of *tree* whose outer joins beside a relation of joins are inner.
+
+    sqlglot writes no relation in across an outer join -- one joined
+    ``LEFT``, or in ``FROM`` before a ``RIGHT`` or ``FULL`` join -- and one
+    that joins tables does no more than filter none (:func:`_filtered_table`),
+    so ``orders o LEFT JOIN x i USING (order_id)``, where ``x`` joins the
+    lines to their order, was judged as written: a join to no table the
+    ontology knows, whose fan-out passed. An outer join repeats a row it
+    matches as often as an inner join does, and one it does not match once,
+    so the query with those outer joins inner repeats a table's rows where
+    the query does: it is judged too. Only a relation that keeps its rows
+    and joins its tables by inner and cross joins alone counts. None where
+    no SELECT has one.
+    """
+
+    def flipped(select: exp.Select) -> list[exp.Join]:
+        outer = [
+            join
+            for join in select.args.get("joins") or []
+            if (join.side or "").upper() in ("LEFT", "RIGHT", "FULL")
+            and (join.kind or "").upper() in ("", "OUTER")
+            and not join.args.get("method")
+        ]
+        if outer and any(
+            isinstance(relation, exp.Subquery) and _joins_tables(relation.this)
+            for relation in _relation_holders_read(select)
+        ):
+            return outer
+        return []
+
+    if not any(flipped(select) for select in tree.find_all(exp.Select)):
+        return None
+    copy = tree.copy()
+    for select in list(copy.find_all(exp.Select)):
+        for join in flipped(select):
+            join.set("side", None)
+            join.set("kind", None)
+    return copy
+
+
+def _joins_tables(query: exp.Expr) -> bool:
+    """Whether *query* keeps its rows and joins by inner and cross joins only."""
+    joins = list(query.args.get("joins") or []) if isinstance(query, exp.Select) else []
+    return (
+        bool(joins)
+        and keeps_rows(query)
+        and all(
+            not join.side
+            and (join.kind or "").upper() in ("", "INNER", "CROSS")
+            and not join.args.get("method")
+            for join in joins
+        )
+    )
 
 
 def _reads_an_alias(tree: exp.Expr) -> bool:

@@ -65,6 +65,12 @@ _ITEMS = {
         "x AS (SELECT *, order_id FROM x0)",
         "x",
     ),
+    # Each line beside its order, joined to the orders again: also outer.
+    "lines-with-order": (
+        "x AS (SELECT * FROM order_items "
+        "JOIN (SELECT order_id, total AS t2 FROM orders) m USING (order_id))",
+        "x",
+    ),
     "columns-chained": (
         "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
         "x AS (SELECT COLUMNS('order_id|qty') FROM x0)",

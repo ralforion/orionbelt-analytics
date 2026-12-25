@@ -231,16 +231,21 @@ def test_upper_case_names_are_followed_too() -> None:
     assert not result.is_valid and result.fan_trap_blocking
 
 
-def test_an_outer_join_to_a_derived_table_is_left_as_written(
+def test_an_outer_join_to_a_derived_table_of_joins_is_judged_as_inner(
     validator: OBQCValidator,
 ) -> None:
-    """Not written in: the outer join's rows cannot be moved, so not judged."""
+    """x repeats each order once per line, and the outer join passes them on.
+
+    sqlglot writes no relation in across an outer join; with the join inner,
+    which repeats a matched row as often, it is written in and judged.
+    """
     sql = (
         "SELECT SUM(x.total) FROM customers c "
         f"LEFT JOIN (SELECT o.customer_id, o.total {FAN_OUT}) x "
         "ON x.customer_id = c.id"
     )
-    assert validator.validate(sql, dialect="duckdb").is_valid
+    result = validator.validate(sql, dialect="duckdb")
+    assert not result.is_valid and result.fan_trap_blocking
 
 
 # --- The rewrite itself -----------------------------------------------------------

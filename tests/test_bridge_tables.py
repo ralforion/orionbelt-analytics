@@ -3423,6 +3423,77 @@ def test_a_column_a_relation_folds_is_one_column_to_its_reader(
     assert bool(findings) is fans_out, sql
 
 
+_LINES_WITH_ORDER = "x AS (SELECT * FROM order_items JOIN orders m USING (order_id))"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql", "fans_out"),
+    [
+        # Each order once per line, passed on by the outer join.
+        (
+            "duckdb",
+            f"WITH {_LINES_WITH_ORDER} SELECT o.order_id, SUM(o.total) "
+            "FROM orders o LEFT JOIN x i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "duckdb",
+            f"WITH {_LINES_WITH_ORDER} SELECT o.customer_id, SUM(o.total) "
+            "FROM x i RIGHT JOIN orders o USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "duckdb",
+            f"WITH {_LINES_WITH_ORDER} SELECT o.customer_id, SUM(o.total) "
+            "FROM orders o FULL JOIN x i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "postgres",
+            f"WITH {_LINES_WITH_ORDER} SELECT o.order_id, SUM(o.total) "
+            "FROM orders o LEFT JOIN x i USING (order_id) GROUP BY o.order_id",
+            True,
+        ),
+        (
+            "clickhouse",
+            f"WITH {_LINES_WITH_ORDER} SELECT o.order_id, SUM(o.total) "
+            "FROM orders o LEFT JOIN x i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        # One group per line: an order's total once in each.
+        (
+            "duckdb",
+            f"WITH {_LINES_WITH_ORDER} SELECT i.item_id, SUM(o.total) "
+            "FROM orders o LEFT JOIN x i USING (order_id) GROUP BY ALL",
+            False,
+        ),
+        # Pre-aggregated: one row per order, nothing repeats.
+        (
+            "duckdb",
+            "WITH x AS (SELECT order_id, SUM(qty) AS q FROM order_items "
+            "GROUP BY order_id) SELECT o.customer_id, SUM(o.total), SUM(x.q) "
+            "FROM orders o LEFT JOIN x ON x.order_id = o.order_id GROUP BY ALL",
+            False,
+        ),
+        # A line's order and its customer: one row per line.
+        (
+            "duckdb",
+            "WITH x AS (SELECT o.order_id, c.name FROM orders o JOIN customers c "
+            "ON c.customer_id = o.customer_id) SELECT x.name, SUM(i.qty) "
+            "FROM order_items i LEFT JOIN x ON x.order_id = i.order_id GROUP BY ALL",
+            False,
+        ),
+    ],
+)
+def test_an_outer_join_to_a_relation_of_joins_is_judged(
+    dialect: str, sql: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    findings = validator.validate(sql, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
 @pytest.mark.parametrize(
     ("body", "outputs", "fans_out"),
     [
