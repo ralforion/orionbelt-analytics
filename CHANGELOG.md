@@ -134,8 +134,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `item_id AS k` beside `qty AS item_id` are `qty`; within an alias read
   through, the name is the column), and returns a column beside an alias
   of its name -- qualified, of a star or of `COLUMNS(...)` -- as
-  `s.item_id`, the alias as `item_id`. Tests run such queries on DuckDB
-  itself. A name two columns of one table share but for case
+  `s.item_id`, the alias as `item_id`; under `prefer_column_name_to_alias`,
+  which a session may set, it reads the column instead, so both readings
+  are judged. A relation reading one that returns a name twice
+  (`SELECT * EXCLUDE (item_id) FROM x`, joined `USING (order_id)`) is read
+  too, the repeat named apart before anything reads it, and a `USING` or
+  `NATURAL` join inside a relation returns the column it folds once -- read
+  as the one column it is (the left one; the right one of a `RIGHT` join),
+  so joining such a relation by it -- each line beside its order, joined
+  to `orders` again by `order_id` -- no longer looks like a fan-out. Tests
+  run such queries on DuckDB itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's

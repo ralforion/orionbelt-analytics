@@ -55,6 +55,16 @@ _ITEMS = {
         "x AS (SELECT item_id, qty AS item_id, order_id FROM order_items)",
         "x",
     ),
+    "repeated-read-by-star": (
+        "x0 AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+        "x AS (SELECT * EXCLUDE (item_id) FROM x0)",
+        "x",
+    ),
+    "repeated-twice-over": (
+        "x0 AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+        "x AS (SELECT *, order_id FROM x0)",
+        "x",
+    ),
     "columns-chained": (
         "x0 AS (SELECT COLUMNS('.*') FROM order_items), "
         "x AS (SELECT COLUMNS('order_id|qty') FROM x0)",

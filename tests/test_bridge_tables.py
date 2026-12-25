@@ -3326,6 +3326,134 @@ def test_a_name_a_relation_repeats_is_read_as_the_database_names_it(
 
 
 @pytest.mark.parametrize(
+    ("sql", "fans_out"),
+    [
+        # y reads x, whose second item_id DuckDB calls item_id_1 (qty): y
+        # returns item_id, item_id_1, order_id and order_id again.
+        (
+            "WITH x AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+            "y AS (SELECT *, order_id FROM x) "
+            "SELECT i.item_id_1, SUM(o.total) FROM orders o "
+            "JOIN y i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "WITH x AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+            "y AS (SELECT *, order_id FROM x) "
+            "SELECT i.item_id, SUM(o.total) FROM orders o "
+            "JOIN y i USING (order_id) GROUP BY ALL",
+            False,
+        ),
+        # A star over x, joined by USING: y is item_id_1 and order_id.
+        (
+            "WITH x AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+            "y AS (SELECT * EXCLUDE (item_id) FROM x) "
+            "SELECT i.*, SUM(o.total) FROM orders o "
+            "JOIN y i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "WITH x AS (SELECT item_id, qty AS item_id, order_id FROM order_items), "
+            "y AS (SELECT * EXCLUDE (item_id_1) FROM x) "
+            "SELECT i.*, SUM(o.total) FROM orders o "
+            "JOIN y i USING (order_id) GROUP BY ALL",
+            False,
+        ),
+        (
+            "SELECT i.*, SUM(o.total) FROM orders o JOIN (SELECT * EXCLUDE "
+            "(item_id) FROM (SELECT item_id, qty AS item_id, order_id "
+            "FROM order_items) x) i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "WITH x AS (SELECT order_id, * EXCLUDE (item_id) FROM order_items), "
+            "y AS (SELECT * EXCLUDE (qty) FROM x) "
+            "SELECT i.*, SUM(o.total) FROM orders o "
+            "JOIN y i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        # A USING join inside x returns order_id once: no order_id_1.
+        (
+            "WITH x AS (SELECT * FROM order_items JOIN order_meta USING (order_id)) "
+            "SELECT i.* EXCLUDE (item_id), SUM(o.total) FROM orders o "
+            "JOIN x i USING (order_id) GROUP BY ALL",
+            True,
+        ),
+        (
+            "WITH x AS (SELECT * FROM order_items JOIN order_meta USING (order_id)) "
+            "SELECT i.* EXCLUDE (qty), SUM(o.total) FROM orders o "
+            "JOIN x i USING (order_id) GROUP BY ALL",
+            False,
+        ),
+    ],
+)
+def test_a_relation_reading_one_that_repeats_a_name(sql: str, fans_out: bool) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "clickhouse", "postgres"])
+@pytest.mark.parametrize("join", ["USING (order_id)", "ON i.order_id = o.order_id"])
+@pytest.mark.parametrize(
+    ("outputs", "fans_out"),
+    [
+        # Each line beside its order, folded by order_id: joined by it
+        # again, a line is still one row, so its own group.
+        ("i.item_id", False),
+        ("i.*", False),
+        ("i.order_id, i.customer_id", True),
+    ],
+)
+def test_a_column_a_relation_folds_is_one_column_to_its_reader(
+    dialect: str, join: str, outputs: str, fans_out: bool
+) -> None:
+    if dialect == "postgres" and outputs == "i.*":
+        pytest.skip("PostgreSQL has no GROUP BY ALL")
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    grouping = "ALL" if dialect != "postgres" else outputs
+    sql = (
+        "WITH x AS (SELECT * FROM order_items JOIN orders m USING (order_id)) "
+        f"SELECT {outputs}, SUM(o.total) FROM orders o JOIN x i {join} "
+        f"GROUP BY {grouping}"
+    )
+    findings = validator.validate(sql, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("body", "outputs", "fans_out"),
+    [
+        # As ClickHouse reads it by default k is item_id; under
+        # prefer_column_name_to_alias, qty. Both readings are judged.
+        ("SELECT qty AS k, item_id AS qty, order_id FROM order_items", "i.k", True),
+        ("SELECT item_id AS k, qty AS item_id, order_id FROM order_items", "i.k", True),
+        # Under both readings, k is item_id.
+        ("SELECT item_id AS k, qty AS q, order_id FROM order_items", "i.k", False),
+        # The filter reads the column or the alias: no key either way.
+        (
+            "SELECT qty AS item_id, order_id FROM order_items WHERE item_id > 0",
+            "i.*",
+            True,
+        ),
+    ],
+)
+def test_clickhouse_alias_and_column_readings_are_both_judged(
+    body: str, outputs: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        f"WITH x AS ({body}) SELECT {outputs}, SUM(o.total) FROM orders o "
+        "JOIN x i USING (order_id) GROUP BY ALL"
+    )
+    findings = validator.validate(sql, "clickhouse").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
     ("kind", "fans_out"),
     [
         # DuckDB returns the folded item_id once, the float of orders: two
