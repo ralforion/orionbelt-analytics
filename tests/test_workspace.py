@@ -402,6 +402,64 @@ class TestTableInfoFromDict:
         table = TableInfo.from_dict(data)
         assert table.columns[0] is col
 
+    def test_a_saved_table_comes_back_as_discovery_left_it(self):
+        """Through the schema file a workspace is restored from.
+
+        A personal-data column made the restore fail (ColumnInfo has no
+        personal_data), and whether SELECT * returns a column came back as
+        True whatever discovery found.
+        """
+        from src.handlers.schema import _columns
+
+        discovered = TableInfo(
+            "customers",
+            "s",
+            [
+                ColumnInfo("id", "INT", False, True, False),
+                ColumnInfo("email", "VARCHAR", True, False, False),
+                ColumnInfo("hash", "UInt64", False, False, False, in_star=False),
+                ColumnInfo("note", "VARCHAR", True, False, False, in_star=None),
+            ],
+            ["id"],
+            [],
+        )
+        saved = {"name": "customers", "columns": _columns(discovered, stored=True)}
+        assert saved["columns"][1]["personal_data"] == "email"
+        restored = TableInfo.from_dict(saved)
+        assert [(c.name, c.in_star) for c in restored.columns] == [
+            ("id", True),
+            ("email", True),
+            ("hash", False),
+            ("note", None),
+        ]
+
+    def test_a_file_from_before_in_star_leaves_it_unknown(self):
+        """Saved before it was recorded: a MATERIALIZED column looked like any."""
+        column = {
+            "name": "id",
+            "data_type": "INT",
+            "is_nullable": False,
+            "is_primary_key": True,
+            "is_foreign_key": False,
+        }
+        restored = TableInfo.from_dict({"name": "t", "columns": [column]})
+        assert restored.columns[0].in_star is None
+
+    def test_a_response_names_in_star_only_where_star_leaves_a_column_out(self):
+        from src.handlers.schema import _columns
+
+        table = TableInfo(
+            "t",
+            "s",
+            [
+                ColumnInfo("id", "INT", False, True, False),
+                ColumnInfo("m", "INT", False, False, False, in_star=False),
+            ],
+            ["id"],
+            [],
+        )
+        assert ["in_star" in c for c in _columns(table)] == [False, True]
+
 
 class TestToolRegistration:
     """Test cleanup_workspace is properly registered."""

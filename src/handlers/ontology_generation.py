@@ -318,6 +318,52 @@ async def generate_with_joins(
     return ontology_ttl, found
 
 
+def tables_from_schema_info(
+    schema_data: dict[str, Any], schema_name: str | None
+) -> list[TableInfo]:
+    """The tables a ``schema_info`` argument to generate_ontology describes.
+
+    Args:
+        schema_data: The parsed argument: ``{"tables": [...]}``, each table
+            with its columns, as discover_schema saves them.
+        schema_name: The schema to record where a table names none.
+
+    Returns:
+        The tables, in order.
+    """
+    tables_info = []
+    for table_data in schema_data.get("tables", []):
+        columns = [
+            ColumnInfo(
+                name=col_data["name"],
+                data_type=col_data["data_type"],
+                is_nullable=col_data.get("is_nullable", True),
+                is_primary_key=col_data.get("is_primary_key", False),
+                is_foreign_key=col_data.get("is_foreign_key", False),
+                foreign_key_table=col_data.get("foreign_key_table"),
+                foreign_key_column=col_data.get("foreign_key_column"),
+                comment=col_data.get("comment"),
+                date_format=col_data.get("date_format"),
+                # Not said, not known: the schema may be from before it was
+                # recorded, or written by hand.
+                in_star=col_data.get("in_star"),
+            )
+            for col_data in table_data.get("columns", [])
+        ]
+        tables_info.append(
+            TableInfo(
+                name=table_data["name"],
+                schema=table_data.get("schema", schema_name or "default"),
+                columns=columns,
+                primary_keys=table_data.get("primary_keys", []),
+                foreign_keys=table_data.get("foreign_keys", []),
+                comment=table_data.get("comment"),
+                row_count=table_data.get("row_count"),
+            )
+        )
+    return tables_info
+
+
 async def generate_ontology(
     ctx: Context,
     schema_info: str | None,
@@ -397,34 +443,7 @@ async def generate_ontology(
                 json.loads(schema_info) if isinstance(schema_info, str) else schema_info
             )
 
-            if "tables" in schema_data:
-                for table_data in schema_data["tables"]:
-                    columns = []
-                    for col_data in table_data.get("columns", []):
-                        column = ColumnInfo(
-                            name=col_data["name"],
-                            data_type=col_data["data_type"],
-                            is_nullable=col_data.get("is_nullable", True),
-                            is_primary_key=col_data.get("is_primary_key", False),
-                            is_foreign_key=col_data.get("is_foreign_key", False),
-                            foreign_key_table=col_data.get("foreign_key_table"),
-                            foreign_key_column=col_data.get("foreign_key_column"),
-                            comment=col_data.get("comment"),
-                            date_format=col_data.get("date_format"),
-                        )
-                        columns.append(column)
-
-                    table = TableInfo(
-                        name=table_data["name"],
-                        schema=table_data.get("schema", schema_name or "default"),
-                        columns=columns,
-                        primary_keys=table_data.get("primary_keys", []),
-                        foreign_keys=table_data.get("foreign_keys", []),
-                        comment=table_data.get("comment"),
-                        row_count=table_data.get("row_count"),
-                    )
-                    tables_info.append(table)
-
+            tables_info = tables_from_schema_info(schema_data, schema_name)
             logger.info(f"Using provided schema info: {len(tables_info)} tables")
 
         except Exception as e:

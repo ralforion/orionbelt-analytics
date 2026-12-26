@@ -16,7 +16,7 @@ import pytest
 import sqlglot
 
 from src.database_manager import ColumnInfo, TableInfo
-from src.derived_inlining import MAX_VARIANTS, inlined, worth_inlining
+from src.derived_inlining import MAX_VARIANTS, _sees, inlined, worth_inlining
 from src.obqc_validator import OBQCSeverity, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 
@@ -231,16 +231,21 @@ def test_upper_case_names_are_followed_too() -> None:
     assert not result.is_valid and result.fan_trap_blocking
 
 
-def test_an_outer_join_to_a_derived_table_is_left_as_written(
+def test_an_outer_join_to_a_derived_table_of_joins_is_judged_as_inner(
     validator: OBQCValidator,
 ) -> None:
-    """Not written in: the outer join's rows cannot be moved, so not judged."""
+    """x repeats each order once per line, and the outer join passes them on.
+
+    sqlglot writes no relation in across an outer join; with the join inner,
+    which repeats a matched row as often, it is written in and judged.
+    """
     sql = (
         "SELECT SUM(x.total) FROM customers c "
         f"LEFT JOIN (SELECT o.customer_id, o.total {FAN_OUT}) x "
         "ON x.customer_id = c.id"
     )
-    assert validator.validate(sql, dialect="duckdb").is_valid
+    result = validator.validate(sql, dialect="duckdb")
+    assert not result.is_valid and result.fan_trap_blocking
 
 
 # --- The rewrite itself -----------------------------------------------------------
@@ -431,6 +436,20 @@ def test_a_union_read_by_a_union_is_written_in_with_it(
     assert not result.is_valid and result.fan_trap_blocking
 
 
+def test_the_cap_counts_choices_of_branches() -> None:
+    """40 branches under an outer join: 32 choices, each also with it inner."""
+    legs = " UNION ALL ".join(
+        f"SELECT m.id FROM orders m JOIN customers c ON c.id = m.customer_id "
+        f"WHERE m.total > {i}"
+        for i in range(40)
+    )
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(c.id) FROM customers c LEFT JOIN ({legs}) u ON u.id = c.id",
+        dialect="duckdb",
+    )
+    assert len(inlined(parsed, "duckdb")) == 2 * MAX_VARIANTS
+
+
 def test_the_cap_holds_before_the_copies() -> None:
     """128 branches: at most MAX_VARIANTS copies of the query are made."""
     from unittest import mock
@@ -498,3 +517,268 @@ def test_writing_ctes_in_has_a_budget(validator: OBQCValidator) -> None:
     # Within the budget, the same shape is written in and judged.
     result = validator.validate(_chain(2), dialect="duckdb")
     assert not result.is_valid and result.fan_trap_blocking
+
+
+def test_a_relation_that_only_filters_a_table_keeps_its_join() -> None:
+    """Written in where it stands: same join, same method, filter in its ON."""
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM order_items i "
+        "ASOF JOIN (SELECT * FROM orders WHERE total > 0) o "
+        "ON o.id = i.order_id AND o.id <= i.order_id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    (join,) = merged.args["joins"]
+    assert join.args.get("method") == "ASOF"
+    assert isinstance(join.this, sqlglot.exp.Table)
+    assert (join.this.name, join.this.alias) == ("orders", "o")
+    assert "o.total > 0" in join.args["on"].sql()
+
+
+def test_a_subquery_in_a_filter_leaves_the_rows_as_they_are() -> None:
+    from src.derived_inlining import keeps_rows
+
+    assert keeps_rows(
+        sqlglot.parse_one(
+            "SELECT * FROM order_items WHERE qty >= (SELECT MAX(qty) FROM order_items)"
+        )
+    )
+    assert not keeps_rows(sqlglot.parse_one("SELECT MAX(qty) FROM order_items"))
+
+
+def test_a_renamed_output_is_read_as_the_column_it_renames() -> None:
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN (SELECT order_id AS oid FROM order_items WHERE qty > 0) x "
+        "ON x.oid = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    (join,) = merged.args["joins"]
+    assert join.side == "LEFT"
+    assert (join.this.name, join.this.alias) == ("order_items", "x")
+    assert "x.order_id = o.id" in join.args["on"].sql()
+
+
+def test_a_relation_in_from_before_a_right_join_is_written_in() -> None:
+    parsed = sqlglot.parse_one(
+        "SELECT SUM(o.total) FROM (SELECT * FROM order_items WHERE qty > 0) x "
+        "RIGHT JOIN orders o ON x.order_id = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert merged.args["from_" if "from_" in merged.args else "from"].this.name == (
+        "order_items"
+    )
+    (join,) = merged.args["joins"]
+    assert join.side == "RIGHT"
+    assert "x.qty > 0" in join.args["on"].sql()
+
+
+@pytest.mark.parametrize(
+    ("relation", "written"),
+    [
+        # The correlated column is the relation's line, not the reader's o.
+        (
+            "SELECT * FROM order_items o WHERE o.id = "
+            "(SELECT MAX(x.id) FROM order_items x WHERE x.order_id = o.order_id)",
+            "WHERE x.order_id = i.order_id",
+        ),
+        # The subquery's own i keeps reading its own rows, renamed.
+        (
+            "SELECT * FROM order_items z WHERE z.id = "
+            "(SELECT MAX(i.id) FROM order_items i WHERE i.order_id = z.order_id)",
+            "FROM order_items AS i_1 WHERE i_1.order_id = i.order_id",
+        ),
+    ],
+)
+def test_a_correlated_column_still_reads_the_relations_table(
+    relation: str, written: str
+) -> None:
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(o.total) FROM orders o LEFT JOIN ({relation}) i "
+        "ON i.order_id = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert written in merged.sql("duckdb")
+
+
+@pytest.mark.parametrize(
+    ("relation", "written"),
+    [
+        (
+            "(SELECT t.order_id FROM order_items AS t(real_id, order_id, id) "
+            "WHERE t.id = 10) i",
+            "LEFT JOIN order_items AS i(real_id, order_id, id) ON i.order_id = o.id "
+            "AND i.id = 10",
+        ),
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x SEMI JOIN orders r ON r.id = x.order_id "
+            "WHERE x.qty = r.qty)) i",
+            "WHERE x.qty = i.qty",
+        ),
+        # Inside a LATERAL relation or an UNNEST, r is the one before it.
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x JOIN LATERAL (SELECT r.qty AS qty) r "
+            "ON x.qty = r.qty)) i",
+            "JOIN LATERAL (SELECT i.qty AS qty) AS r ON x.qty = r.qty",
+        ),
+        (
+            "(SELECT * FROM order_items r WHERE r.id = (SELECT MAX(x.id) "
+            "FROM order_items x JOIN UNNEST([r.qty]) AS r(qty) "
+            "ON x.qty = r.qty)) i",
+            "JOIN UNNEST([i.qty]) AS r(qty) ON x.qty = r.qty",
+        ),
+        # The relation's own column list names its outputs by position.
+        (
+            "(SELECT order_id, id FROM order_items WHERE qty > 0) AS i(oid, line)",
+            "ON i.order_id = o.id AND i.qty > 0",
+        ),
+    ],
+)
+def test_names_keep_reading_what_they_read_once_written_in(
+    relation: str, written: str
+) -> None:
+    on = "i.oid" if "(oid, line)" in relation else "i.order_id"
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(o.total) FROM orders o LEFT JOIN {relation} ON {on} = o.id",
+        dialect="duckdb",
+    )
+    (merged,) = inlined(parsed, "duckdb")
+    assert written in merged.sql("duckdb")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "reader", "written"),
+    [
+        ("duckdb", "SUM(o.total)", True),
+        ("duckdb", "SUM(i.qty)", True),
+        ("clickhouse", "SUM(o.total)", True),
+        ("clickhouse", "SUM(i.qty)", False),
+    ],
+)
+def test_a_semi_join_narrows_a_relation_only_where_it_shows_nothing(
+    dialect: str, reader: str, written: bool
+) -> None:
+    """ClickHouse's SEMI join shows the shipments: qty may be one of theirs.
+
+    So it is written in only for a reader that reads no such output.
+    """
+    parsed = sqlglot.parse_one(
+        f"SELECT {reader} FROM orders o LEFT JOIN (SELECT r.order_id, qty "
+        "FROM order_items r SEMI JOIN shipments s ON s.order_id = r.order_id) i "
+        "ON i.order_id = o.id",
+        dialect=dialect,
+    )
+    (merged,) = inlined(parsed, dialect)
+    assert ("LEFT JOIN order_items AS i" in merged.sql(dialect)) is written
+
+
+_SEMI_CTE = (
+    "WITH order_items AS (SELECT {outputs} FROM shop.order_items i "
+    "LEFT SEMI JOIN orders x ON x.id = i.order_id{where}) "
+    "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items i ON i.order_id = o.id"
+)
+
+
+@pytest.mark.parametrize(
+    "outputs", ["i.order_id", "order_id", "*", "i.order_id, x.total"]
+)
+def test_a_relation_a_clickhouse_semi_join_narrows_is_judged_in_its_reader(
+    outputs: str,
+) -> None:
+    """Each order once per line it has: 400 for 300 on ClickHouse.
+
+    Left unjudged, as a relation showing the orders it tests for, it
+    passed where the other dialects blocked it.
+    """
+    sql = _SEMI_CTE.format(outputs=outputs, where="")
+    result = _validator().validate(sql, dialect="clickhouse")
+    assert not result.is_valid
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+@pytest.mark.parametrize(
+    ("where", "valid"),
+    [
+        # One line, of one order.
+        (" WHERE i.id = 5", True),
+        # What reads the orders narrows nothing it proves; the rest still does.
+        (" WHERE x.total > 0 AND i.id = 5", True),
+        (" WHERE total > 0 AND i.id = 5", True),
+        (" WHERE x.total > 0", False),
+    ],
+)
+def test_a_clickhouse_semi_join_filter_keeps_only_what_reads_the_table(
+    where: str, valid: bool
+) -> None:
+    sql = _SEMI_CTE.format(outputs="i.order_id", where=where)
+    assert _validator().validate(sql, dialect="clickhouse").is_valid is valid
+
+
+_SEMI_SHOWN = (
+    "WITH order_items AS (SELECT oi.order_id, x.total FROM shop.order_items oi "
+    "LEFT SEMI JOIN orders x ON x.id = oi.order_id) SELECT SUM(o.total) "
+    "FROM orders o LEFT JOIN order_items i ON i.order_id = o.id WHERE o.id IN "
+    "(SELECT {a}.id FROM orders {a} WHERE {a}.total > 0)"
+)
+
+
+@pytest.mark.parametrize("inner", ["i", "x"])
+def test_a_subquerys_own_relation_is_not_the_relation_of_its_name(
+    inner: str,
+) -> None:
+    """The subquery's i.total is its own orders', no output of the CTE.
+
+    Taken for the CTE's total, which may be the tested orders', it left the
+    CTE unjudged: 400 for 300 on ClickHouse passed.
+    """
+    sql = _SEMI_SHOWN.format(a=inner)
+    result = _validator().validate(sql, dialect="clickhouse")
+    assert [f["kind"] for f in result.fan_trap_findings] == ["measure_across_fan_out"]
+
+
+@pytest.mark.parametrize(
+    ("subquery", "written"),
+    [
+        # Its own i: written in.
+        ("SELECT i.id FROM orders i WHERE i.total > 0", True),
+        # The CTE's total, read through the subquery: no column of the table.
+        ("SELECT y.id FROM orders y WHERE y.total > i.total", False),
+    ],
+)
+def test_an_output_of_the_tested_table_is_read_only_through_its_relation(
+    subquery: str, written: bool
+) -> None:
+    parsed = sqlglot.parse_one(
+        "WITH order_items AS (SELECT oi.order_id, x.total FROM order_items oi "
+        "LEFT SEMI JOIN orders x ON x.id = oi.order_id) SELECT SUM(o.total) "
+        "FROM orders o LEFT JOIN order_items i ON i.order_id = o.id "
+        f"WHERE o.id IN ({subquery})",
+        dialect="clickhouse",
+    )
+    (merged,) = inlined(parsed, "clickhouse")
+    assert ("LEFT JOIN order_items AS i" in merged.sql("clickhouse")) is written
+
+
+@pytest.mark.parametrize(
+    ("sql", "sees"),
+    [
+        ("WITH x AS (SELECT 1) SELECT * FROM x", True),
+        ("WITH x AS (SELECT 1) SELECT * FROM (SELECT * FROM x) t", True),
+        ("WITH x AS (SELECT 1), a AS (SELECT * FROM x) SELECT * FROM a", True),
+        # A CTE sees only those declared before it.
+        ("WITH a AS (SELECT * FROM x), x AS (SELECT 1) SELECT * FROM a", False),
+        # Nor does a query see the WITH of a subquery of its own.
+        ("SELECT * FROM x WHERE 1 IN (WITH x AS (SELECT 1) SELECT * FROM x)", False),
+    ],
+)
+def test_a_reference_reads_only_a_cte_it_sees(sql: str, sees: bool) -> None:
+    """Which reference to x reads the CTE: the first one written."""
+    parsed = sqlglot.parse_one(sql)
+    cte = next(c for c in parsed.find_all(sqlglot.exp.CTE) if c.alias == "x")
+    reference = next(t for t in parsed.find_all(sqlglot.exp.Table) if t.name == "x")
+    assert _sees(reference, cte) is sees
