@@ -274,40 +274,55 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
 
 
 def _anti_join(select: exp.Select, join: exp.Join) -> bool:
-    """Whether *select* keeps only the rows outer *join* did not match.
+    """Whether outer *join* keeps only the rows it did not match, of no repeats.
 
     ``LEFT JOIN x i ON i.order_id = o.order_id WHERE i.order_id IS NULL``
     returns each order without a line once: a column the join's equality
-    compares is never NULL in a matched row. Such a join repeats nothing,
-    and made inner it would keep no row at all.
+    compares is never NULL in a matched row, and no row of ``x`` is
+    returned. Made inner it would keep no row at all. But the rows it keeps
+    are the kept side's as they are: a relation of joins there (``order_items
+    m RIGHT JOIN x``) may repeat them itself, so that join is no such one --
+    made inner, it is judged as the same query with ``x`` first, ``x LEFT
+    JOIN order_items m``, is.
     """
     side = (join.side or "").upper()
-    names = _relation_names_before(select, join)
+    before = _relation_names_before(select, join)
     joined = join.this.alias_or_name
-    nullable = {
-        "LEFT": {joined},
-        "RIGHT": names,
-        "FULL": names | {joined},
-    }.get(side, set())
-    on = join.args.get("on")
+    nullable, kept = {
+        "LEFT": ({joined}, before),
+        "RIGHT": (before, {joined}),
+    }.get(side, (set(), set()))
+    if not nullable or any(
+        isinstance(relation, exp.Subquery)
+        and relation.alias_or_name in kept
+        and _joins_tables(relation.this)
+        for relation in _relation_holders_read(select)
+    ):
+        return False
     compared = {
         column.sql()
-        for conjunct in (on.flatten() if isinstance(on, exp.And) else [on])
+        for conjunct in _conjuncts(join.args.get("on"))
         if isinstance(conjunct, exp.EQ)
         for column in (conjunct.this, conjunct.expression)
         if isinstance(column, exp.Column) and column.table in nullable
     }
     where = _arg(select, "where")
-    condition = where.this if where is not None else None
     return any(
         isinstance(conjunct, exp.Is)
         and isinstance(conjunct.expression, exp.Null)
         and isinstance(conjunct.this, exp.Column)
         and conjunct.this.sql() in compared
-        for conjunct in (
-            condition.flatten() if isinstance(condition, exp.And) else [condition]
-        )
+        for conjunct in _conjuncts(where.this if where is not None else None)
     )
+
+
+def _conjuncts(condition: exp.Expr | None) -> list[exp.Expr]:
+    """The conditions *condition* requires all of, out of any parentheses."""
+    while isinstance(condition, exp.Paren):
+        condition = condition.this
+    if isinstance(condition, exp.And):
+        return _conjuncts(condition.this) + _conjuncts(condition.expression)
+    return [condition] if condition is not None else []
 
 
 def _relation_names_before(select: exp.Select, join: exp.Join) -> set[str]:
@@ -478,6 +493,9 @@ def _plain_folds(tree: exp.Expr, dialect: str, kinds: Kinds | None) -> None:
     ``FULL`` join's is both. A ``COALESCE`` the query wrote stays one: of
     an integer and a float it is the float.
     """
+    # A table name a CTE may shadow names no table of known kinds: the CTE
+    # may cast the column (``item_id::double precision AS item_id``).
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
     for select in tree.find_all(exp.Select):
         relations = {
             relation.alias_or_name: relation
@@ -492,9 +510,8 @@ def _plain_folds(tree: exp.Expr, dialect: str, kinds: Kinds | None) -> None:
                 "OUTER",
             ) or side == "FULL":
                 continue
-            on = join.args.get("on")
             joined = join.this.alias_or_name
-            for conjunct in on.flatten() if isinstance(on, exp.And) else [on]:
+            for conjunct in _conjuncts(join.args.get("on")):
                 if not (
                     isinstance(conjunct, exp.EQ)
                     and isinstance(conjunct.this, exp.Column)
@@ -507,7 +524,7 @@ def _plain_folds(tree: exp.Expr, dialect: str, kinds: Kinds | None) -> None:
                 if second.table != joined or first.table == joined:
                     continue
                 if dialect not in _FOLDS_KEEP_VALUES and not _one_kind(
-                    first, second, relations, kinds
+                    first, second, relations, kinds, ctes
                 ):
                     continue
                 pair = frozenset((first.sql(), second.sql()))
@@ -532,18 +549,30 @@ def _one_kind(
     second: exp.Column,
     relations: Mapping[str, exp.Expr],
     kinds: Kinds | None,
+    ctes: Collection[str] = (),
 ) -> bool:
     """Whether *first* and *second* are known to hold one kind of value."""
-    found = [_kind_of(c, relations, kinds) for c in (first, second)]
+    found = [_kind_of(c, relations, kinds, ctes) for c in (first, second)]
     return bool(found[0]) and found[0] == found[1]
 
 
 def _kind_of(
-    column: exp.Column, relations: Mapping[str, exp.Expr], kinds: Kinds | None
+    column: exp.Column,
+    relations: Mapping[str, exp.Expr],
+    kinds: Kinds | None,
+    ctes: Collection[str] = (),
 ) -> str:
-    """The kind of value *column* of a table holds; "" if not known."""
+    """The kind of value *column* of a table holds; "" if not known.
+
+    Not known of a relation that may be a CTE: one of the name of *ctes*,
+    unqualified, whatever table it shadows.
+    """
     relation = relations.get(column.table)
-    if kinds is None or not isinstance(relation, exp.Table):
+    if (
+        kinds is None
+        or not isinstance(relation, exp.Table)
+        or (not relation.db and relation.name.lower() in ctes)
+    ):
         return ""
     holders = [
         tables[relation.name]

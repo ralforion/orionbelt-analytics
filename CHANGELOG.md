@@ -150,8 +150,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LEFT JOIN x i`) was never judged, and each order's total summed once per
   line passed: it is now judged with the outer join made inner, which
   repeats a matched row as often, unless `WHERE` keeps only the rows it
-  did not match (`WHERE i.order_id IS NULL`); every choice of a union's
-  branches is judged so. Tests run such queries on DuckDB itself. A name two columns of one table share but for case
+  did not match (`WHERE i.order_id IS NULL`) and those are no relation of
+  joins' own; every choice of a union's branches is judged so. Tests run such queries on DuckDB itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's

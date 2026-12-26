@@ -3578,24 +3578,76 @@ def test_a_folded_column_is_a_key_only_where_it_keeps_the_keys_values(
 
 
 @pytest.mark.parametrize(
-    ("where", "fans_out"),
+    ("on", "where", "fans_out"),
     [
-        # Only the orders without a line, each once (DuckDB: 50).
-        ("i.order_id IS NULL", False),
+        # Only the orders without a line, each once (DuckDB: 50) -- in
+        # parentheses too.
+        ("i.order_id = o.order_id", "i.order_id IS NULL", False),
+        ("i.order_id = o.order_id", "(i.order_id IS NULL)", False),
+        ("(i.order_id = o.order_id)", "i.order_id IS NULL", False),
+        (
+            "((i.order_id = o.order_id))",
+            "(o.total > 0 AND (i.order_id IS NULL))",
+            False,
+        ),
         # A matched line may have no qty: its order is repeated.
-        ("i.qty IS NULL", True),
+        ("i.order_id = o.order_id", "i.qty IS NULL", True),
     ],
 )
 def test_an_outer_join_keeping_only_unmatched_rows_repeats_nothing(
-    where: str, fans_out: bool
+    on: str, where: str, fans_out: bool
 ) -> None:
     validator = OBQCValidator()
     validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
     sql = (
         f"WITH {_LINES_WITH_ORDER} SELECT SUM(o.total) FROM orders o "
-        f"LEFT JOIN x i ON i.order_id = o.order_id WHERE {where}"
+        f"LEFT JOIN x i ON {on} WHERE {where}"
     )
     findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        "order_items m RIGHT JOIN x ON m.order_id = x.order_id AND m.qty > 20",
+        "x LEFT JOIN order_items m ON m.order_id = x.order_id AND m.qty > 20",
+    ],
+)
+def test_an_anti_join_keeps_the_repeats_of_the_side_it_keeps(joined: str) -> None:
+    """x repeats each order per line; keeping its unmatched rows keeps those.
+
+    DuckDB: 200 for an order of 100.
+    """
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        "WITH x AS (SELECT o.order_id, o.total FROM orders o "
+        "JOIN order_items i ON i.order_id = o.order_id) "
+        f"SELECT SUM(x.total) FROM {joined} WHERE m.order_id IS NULL"
+    )
+    assert validator.validate(sql, "duckdb").fan_trap_findings, sql
+
+
+@pytest.mark.parametrize(
+    ("orders", "fans_out"),
+    [
+        # A CTE named orders casts item_id: its kind is not the table's.
+        ("orders", True),
+        ("orders2", True),
+    ],
+)
+def test_a_cte_shadowing_a_table_has_no_kind_of_its_columns(
+    orders: str, fans_out: bool
+) -> None:
+    validator = _shop_with_item_kinds("BIGINT", "BIGINT")
+    sql = (
+        f"WITH {orders} AS (SELECT order_id, item_id::double precision AS item_id, "
+        "total FROM orders), lines AS (SELECT item_id AS k, o.total "
+        f"FROM order_items i JOIN {orders} o USING (order_id, item_id)) "
+        "SELECT k, SUM(total) FROM lines GROUP BY k"
+    )
+    findings = validator.validate(sql, "postgres").fan_trap_findings
     assert bool(findings) is fans_out, sql
 
 
