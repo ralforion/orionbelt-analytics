@@ -142,11 +142,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NATURAL` join inside a relation returns the column it folds once -- read
   as the one column it is (the left one; the right one of a `RIGHT` join),
   so joining such a relation by it -- each line beside its order, joined
-  to `orders` again by `order_id` -- no longer looks like a fan-out. Such a
-  relation joined by an outer join (`orders o LEFT JOIN x i`) was never
-  judged, and each order's total summed once per line passed: it is now
-  judged with the outer join made inner, which repeats a matched row as
-  often. Tests run such queries on DuckDB itself. A name two columns of one table share but for case
+  to `orders` again by `order_id` -- no longer looks like a fan-out; where
+  the database keeps the left column's values (DuckDB, ClickHouse) or both
+  columns hold one kind of value -- PostgreSQL folds a `BIGINT` and a
+  `DOUBLE PRECISION` key into one double -- and never for a `COALESCE`
+  the query writes. Such a relation joined by an outer join (`orders o
+  LEFT JOIN x i`) was never judged, and each order's total summed once per
+  line passed: it is now judged with the outer join made inner, which
+  repeats a matched row as often, unless `WHERE` keeps only the rows it
+  did not match (`WHERE i.order_id IS NULL`); every choice of a union's
+  branches is judged so. Tests run such queries on DuckDB itself. A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's

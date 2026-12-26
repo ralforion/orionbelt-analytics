@@ -936,6 +936,8 @@ class OBQCValidator:
         # into their readers; rebuilt when the schema cache is replaced.
         self._inline_schema_cached: tuple[Schema, Visible] = ({}, {})
         self._inline_schema_for: OntologySchema | None = None
+        self._inline_kinds_cached: dict[str, dict[str, dict[str, str]]] = {}
+        self._inline_kinds_for: OntologySchema | None = None
         # Database views: lower-cased name -> lower-cased output columns.
         # Views are deliberately absent from the ontology (a view pre-joins its
         # sources, so a class for it would restate what the base tables already
@@ -6571,7 +6573,7 @@ class OBQCValidator:
         schema, visible = self._inline_schema()
         if _STAR_CHANGED.get():
             visible = {}  # every star a guess (_changes_star)
-        for variant in inlined(parsed, dialect, schema, visible):
+        for variant in inlined(parsed, dialect, schema, visible, self._inline_kinds()):
             scratch = OBQCResult(is_valid=True)
             refs: set[int] = set()
             self._extract_ctes(variant, scratch, refs)
@@ -6745,6 +6747,27 @@ class OBQCValidator:
             self._inline_schema_cached = (schema, visible)
             self._inline_schema_for = cache
         return self._inline_schema_cached
+
+    def _inline_kinds(self) -> dict[str, dict[str, dict[str, str]]]:
+        """The kind of value each column of the ontology's tables holds.
+
+        For a column two joined columns fold into (src.derived_inlining):
+        one of an integer and a float is a float, which may make two keys
+        one value. Built once per ontology.
+        """
+        cache = self._schema_cache
+        if cache is None:
+            return {}
+        if self._inline_kinds_for is not cache:
+            kinds: dict[str, dict[str, dict[str, str]]] = {}
+            for table in cache.tables.values():
+                kinds.setdefault(table.schema_name or "public", {})[table.name] = {
+                    column.name: _value_kind(column)
+                    for column in table.columns.values()
+                }
+            self._inline_kinds_cached = kinds
+            self._inline_kinds_for = cache
+        return self._inline_kinds_cached
 
     def _detect_fan_trap(
         self, result: OBQCResult, blocking: bool = True, dialect: str = "postgres"

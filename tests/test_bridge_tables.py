@@ -3494,6 +3494,134 @@ def test_an_outer_join_to_a_relation_of_joins_is_judged(
     assert bool(findings) is fans_out, sql
 
 
+def _shop_with_item_kinds(order_kind: str, line_kind: str) -> OBQCValidator:
+    """orders.item_id and the lines' key of the SQL types given."""
+    validator = OBQCValidator()
+    validator.load_ontology(
+        _ontology(
+            [
+                _table(
+                    "orders",
+                    ["order_id", "total", "item_id"],
+                    pk=["order_id"],
+                    types={
+                        "order_id": "INTEGER",
+                        "total": "INTEGER",
+                        "item_id": order_kind,
+                    },
+                ),
+                _table(
+                    "order_items",
+                    ["item_id", "order_id", "qty"],
+                    pk=["item_id"],
+                    fks=[_named_fk("order_id", "orders")],
+                    types={
+                        "item_id": line_kind,
+                        "order_id": "INTEGER",
+                        "qty": "INTEGER",
+                    },
+                ),
+            ]
+        ).graph,
+        "http://example.com/ontology/",
+    )
+    return validator
+
+
+@pytest.mark.parametrize(
+    ("dialect", "order_kind", "line_kind", "body", "fans_out"),
+    [
+        # A COALESCE the query writes of an integer and a float is a float:
+        # 16777216 and 16777217 are one value of it (DuckDB: 200 for 100).
+        (
+            "duckdb",
+            "FLOAT",
+            "INTEGER",
+            "SELECT COALESCE(i.item_id, o.item_id) AS item_id, o.total "
+            "FROM order_items i JOIN orders o "
+            "ON o.item_id = i.item_id AND o.order_id = i.order_id",
+            True,
+        ),
+        # The column USING folds is DuckDB's left one, as it is.
+        (
+            "duckdb",
+            "FLOAT",
+            "INTEGER",
+            "SELECT * FROM order_items i JOIN orders o USING (order_id, item_id)",
+            False,
+        ),
+        # PostgreSQL casts the folded column to their common type: a BIGINT
+        # and a DOUBLE PRECISION key fold into one double.
+        (
+            "postgres",
+            "DOUBLE PRECISION",
+            "BIGINT",
+            "SELECT * FROM order_items JOIN orders USING (order_id, item_id)",
+            True,
+        ),
+        (
+            "postgres",
+            "BIGINT",
+            "BIGINT",
+            "SELECT * FROM order_items JOIN orders USING (order_id, item_id)",
+            False,
+        ),
+    ],
+)
+def test_a_folded_column_is_a_key_only_where_it_keeps_the_keys_values(
+    dialect: str, order_kind: str, line_kind: str, body: str, fans_out: bool
+) -> None:
+    validator = _shop_with_item_kinds(order_kind, line_kind)
+    sql = f"WITH x AS ({body}) SELECT item_id, SUM(total) FROM x GROUP BY item_id"
+    findings = validator.validate(sql, dialect).fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize(
+    ("where", "fans_out"),
+    [
+        # Only the orders without a line, each once (DuckDB: 50).
+        ("i.order_id IS NULL", False),
+        # A matched line may have no qty: its order is repeated.
+        ("i.qty IS NULL", True),
+    ],
+)
+def test_an_outer_join_keeping_only_unmatched_rows_repeats_nothing(
+    where: str, fans_out: bool
+) -> None:
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    sql = (
+        f"WITH {_LINES_WITH_ORDER} SELECT SUM(o.total) FROM orders o "
+        f"LEFT JOIN x i ON i.order_id = o.order_id WHERE {where}"
+    )
+    findings = validator.validate(sql, "duckdb").fan_trap_findings
+    assert bool(findings) is fans_out, sql
+
+
+@pytest.mark.parametrize("last", [True, False])
+def test_every_branch_is_judged_with_its_outer_joins_inner(last: bool) -> None:
+    """17 branches, each a relation of joins: the one that repeats orders shows."""
+    validator = OBQCValidator()
+    validator.load_ontology(_ontology(NAMED).graph, "http://example.com/ontology/")
+    one_per_order = [
+        "SELECT m.order_id FROM order_meta m JOIN order_meta n "
+        f"ON n.order_id = m.order_id WHERE m.note = 'n{k}'"
+        for k in range(16)
+    ]
+    per_line = (
+        "SELECT i.order_id FROM order_items i "
+        "JOIN order_meta n ON n.order_id = i.order_id"
+    )
+    branches = [*one_per_order, per_line] if last else [per_line, *one_per_order]
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN ("
+        + " UNION ALL ".join(branches)
+        + ") u ON u.order_id = o.order_id"
+    )
+    assert validator.validate(sql, "duckdb").fan_trap_findings
+
+
 @pytest.mark.parametrize(
     ("body", "outputs", "fans_out"),
     [

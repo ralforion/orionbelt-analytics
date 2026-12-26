@@ -436,6 +436,20 @@ def test_a_union_read_by_a_union_is_written_in_with_it(
     assert not result.is_valid and result.fan_trap_blocking
 
 
+def test_the_cap_counts_choices_of_branches() -> None:
+    """40 branches under an outer join: 32 choices, each also with it inner."""
+    legs = " UNION ALL ".join(
+        f"SELECT m.id FROM orders m JOIN customers c ON c.id = m.customer_id "
+        f"WHERE m.total > {i}"
+        for i in range(40)
+    )
+    parsed = sqlglot.parse_one(
+        f"SELECT SUM(c.id) FROM customers c LEFT JOIN ({legs}) u ON u.id = c.id",
+        dialect="duckdb",
+    )
+    assert len(inlined(parsed, "duckdb")) == 2 * MAX_VARIANTS
+
+
 def test_the_cap_holds_before_the_copies() -> None:
     """128 branches: at most MAX_VARIANTS copies of the query are made."""
     from unittest import mock

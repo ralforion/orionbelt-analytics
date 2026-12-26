@@ -76,7 +76,10 @@ from .group_grain import (
 
 logger = logging.getLogger(__name__)
 
-#: Most queries built from one: one per choice of UNION ALL branches.
+#: The most choices of UNION ALL branches a query is judged with, one at a
+#: time; each also with its outer joins inner where that writes a relation
+#: in (:func:`_outer_joins_inner`), and in ClickHouse under both readings of
+#: a name (:func:`_read_as_aliases`).
 MAX_VARIANTS = 32
 
 #: The alias of the UNNEST a rewrite joins where it wrote in a relation that
@@ -85,6 +88,11 @@ REPEATS = "_oba_repeats"
 
 #: {schema: {table: {column: type}}}, as sqlglot's MappingSchema reads it.
 Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
+
+#: {schema: {table: {column: kind}}}: the kind of value each column holds --
+#: an exact or approximate number, text, a date ... -- "" where it is not
+#: known (:func:`_plain_folds`).
+Kinds = Mapping[str, Mapping[str, Mapping[str, str]]]
 
 #: {schema: {table: the columns its star returns}}, for the tables whose star
 #: is known: written out as these, in the schema's order of them. A star over
@@ -141,6 +149,7 @@ def inlined(
     dialect: str,
     schema: Schema | None = None,
     visible: Visible | None = None,
+    kinds: Kinds | None = None,
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -155,11 +164,15 @@ def inlined(
             order. A column a star leaves out -- ClickHouse's MATERIALIZED,
             MySQL's INVISIBLE -- written out would move every position after
             it.
+        kinds: The kind of value each of *schema*'s columns holds
+            (:data:`Kinds`), for a column two joined columns fold into.
 
     Returns:
         The query with its relations written in: once, or -- when it reads
         a UNION ALL -- once per choice of branches, at most
-        :data:`MAX_VARIANTS`. Empty when the query cannot be rewritten, which
+        :data:`MAX_VARIANTS` choices; each also with its outer joins inner
+        where that writes a relation in, and in ClickHouse under both
+        readings of a name. Empty when the query cannot be rewritten, which
         only means nothing more is judged.
     """
     # ClickHouse reads a name a SELECT both aliases and has a column of as
@@ -173,18 +186,20 @@ def inlined(
     merged: list[exp.Expr] = []
     written: set[str] = set()
     for columns_first in readings:
-        tree = _qualified(parsed, dialect, schema, visible, columns_first)
+        tree = _qualified(parsed, dialect, schema, visible, columns_first, kinds)
         if tree is None:
             continue
         try:
             _expand_ctes(tree)
             these: list[exp.Expr] = []
             # Taken one at a time: each variant is a copy of the whole query.
-            for variant in islice(_union_variants(tree), MAX_VARIANTS - len(merged)):
+            # Each choice of branches whole: with its outer joins inner too,
+            # so that none goes unjudged for another's (_outer_joins_inner).
+            for variant in islice(_union_variants(tree), MAX_VARIANTS):
                 written_in = _written_in(variant, dialect)
                 these.append(written_in)
                 inner = _outer_joins_inner(written_in)
-                if inner is not None and len(merged) + len(these) < MAX_VARIANTS:
+                if inner is not None:
                     these.append(_written_in(inner, dialect))
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
@@ -227,8 +242,9 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
     matches as often as an inner join does, and one it does not match once,
     so the query with those outer joins inner repeats a table's rows where
     the query does: it is judged too. Only a relation that keeps its rows
-    and joins its tables by inner and cross joins alone counts. None where
-    no SELECT has one.
+    and joins its tables by inner and cross joins alone counts, and no join
+    the query keeps only the unmatched rows of (:func:`_anti_join`). None
+    where no SELECT has one.
     """
 
     def flipped(select: exp.Select) -> list[exp.Join]:
@@ -238,6 +254,7 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
             if (join.side or "").upper() in ("LEFT", "RIGHT", "FULL")
             and (join.kind or "").upper() in ("", "OUTER")
             and not join.args.get("method")
+            and not _anti_join(select, join)
         ]
         if outer and any(
             isinstance(relation, exp.Subquery) and _joins_tables(relation.this)
@@ -254,6 +271,54 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
             join.set("side", None)
             join.set("kind", None)
     return copy
+
+
+def _anti_join(select: exp.Select, join: exp.Join) -> bool:
+    """Whether *select* keeps only the rows outer *join* did not match.
+
+    ``LEFT JOIN x i ON i.order_id = o.order_id WHERE i.order_id IS NULL``
+    returns each order without a line once: a column the join's equality
+    compares is never NULL in a matched row. Such a join repeats nothing,
+    and made inner it would keep no row at all.
+    """
+    side = (join.side or "").upper()
+    names = _relation_names_before(select, join)
+    joined = join.this.alias_or_name
+    nullable = {
+        "LEFT": {joined},
+        "RIGHT": names,
+        "FULL": names | {joined},
+    }.get(side, set())
+    on = join.args.get("on")
+    compared = {
+        column.sql()
+        for conjunct in (on.flatten() if isinstance(on, exp.And) else [on])
+        if isinstance(conjunct, exp.EQ)
+        for column in (conjunct.this, conjunct.expression)
+        if isinstance(column, exp.Column) and column.table in nullable
+    }
+    where = _arg(select, "where")
+    condition = where.this if where is not None else None
+    return any(
+        isinstance(conjunct, exp.Is)
+        and isinstance(conjunct.expression, exp.Null)
+        and isinstance(conjunct.this, exp.Column)
+        and conjunct.this.sql() in compared
+        for conjunct in (
+            condition.flatten() if isinstance(condition, exp.And) else [condition]
+        )
+    )
+
+
+def _relation_names_before(select: exp.Select, join: exp.Join) -> set[str]:
+    """The names of the relations *select* reads before *join*."""
+    from_ = _arg(select, "from")
+    names = {from_.this.alias_or_name} if from_ is not None else set()
+    for other in select.args.get("joins") or []:
+        if other is join:
+            break
+        names.add(other.this.alias_or_name)
+    return names
 
 
 def _joins_tables(query: exp.Expr) -> bool:
@@ -354,6 +419,7 @@ def _qualified(
     schema: Schema | None,
     visible: Visible | None = None,
     columns_first: bool = False,
+    kinds: Kinds | None = None,
 ) -> exp.Expr | None:
     """*parsed* with every column qualified by its relation, or None.
 
@@ -378,27 +444,39 @@ def _qualified(
                     partial,
                 )
                 _write_star_keys(qualified)
-                _plain_folds(qualified, dialect, attempt)
+                _plain_folds(qualified, dialect, kinds)
                 return qualified
             except _FAILURES as error:
                 logger.debug("Could not qualify the query: %s", error)
     return None
 
 
-def _plain_folds(tree: exp.Expr, dialect: str, schema: Schema | None) -> None:
+#: The key of a ``COALESCE``'s ``meta`` marking it one the query wrote, as
+#: against one sqlglot wrote for a folded column (:func:`_plain_folds`).
+_WRITTEN_COALESCE = "oba_written_coalesce"
+
+#: Dialects whose column a ``USING`` or ``NATURAL`` join folds holds the
+#: values of the one it is: DuckDB returns the left column as it is (the
+#: right one of a ``RIGHT`` join), ClickHouse casts it to a type both fit
+#: without loss and refuses a join of two that have none (Int64 and
+#: Float64). Both verified live.
+_FOLDS_KEEP_VALUES = frozenset({"duckdb", "clickhouse"})
+
+
+def _plain_folds(tree: exp.Expr, dialect: str, kinds: Kinds | None) -> None:
     """Each column a join folds, as sqlglot writes it, written as the column.
 
     sqlglot writes the column ``a JOIN b USING (k)`` folds -- and a
     ``NATURAL`` join's -- as ``COALESCE(a.k, b.k)``: an expression, which
     ties no later join to a foreign key and keys no group, so a query joining
     such a relation by ``k`` looked like a fan-out. Under the join's
-    equality it is one column: of an inner or ``LEFT`` join the first
-    (left) one, of a ``RIGHT`` join the joined one -- where the database
-    returns that column's values: DuckDB returns the left column as it is,
-    ClickHouse casts it to a type both fit without loss (an integer and a
-    float it refuses), and elsewhere -- and of a ``RIGHT`` join -- a column
-    of the same declared type as the other keeps its values. A ``FULL``
-    join's is both.
+    equality it holds one column's values: of an inner or ``LEFT`` join the
+    first (left) one's, of a ``RIGHT`` join the joined one's -- where the
+    database keeps them (:data:`_FOLDS_KEEP_VALUES`), and elsewhere where
+    both columns hold one kind of value (*kinds*): an integer and a float
+    are cast to a float, in which 16777216 and 16777217 are one value. A
+    ``FULL`` join's is both. A ``COALESCE`` the query wrote stays one: of
+    an integer and a float it is the float.
     """
     for select in tree.find_all(exp.Select):
         relations = {
@@ -428,8 +506,8 @@ def _plain_folds(tree: exp.Expr, dialect: str, schema: Schema | None) -> None:
                     first, second = second, first
                 if second.table != joined or first.table == joined:
                     continue
-                if (dialect not in _REPEATING or side == "RIGHT") and not _same_type(
-                    first, second, relations, schema
+                if dialect not in _FOLDS_KEEP_VALUES and not _one_kind(
+                    first, second, relations, kinds
                 ):
                     continue
                 pair = frozenset((first.sql(), second.sql()))
@@ -439,7 +517,8 @@ def _plain_folds(tree: exp.Expr, dialect: str, schema: Schema | None) -> None:
         for coalesce in list(select.find_all(exp.Coalesce)):
             arguments = [coalesce.this, *coalesce.expressions]
             if (
-                len(arguments) == 2
+                not coalesce.meta.get(_WRITTEN_COALESCE)
+                and len(arguments) == 2
                 and all(isinstance(a, exp.Column) for a in arguments)
                 and coalesce.find_ancestor(exp.Select) is select
             ):
@@ -448,32 +527,32 @@ def _plain_folds(tree: exp.Expr, dialect: str, schema: Schema | None) -> None:
                     coalesce.replace(column.copy())
 
 
-def _same_type(
+def _one_kind(
     first: exp.Column,
     second: exp.Column,
     relations: Mapping[str, exp.Expr],
-    schema: Schema | None,
+    kinds: Kinds | None,
 ) -> bool:
-    """Whether the schema declares *first* and *second* of one type."""
-    kinds = [_declared_type(c, relations, schema) for c in (first, second)]
-    return kinds[0] is not None and kinds[0] == kinds[1]
+    """Whether *first* and *second* are known to hold one kind of value."""
+    found = [_kind_of(c, relations, kinds) for c in (first, second)]
+    return bool(found[0]) and found[0] == found[1]
 
 
-def _declared_type(
-    column: exp.Column, relations: Mapping[str, exp.Expr], schema: Schema | None
-) -> str | None:
+def _kind_of(
+    column: exp.Column, relations: Mapping[str, exp.Expr], kinds: Kinds | None
+) -> str:
+    """The kind of value *column* of a table holds; "" if not known."""
     relation = relations.get(column.table)
-    if schema is None or not isinstance(relation, exp.Table):
-        return None
+    if kinds is None or not isinstance(relation, exp.Table):
+        return ""
     holders = [
         tables[relation.name]
-        for db, tables in schema.items()
+        for db, tables in kinds.items()
         if relation.name in tables and (not relation.db or db == relation.db)
     ]
     if len(holders) != 1:
-        return None
-    declared = holders[0].get(column.name)
-    return declared.upper() if declared else None
+        return ""
+    return holders[0].get(column.name, "")
 
 
 #: The dialects that name apart the outputs a relation repeats
@@ -502,6 +581,8 @@ def _prepared(
     keys by position with them (:func:`_unplace_positions`).
     """
     tree = _spread(parsed.copy(), dialect)
+    for coalesce in tree.find_all(exp.Coalesce):
+        coalesce.meta[_WRITTEN_COALESCE] = True
     star_known = _star_known(schema, visible)
     star_columns = _star_columns(schema, visible)
     all_columns = _star_columns(schema, None)
