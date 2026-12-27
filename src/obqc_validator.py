@@ -424,7 +424,7 @@ def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
 
 # Comparison operators that can relate two tables. A join condition is not
 # always an equality: "ON a.starts < b.ends" is an ordinary theta join.
-COMPARISON_TYPES = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+COMPARISON_TYPES = (exp.EQ, exp.NullSafeEQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
 
 # XSD type names the ontology uses for dates and times.
 TEMPORAL_XSD_TYPES = frozenset({"date", "datetime", "time", "gyear", "gyearmonth"})
@@ -2486,6 +2486,20 @@ class OBQCValidator:
             required = partial(
                 self._never_null_column, cte_refs=cte_refs, dialect=dialect
             )
+            # The relation WHERE reads a bare name from; ClickHouse may read
+            # an output's alias instead.
+            where_owner = (
+                None
+                if dialect == "clickhouse"
+                else partial(
+                    self._sole_owner,
+                    references=self._visible_references(
+                        select, None, cte_refs, dialect
+                    ),
+                    dialect=dialect,
+                    merged=folds.read_at(),
+                )
+            )
             # Whether the SELECT owning these joins aggregates. Fan-out only
             # inflates a total if the aggregation happens over these joins --
             # an aggregate in some unrelated subquery does not.
@@ -2514,6 +2528,7 @@ class OBQCValidator:
                             folds.compared.get(index),
                             dialect,
                             required,
+                            where_owner,
                         )
                     )[0]
                     and not (
@@ -2619,7 +2634,12 @@ class OBQCValidator:
                     "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
                     and (join.args.get("method") or "").upper() not in _BOUNDED_METHODS
                     and not keeps_unmatched(
-                        select, join, folds.compared.get(position), dialect, required
+                        select,
+                        join,
+                        folds.compared.get(position),
+                        dialect,
+                        required,
+                        where_owner,
                     ),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
@@ -2630,7 +2650,12 @@ class OBQCValidator:
                     # Whether the join may repeat the rows before it, and
                     # the joined table's (_repeated_sides).
                     "repeats": self._repeated_sides(
-                        join, select, folds.compared.get(position), dialect, required
+                        join,
+                        select,
+                        folds.compared.get(position),
+                        dialect,
+                        required,
+                        where_owner,
                     ),
                     # The ON condition as written and the names it uses, for a
                     # sketch that must keep the predicate the query states.
@@ -2789,7 +2814,7 @@ class OBQCValidator:
             dialect=dialect,
             merged=folds.read_at(),
         )
-        ties = self._where_ties(select, position, owner)
+        ties = self._where_ties(select, position, owner, folds.compared.get(position))
         if not ties:
             return
         named = self._relation_named_tables(where, alias_map, visible)
@@ -2853,20 +2878,21 @@ class OBQCValidator:
         relations += [join.this for join in select.args["joins"][: position + 1]]
         return {(relation.alias_or_name or "").lower() for relation in relations}
 
-    @classmethod
     def _where_ties(
-        cls,
+        self,
         select: exp.Select,
         position: int,
         owner: Callable[[str], str | None] | None = None,
+        compared: dict[str, list[str]] | None = None,
     ) -> list[exp.Expr]:
         """What WHERE ties the relation joined at *position* to one before it by.
 
         Its equalities, ``IS NOT DISTINCT FROM`` too, whatever each side makes
-        of its columns (``CAST(i.order_id AS BIGINT) = o.id``). Where there is
-        none and the join's own condition compares the two by nothing, any
-        test reading both, as in an ``ON``: ``i.order_id BETWEEN o.id AND
-        o.id``.
+        of its columns (``CAST(i.order_id AS BIGINT) = o.id``). With a
+        relation that no equality and nothing in the join's own condition
+        compares it with, any test reading both, as in an ``ON``: ``i.order_id
+        BETWEEN o.id AND o.id`` -- unless the join is by its primary key, so
+        that nothing is repeated (:meth:`_joined_by_key`).
 
         One with a relation joined later says nothing of which rows this join
         pairs: that join's rows are compared with this one's, and only that
@@ -2878,13 +2904,15 @@ class OBQCValidator:
             position: The join's index.
             owner: The name or alias an unqualified column is read through
                 (:meth:`_sole_owner`).
+            compared: What the join compares by USING or NATURAL: each column
+                -> the relations before it whose column that is.
         """
         joined = select.args["joins"][position].this
         where = select.args.get("where")
         if where is None or not isinstance(joined, exp.Table):
             return []
         key = (joined.alias or joined.name).lower()
-        within = cls._names_through(select, position)
+        within = self._names_through(select, position)
 
         def read(node: exp.Expr) -> set[str]:
             """The relations *node* reads, not those a subquery in it does."""
@@ -2902,7 +2930,10 @@ class OBQCValidator:
             }
 
         equal: list[exp.Expr] = []
-        other: list[exp.Expr] = []
+        other: list[tuple[exp.Expr, set[str]]] = []
+        # The relations the joined one is compared with by some equality, or
+        # by its own condition.
+        tied: set[str] = set()
         for test in where.find_all(exp.Predicate):
             # A test inside a nested subquery belongs to that scope.
             if test.find_ancestor(exp.Select) is not select:
@@ -2914,25 +2945,92 @@ class OBQCValidator:
                 left, right = read(test.this), read(test.expression)
                 if left and right and left != right:
                     equal.append(test)
+                    tied |= names
                     continue
-            other.append(test)
-        if equal:
-            return equal
+            other.append((test, names))
         join = select.args["joins"][position]
         on = join.args.get("on")
-        compares = join.args.get("using") or (
-            (join.args.get("method") or "").upper() == "NATURAL"
-        )
-        if compares or (
-            on is not None
-            and any(
-                key in names and len(names) > 1
-                for test in on.find_all(exp.Predicate)
-                for names in (read(test),)
-            )
+        for test in on.find_all(exp.Predicate) if on is not None else ():
+            if key in (names := read(test)):
+                tied |= names
+        if join.args.get("using") or (join.args.get("method") or "").upper() == (
+            "NATURAL"
         ):
-            return []
-        return other
+            readers = {name for names in (compared or {}).values() for name in names}
+            tied |= readers or within
+        untied = [test for test, names in other if names - tied - {key}]
+        if untied and self._joined_by_key(select, position, owner):
+            return equal
+        return equal + untied
+
+    def _joined_by_key(
+        self,
+        select: exp.Select,
+        position: int,
+        owner: Callable[[str], str | None] | None = None,
+    ) -> bool:
+        """Whether a row meets one row at most of the table joined at *position*.
+
+        Its whole primary key equals columns of the relations before it, of
+        its own kind of value: another may equal two keys.
+        """
+        joins = select.args["joins"]
+        from_ = select.args.get("from_") or select.args.get("from")
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in joins[: position + 1]]
+        ctes = {cte.alias_or_name.lower() for cte in select.root().find_all(exp.CTE)}
+        tables = {
+            relation.alias_or_name.lower(): self._declared_table(relation)
+            for relation in relations
+            if isinstance(relation, exp.Table)
+            and (relation.db or relation.name.lower() not in ctes)
+        }
+        joined = joins[position].this.alias_or_name.lower()
+        table = tables.get(joined)
+        if table is None or not table.primary_keys:
+            return False
+
+        def read(column: exp.Expr) -> tuple[str, str]:
+            """The relation of *column*, and the kind of value it holds."""
+            if not isinstance(column, exp.Column):
+                return "", ""
+            name = column.table.lower() or (owner and owner(column.name)) or ""
+            of = tables.get(name)
+            held = of.columns.get(column.name.lower()) if of is not None else None
+            return name, _value_kind(held) if held is not None else ""
+
+        where = select.args.get("where")
+        conditions = (
+            joins[position].args.get("on"),
+            where.this if where is not None else None,
+        )
+        fixed = set()
+        for test in (c for condition in conditions for c in conjuncts(condition)):
+            if not isinstance(test, exp.EQ):
+                continue
+            sides = (test.this.unnest(), test.expression.unnest())
+            for own, against in (sides, sides[::-1]):
+                (name, kind), (beside, its_kind) = read(own), read(against)
+                if name == joined != beside and beside and kind and kind == its_kind:
+                    fixed.add(own.name.lower())
+        return {key.lower() for key in table.primary_keys} <= fixed
+
+    def _declared_table(self, node: exp.Table) -> TableSchema | None:
+        """The ontology's table *node* names, if it is not one of another schema.
+
+        ``legacy.order_items`` is not the ``main.order_items`` the ontology
+        describes, and has none of its keys for certain. A schema the ontology
+        does not state is not held against a query that names one.
+        """
+        if self._schema_cache is None:
+            return None
+        table = self._schema_cache.tables.get(node.name.lower())
+        if table is None or not node.db or not table.schema_declared:
+            return table
+        declared = table.schema_name.lower()
+        # A schema of several parts, Dremio's folders, may be split over them.
+        path = ".".join(part.name for part in node.parts[:-1]).lower()
+        return table if declared in (node.db.lower(), path) else None
 
     def _read_named_columns(
         self,
@@ -3384,7 +3482,6 @@ class OBQCValidator:
         self, cte_refs: set[int], dialect: str = ""
     ) -> Callable[[exp.Table], Keyed | None]:
         """Keys and columns of a table reference, for :mod:`src.group_grain`."""
-        tables = self._schema_cache.tables if self._schema_cache else {}
         wide = self._wide_integers
         # (table, column) of every 128-bit integer column, in any schema:
         # which table a reference reads -- schema, catalog, search path --
@@ -3404,7 +3501,7 @@ class OBQCValidator:
         def catalog(node: exp.Table) -> Keyed | None:
             if self._is_cte_reference(node, cte_refs):
                 return None
-            table = tables.get(node.name.lower())
+            table = self._declared_table(node)
             if table is None:
                 return None
             name = node.name.lower()
@@ -3437,6 +3534,8 @@ class OBQCValidator:
         owner: Callable[[str], str | None] | None = None,
     ) -> _Comparisons:
         """Column-to-column equalities a join condition states.
+
+        ``IS NOT DISTINCT FROM`` too: it names the columns as ``=`` does.
 
         Only what is compared says which relationship a join uses: a filter
         such as ``c.code IS NOT NULL`` next to ``o.customer_id = c.id`` names
@@ -3479,7 +3578,7 @@ class OBQCValidator:
             return True
 
         comparisons = set()
-        for eq in condition.find_all(exp.EQ):
+        for eq in condition.find_all(exp.EQ, exp.NullSafeEQ):
             if eq.find_ancestor(exp.Select) is not scope:
                 continue
             if not holds_for_every_row(eq):
@@ -5739,7 +5838,7 @@ class OBQCValidator:
             or self._is_cte_reference(table, cte_refs)
         ):
             return False
-        known = self._schema_cache.tables.get(table.name.lower())
+        known = self._declared_table(table)
         return known is not None and column.lower() in {
             key.lower() for key in known.primary_keys
         }
@@ -5751,6 +5850,7 @@ class OBQCValidator:
         named: dict[str, list[str]] | None = None,
         dialect: str = "",
         required: Required | None = None,
+        owner: Callable[[str], str | None] | None = None,
     ) -> tuple[bool, bool]:
         """Whether *join* may repeat the rows before it, and the joined table's.
 
@@ -5763,9 +5863,10 @@ class OBQCValidator:
         join of which *select*'s WHERE keeps only the rows it did not match
         (``LEFT JOIN order_items i ... WHERE i.order_id IS NULL``) repeats
         none; *named* is what a USING or NATURAL join compares, and
-        *required* says which columns are never NULL.
+        *required* says which columns are never NULL, *owner* whose a bare
+        name is.
         """
-        if keeps_unmatched(select, join, named, dialect, required):
+        if keeps_unmatched(select, join, named, dialect, required, owner):
             return False, False
         kind = (join.args.get("kind") or "").upper()
         method = (join.args.get("method") or "").upper()

@@ -1137,7 +1137,7 @@ _EXACT_DECIMAL_DIALECTS = frozenset(
 _EXACT_DIGITS = 18
 
 
-def _literal_kind(node: exp.Expr, dialect: str = "") -> str:
+def literal_kind(node: exp.Expr, dialect: str = "") -> str:
     """The kind of value a literal is in *dialect*; "" when not certain.
 
     "text" for a string. A number is "approx" with an exponent
@@ -1174,7 +1174,7 @@ def _value_kind(subquery: exp.Subquery, catalog: Catalog, dialect: str = "") -> 
     if isinstance(value, (exp.Max, exp.Min, exp.AnyValue)):
         value = _unwrapped(value.this)
     if isinstance(value, exp.Literal):
-        return _literal_kind(value, dialect)
+        return literal_kind(value, dialect)
     if not isinstance(value, exp.Column) or isinstance(value.this, exp.Star):
         return ""
     name = value.name.lower()
@@ -1245,7 +1245,7 @@ def _equalities(
                 continue
             if isinstance(value, exp.Literal):
                 sources: list[Ref] | None = []
-                value_kind = _literal_kind(value, dialect)
+                value_kind = literal_kind(value, dialect)
             elif isinstance(value, exp.Query) and isinstance(
                 value.parent, exp.Subquery
             ):

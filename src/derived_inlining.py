@@ -70,6 +70,7 @@ from .group_grain import (
     expands,
     grouping_position,
     holds_star,
+    literal_kind,
     matched_table,
     matcher_pattern,
     only_tests,
@@ -208,7 +209,9 @@ def inlined(
             # Taken one at a time: each variant is a copy of the whole query.
             # Each choice of branches whole: with its outer joins inner too,
             # so that none goes unjudged for another's (_outer_joins_inner).
-            for variant in islice(_union_variants(tree), MAX_VARIANTS):
+            for variant in islice(
+                _union_variants(tree, kinds=kinds, dialect=dialect), MAX_VARIANTS
+            ):
                 written_in = _written_in(variant, dialect)
                 these.append(written_in)
                 inner = _outer_joins_inner(written_in, dialect, required)
@@ -393,6 +396,7 @@ def keeps_unmatched(
     named: Mapping[str, Collection[str]] | None = None,
     dialect: str = "",
     required: Required | None = None,
+    owner: Callable[[str], str | None] | None = None,
 ) -> bool:
     """Whether *select* keeps only the rows outer *join* did not match.
 
@@ -400,7 +404,8 @@ def keeps_unmatched(
     NULL`` returns each order without a line once: a column the join's
     equality compares is never NULL in a matched row, so none is returned.
     So with ``USING (order_id)``, and a column NATURAL compares; and with a
-    column that is NULL in no row of its table (*required*).
+    column that is NULL in no row of its table (*required*). A cast of a
+    column is NULL where the column is.
 
     Args:
         select: The SELECT.
@@ -412,13 +417,17 @@ def keeps_unmatched(
             is ``i.order_id``.
         required: Which columns of a table are never NULL
             (:data:`Required`); without it, none is known to be.
+        owner: The lower-cased name or alias of the relation an unqualified
+            column is read from; without it, such a column says nothing.
     """
 
     def ref(column: exp.Column) -> tuple[str, str]:
-        return (
-            _normal(column.args.get("table"), dialect),
-            _normal(column.this, dialect),
-        )
+        name = _normal(column.this, dialect)
+        if column.table:
+            return _normal(column.args.get("table"), dialect), name
+        read = owner(column.name) if owner is not None else None
+        tables = [key for key in nullable if key.lower() == read]
+        return (tables[0] if len(tables) == 1 else ""), name
 
     method = (join.args.get("method") or "").upper()
     if (join.kind or "").upper() not in ("", "OUTER") or method not in ("", "NATURAL"):
@@ -441,7 +450,7 @@ def keeps_unmatched(
         ref(column)
         for conjunct in conjuncts(join.args.get("on"))
         if isinstance(conjunct, exp.EQ)
-        for column in (conjunct.this.unnest(), conjunct.expression.unnest())
+        for column in (_uncast(conjunct.this), _uncast(conjunct.expression))
         if isinstance(column, exp.Column) and ref(column)[0] in nullable
     }
     using = {
@@ -457,7 +466,7 @@ def keeps_unmatched(
             conjunct.expression, exp.Null
         ):
             continue
-        column = conjunct.this.unnest()
+        column = _uncast(conjunct.this)
         if not isinstance(column, exp.Column) or ref(column)[0] not in nullable:
             continue
         table, name = ref(column)
@@ -474,7 +483,7 @@ def keeps_unmatched(
             # The joined relation's own column of the name.
             if name in using or readers:
                 return True
-        elif readers is not None and list(readers) == [column.table.lower()]:
+        elif readers is not None and list(readers) == [table.lower()]:
             # Of several folded before it, only the one it is compared with:
             # another may be NULL in a matched row.
             return True
@@ -518,7 +527,7 @@ def _never_null(relation: exp.Expr, column: str, required: Required) -> bool:
     outputs = [
         p for p in query.expressions if p.alias_or_name.lower() == column.lower()
     ]
-    value = outputs[0].unalias().unnest() if len(outputs) == 1 else None
+    value = _uncast(outputs[0].unalias()) if len(outputs) == 1 else None
     if not isinstance(value, exp.Column) or not value.table:
         return False
     return any(
@@ -2430,7 +2439,12 @@ def _expand(node: exp.Expr, env: dict[str, exp.Expr | None], budget: _Budget) ->
         _expand(child, env, budget)
 
 
-def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
+def _union_variants(
+    tree: exp.Expr,
+    depth: int = 0,
+    kinds: Kinds | None = None,
+    dialect: str = "",
+) -> Iterator[exp.Expr]:
     """*tree* once per choice of a branch for each UNION ALL read as a relation.
 
     The outermost union first: its chosen branch takes its place, under the
@@ -2447,6 +2461,11 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
     is a query of its own, judged as such. Nor is one that limits its rows
     (``LIMIT``, ``OFFSET``, ``FETCH``) replaced by a branch, which would drop
     the limit.
+
+    A union returns one type per output, to which it casts every branch's:
+    beside ``0::FLOAT``, two integer keys may be one value. So a column is
+    written cast where another branch, read or not, may return another kind
+    of value (:func:`_casts_columns`); *kinds* and *dialect* tell.
     """
     for index, subquery in enumerate(tree.find_all(exp.Subquery)):
         branches = _branches(subquery.this)
@@ -2455,11 +2474,13 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
         names = [projection.alias_or_name for projection in branches[0].selects]
         if any(len(branch.selects) != len(names) for branch in branches):
             continue
+        cast = _casts_columns(tree, branches, kinds, dialect)
+        every = branches
         # The rows of a branch no join can match are read by nothing.
         branches = [
             branch for branch in branches if not _is_unread(subquery, branch, names)
         ] or branches
-        labels = _labels(branches)
+        labels = _labels(branches, every)
         for branch in branches:
             variant = tree.copy()
             target = list(variant.find_all(exp.Subquery))[index]
@@ -2467,8 +2488,18 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
             renamed.set(
                 "expressions",
                 [
-                    exp.alias_(p.this if isinstance(p, exp.Alias) else p, name)
-                    for p, name in zip(renamed.selects, names, strict=True)
+                    exp.alias_(
+                        (
+                            exp.cast(p.unalias(), "double")
+                            if at in cast
+                            and isinstance(p.unalias().unnest(), exp.Column)
+                            else p.unalias()
+                        ),
+                        name,
+                    )
+                    for at, (p, name) in enumerate(
+                        zip(renamed.selects, names, strict=True)
+                    )
                 ],
             )
             for at in labels:
@@ -2481,9 +2512,95 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
             for node in marked if len(branches) > 1 else []:
                 node.meta[BRANCH_OF] = node.meta.get(BRANCH_OF, frozenset()) | {depth}
             target.set("this", renamed)
-            yield from _union_variants(variant, depth + 1)
+            yield from _union_variants(variant, depth + 1, kinds, dialect)
         return
     yield tree
+
+
+def _casts_columns(
+    tree: exp.Expr, branches: list[exp.Select], kinds: Kinds | None, dialect: str
+) -> set[int]:
+    """The outputs for which a union of *branches* may cast a column's values.
+
+    Those of which two branches may return another kind of value. A bare NULL
+    takes any type; ``NULL::FLOAT`` has its own. Without *kinds*, none.
+    """
+    if kinds is None:
+        return set()
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    return {
+        at
+        for at in range(len(branches[0].expressions))
+        if len(
+            {
+                _returned(branch.expressions[at], branch, kinds, ctes, dialect)
+                for branch in branches
+                if not isinstance(branch.expressions[at].unalias().unnest(), exp.Null)
+            }
+        )
+        > 1
+    }
+
+
+def _returned(
+    value: exp.Expr,
+    select: exp.Select,
+    kinds: Kinds,
+    ctes: Collection[str],
+    dialect: str,
+) -> str:
+    """What says the type of *value*, an output of *select*.
+
+    Its kind, where known; else the column of the table it is, or its text:
+    two outputs of one answer are of types a union casts between without
+    making two values one.
+    """
+    value = value.unalias().unnest()
+    if isinstance(value, exp.Cast):
+        return _type_kind(value.to) or value.sql()
+    if isinstance(value, exp.Neg):
+        value = value.this.unnest()
+    if isinstance(value, exp.Literal):
+        return literal_kind(value, dialect) or value.sql()
+    if not isinstance(value, exp.Column):
+        return f"{value.sql()} of {select.sql()}"
+    relation = next(
+        (r for r in _relation_holders_read(select) if r.alias_or_name == value.table),
+        None,
+    )
+    if isinstance(relation, exp.Table):
+        kind = _kind_of(value, {value.table: relation}, kinds, ctes)
+        return kind or f"{value.name} of {relation.db}.{relation.name}".lower()
+    inner = _branches(relation.this) if isinstance(relation, exp.Subquery) else []
+    names = [p.alias_or_name for p in inner[0].expressions] if inner else []
+    if names.count(value.name) == 1 and all(
+        len(branch.expressions) == len(names) for branch in inner
+    ):
+        at = names.index(value.name)
+        found = {
+            _returned(branch.expressions[at], branch, kinds, ctes, dialect)
+            for branch in inner
+            if not isinstance(branch.expressions[at].unalias().unnest(), exp.Null)
+        }
+        if len(found) == 1:
+            return found.pop()
+    return f"{value.sql()} of {select.sql()}"
+
+
+def _type_kind(to: exp.Expr) -> str:
+    """The kind of value a cast to *to* returns; "" where a union may merge it."""
+    if not isinstance(to, exp.DataType):
+        return ""
+    types = exp.DataType.Type
+    if to.this in (types.INT128, types.UINT128, types.INT256, types.UINT256):
+        return ""
+    if to.this in exp.DataType.INTEGER_TYPES or to.this == types.DECIMAL:
+        return "exact"
+    if to.this in (types.FLOAT, types.DOUBLE):
+        return "approx"
+    if to.this in exp.DataType.TEXT_TYPES:
+        return "text"
+    return "date" if to.this == types.DATE else ""
 
 
 def _is_unread(subquery: exp.Subquery, branch: exp.Select, names: list[str]) -> bool:
@@ -2579,13 +2696,15 @@ def _plain_pairing(join: exp.Join) -> bool:
     )
 
 
-def _labels(branches: list[exp.Select]) -> list[int]:
+def _labels(branches: list[exp.Select], every: list[exp.Select]) -> list[int]:
     """The outputs in which every one of *branches* returns another constant.
 
     ``'web' AS source`` and ``'store'``. All texts, compared as the loosest
     collation would -- case and padding aside, and ASCII only -- or all
     whole numbers short enough for any type to hold exactly: any other may be
-    equal where the database compares them.
+    equal where the database compares them. The union's other branches, of
+    *every* one, return a constant of that type there too, or a bare NULL:
+    beside a number, a database may make ``'01'`` and ``'1'`` numbers.
     """
     found = []
     for at in range(len(branches[0].expressions)):
@@ -2595,6 +2714,13 @@ def _labels(branches: list[exp.Select]) -> list[int]:
         texts = {value.is_string for value in values}
         names = {value.name.strip().lower() for value in values}
         if len(texts) != 1 or len(names) != len(values):
+            continue
+        beside = [branch.expressions[at].unalias().unnest() for branch in every]
+        if not all(
+            isinstance(value, exp.Null)
+            or (isinstance(value, exp.Literal) and value.is_string in texts)
+            for value in beside
+        ):
             continue
         if all(
             name.isascii()

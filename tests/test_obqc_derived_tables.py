@@ -371,6 +371,26 @@ def test_firmer_evidence_inside_replaces_a_guess_outside(
     assert finding["relationship"] == "orders.referrer_id -> customers.id"
 
 
+@pytest.mark.parametrize("operator", ["=", "IS NOT DISTINCT FROM"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "customers c JOIN orders o ON {}",
+        "customers c JOIN orders o ON o.total > 0 WHERE {}",
+        "customers c, orders o WHERE {}",
+    ],
+)
+def test_a_null_safe_equality_says_which_key_it_compares(
+    evidence: OBQCValidator, source: str, operator: str
+) -> None:
+    """The guessed customer_id, which warns; not the declared referrer_id."""
+    source = source.format(f"c.id {operator} o.customer_id")
+    result = evidence.validate(f"SELECT SUM(c.credit) FROM {source}", dialect="duckdb")
+    assert result.is_valid and _severities(result) == ["warning"]
+    (finding,) = result.fan_trap_findings
+    assert finding["assumed"] is True
+
+
 def test_a_join_moved_out_of_a_cte_keeps_the_key_it_compares(
     evidence: OBQCValidator,
 ) -> None:

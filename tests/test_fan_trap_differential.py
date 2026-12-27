@@ -614,3 +614,157 @@ def test_any_test_in_where_ties_a_join_as_in_on(
     sql = f"SELECT 1, SUM(o.total) FROM {source.format(test)}"
     assert _doubled(connection, sql), sql
     assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    ("beside", "passes"),
+    [
+        ("0::FLOAT AS item_id", False),
+        ("NULL::FLOAT AS item_id", False),
+        ("sin(0) AS item_id", False),
+        ("0 AS item_id", True),
+        ("NULL AS item_id", True),
+        ("0::BIGINT AS item_id", True),
+    ],
+)
+@pytest.mark.parametrize(
+    ("outputs", "tail"),
+    [("i.item_id, ", "GROUP BY i.item_id"), ("1, ", "WHERE i.item_id = 16777217")],
+)
+def test_a_union_casts_a_column_to_the_type_of_all_its_branches(
+    shop: tuple[Any, OBQCValidator], beside: str, passes: bool, outputs: str, tail: str
+) -> None:
+    """A branch no join matches still makes two integer keys one FLOAT."""
+    connection, validator = shop
+    sql = (
+        f"SELECT {outputs}SUM(o.total) FROM orders o JOIN (SELECT order_id, item_id "
+        f"FROM order_items UNION ALL BY NAME SELECT {beside}) i "
+        f"ON i.order_id = o.order_id {tail}"
+    )
+    if "sin" not in beside:  # a DOUBLE keeps these two keys apart
+        assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+def test_a_branch_s_own_rows_are_cast_too(shop: tuple[Any, OBQCValidator]) -> None:
+    connection, validator = shop
+    sql = (
+        "SELECT item_id, SUM(o.total) FROM (SELECT o.order_id, o.total, i.item_id "
+        "FROM orders o JOIN order_items i ON i.order_id = o.order_id "
+        "UNION ALL SELECT 9, 0, 0::FLOAT) o GROUP BY item_id"
+    )
+    assert _doubled(connection, sql)
+    assert not validator.validate(sql, "duckdb").is_valid
+
+
+@pytest.mark.parametrize(("unread", "passes"), [("NULL", True), ("5", False)])
+def test_labels_beside_another_type_are_not_trusted(
+    shop: tuple[Any, OBQCValidator], unread: str, passes: bool
+) -> None:
+    """Beside a number, a database may read '01' and '1' as one."""
+    _, validator = shop
+    lines = _TWO_LINES.format("'01'", "'1'")
+    sql = (
+        "SELECT i.source, SUM(o.total) FROM orders o "
+        f"JOIN ({lines} UNION ALL SELECT {unread}, NULL) i "
+        "ON i.order_id = o.order_id GROUP BY i.source"
+    )
+    assert validator.validate(sql, "duckdb").is_valid is passes
+
+
+@pytest.mark.parametrize(
+    ("table", "passes"),
+    [
+        ("order_items", True),
+        ("main.order_items", True),
+        ("memory.main.order_items", True),
+        ("legacy.order_items", False),
+        ("(SELECT * FROM legacy.order_items)", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN {} i "
+        "ON i.order_id = o.order_id WHERE i.item_id IS NULL",
+        "SELECT i.item_id, SUM(o.total) FROM orders o LEFT JOIN {} i "
+        "ON i.order_id = o.order_id GROUP BY i.item_id",
+    ],
+)
+def test_a_key_is_its_own_schema_s_alone(
+    shop: tuple[Any, OBQCValidator], query: str, table: str, passes: bool
+) -> None:
+    """The ontology describes main.order_items, not legacy's."""
+    connection, validator = shop
+    cursor = connection.cursor()
+    cursor.execute("CREATE SCHEMA IF NOT EXISTS legacy")
+    cursor.execute(
+        "CREATE OR REPLACE TABLE legacy.order_items AS SELECT * FROM "
+        "(VALUES (NULL::INTEGER, 1, 1), (NULL, 1, 1)) t(item_id, order_id, qty)"
+    )
+    sql = query.format(table)
+    assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+@pytest.mark.parametrize(
+    ("source", "column", "passes"),
+    [
+        ("orders o LEFT JOIN order_items i USING (order_id)", "qty", False),
+        ("orders o LEFT JOIN customers_lines i USING (order_id)", "line_id", True),
+    ],
+)
+def test_a_bare_key_is_read_from_the_table_that_has_it(
+    source: str, column: str, passes: bool
+) -> None:
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    key = [
+        {
+            "column": "order_id",
+            "referenced_table": "orders",
+            "referenced_column": "order_id",
+        }
+    ]
+    generator.generate_from_schema(
+        [
+            _table("orders", ["order_id", "total"], "order_id", {}, []),
+            _table("order_items", ["item_id", "order_id", "qty"], "item_id", {}, key),
+            _table("customers_lines", ["line_id", "order_id"], "line_id", {}, key),
+        ]
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    sql = f"SELECT SUM(o.total) FROM {source} WHERE {column} IS NULL"
+    assert validator.validate(sql, "duckdb").is_valid is passes
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "orders p ON p.order_id = o.order_id JOIN order_items i "
+        "ON i.qty > 0 WHERE i.qty - i.qty + 1 = p.order_id AND {}",
+        "orders p ON p.order_id = o.order_id JOIN order_items i "
+        "ON i.qty <= p.order_id WHERE {}",
+    ],
+)
+def test_a_third_table_hides_no_range(
+    shop: tuple[Any, OBQCValidator], source: str
+) -> None:
+    """An equality with another table says nothing of the orders' range."""
+    connection, validator = shop
+    test = "i.order_id BETWEEN o.order_id AND o.order_id"
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN {source.format(test)}"
+    assert _doubled(connection, sql)
+    assert not validator.validate(sql, "duckdb").is_valid
+
+
+def test_a_range_beside_a_join_by_key_repeats_nothing(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    _, validator = shop
+    sql = (
+        "SELECT 1, SUM(i.qty) FROM orders o JOIN order_items i "
+        "ON i.order_id = o.order_id JOIN order_items z ON z.item_id = i.item_id "
+        "WHERE z.qty < o.total"
+    )
+    assert validator.validate(sql, "duckdb").is_valid
