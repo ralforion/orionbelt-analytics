@@ -155,7 +155,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in parentheses, and a branch narrowed to one line no longer proves the
   union holds one: the other branches may repeat its order -- unless the
   query groups by a constant that tells them apart (`'web' AS source`,
-  `'store'`). `UNION ALL BY NAME` is read by its names, and a relation
+  `'store'`), as it is or as text, or `WHERE` compares it with one; a branch
+  whose join column is NULL is left out, as no join matches it. `UNION ALL BY NAME` is read by its names, and a relation
   beside or of an `ASOF` join like any other. A relation
   that joins tables and generates rows (`UNNEST` in its output), one made
   by `COLUMNS(* ...)`, and one whose constant output the query groups by are
@@ -204,13 +205,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OBQC writes the relation into its reader. Nor does an outer join repeat a
   row where `WHERE` keeps only those it did not match (`orders o LEFT JOIN
   order_items i ... WHERE i.order_id IS NULL`), to a table or a relation
-  filtering one, by `ON`, `USING` or `NATURAL`. A `SEMI`, `ANTI` or `ASOF`
+  filtering one, by `ON`, `USING` or `NATURAL`; the column tested may also be
+  in the joined table's primary key. A `SEMI`, `ANTI` or `ASOF`
   join no longer keeps OBQC from proving that a grouping holds each row
   once.
 - **OBQC reads a join's `WHERE` beside its `ON`.** `orders o JOIN order_items
   i ON i.qty > 0 WHERE i.order_id = o.id` repeats each order per line, but
   only the `ON` was read, which ties the lines to nothing, and the inflated
-  total passed. An equality in `WHERE` ties the later of the two relations it
+  total passed. So do a cast, `IS NOT DISTINCT FROM` and, where nothing else
+  ties the join, any test of both tables. An equality in `WHERE` ties the later of the two relations it
   compares, so an earlier one-to-one join is no longer blocked for it, and
   the columns it compares say which relationship a comma join uses.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after

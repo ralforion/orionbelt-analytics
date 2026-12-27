@@ -455,3 +455,162 @@ def test_an_anti_join_reads_the_column_it_compares(
     )
     assert _doubled(connection, sql)
     assert not validator.validate(sql, "duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    ("outputs", "tail"),
+    [
+        ("CAST(i.source AS INTEGER) AS s, ", "GROUP BY CAST(i.source AS INTEGER)"),
+        ("CAST(i.source AS INTEGER) AS s, ", "GROUP BY ALL"),
+        ("CAST(CAST(i.source AS INTEGER) AS TEXT) AS s, ", "GROUP BY 1"),
+        ("1, ", "WHERE i.source = 1"),
+        ("1, ", "WHERE i.source = i.source"),
+        # Another union's branch: its next one returns the other label.
+        (
+            "1, ",
+            "CROSS JOIN (SELECT '01' AS t UNION ALL SELECT '1') u "
+            "WHERE i.source = u.t",
+        ),
+    ],
+)
+def test_labels_a_query_makes_one_value_tell_nothing_apart(
+    shop: tuple[Any, OBQCValidator], outputs: str, tail: str
+) -> None:
+    """'01' and '1' are one integer: both branches are in one group."""
+    connection, validator = shop
+    lines = _TWO_LINES.format("'01'", "'1'")
+    sql = (
+        f"SELECT {outputs}SUM(o.total) FROM orders o "
+        f"JOIN ({lines}) i ON i.order_id = o.order_id {tail}"
+    )
+    assert _doubled(connection, sql), sql
+    assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize("tail", ["GROUP BY CAST(i.source AS TEXT)", "GROUP BY ALL"])
+def test_a_label_as_text_still_tells_them_apart(
+    shop: tuple[Any, OBQCValidator], tail: str
+) -> None:
+    _, validator = shop
+    lines = _TWO_LINES.format("'01'", "'1'")
+    sql = (
+        "SELECT CAST(i.source AS TEXT), SUM(o.total) FROM orders o "
+        f"JOIN ({lines}) i ON i.order_id = o.order_id {tail}"
+    )
+    assert validator.validate(sql, "duckdb").is_valid
+
+
+_NO_KEY = (
+    "(SELECT order_id FROM order_items WHERE item_id = 16777216 "
+    "UNION ALL BY NAME SELECT item_id FROM order_items WHERE item_id = 16777217)"
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "passes"),
+    [
+        (f"orders o LEFT JOIN {_NO_KEY} i ON i.order_id = o.order_id", True),
+        (f"orders o LEFT JOIN {_NO_KEY} i USING (order_id)", True),
+        (f"orders o, {_NO_KEY} i WHERE i.order_id = o.order_id", True),
+        (f"{_NO_KEY} i RIGHT JOIN orders o ON i.order_id = o.order_id", True),
+        (
+            f"orders o JOIN (SELECT * FROM {_NO_KEY} n) i ON i.order_id = o.order_id",
+            True,
+        ),
+        # A row without an order is matched here.
+        (
+            f"orders o JOIN {_NO_KEY} i "
+            "ON i.order_id = o.order_id OR i.order_id IS NULL",
+            False,
+        ),
+    ],
+)
+def test_a_branch_no_join_can_match_repeats_nothing(
+    shop: tuple[Any, OBQCValidator], source: str, passes: bool
+) -> None:
+    """Its order_id, filled in by name, is NULL, which equals none."""
+    connection, validator = shop
+    sql = f"SELECT 1, SUM(o.total) FROM {source}"
+    assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+@pytest.mark.parametrize(
+    ("source", "passes"),
+    [
+        ("orders o LEFT JOIN order_items i USING (order_id) WHERE I.order_id", True),
+        ("orders o LEFT JOIN order_items i USING (order_id) WHERE i.item_id", True),
+        (
+            "order_items i RIGHT JOIN orders o ON i.order_id = o.order_id "
+            "WHERE i.item_id",
+            True,
+        ),
+        (
+            "orders o LEFT JOIN (SELECT * FROM order_items WHERE qty = 1) i "
+            "USING (order_id) WHERE i.item_id",
+            True,
+        ),
+        # No key, a CTE of the table's name, a key an earlier join left NULL.
+        (
+            "orders o LEFT JOIN (SELECT order_id, NULLIF(qty, 1) AS qty "
+            "FROM order_items) i USING (order_id) WHERE i.qty",
+            False,
+        ),
+        (
+            "orders o LEFT JOIN (SELECT order_id, NULL AS item_id "
+            "FROM order_items) i USING (order_id) WHERE i.item_id",
+            False,
+        ),
+        (
+            "order_items z LEFT JOIN order_items i ON i.item_id = z.item_id + 99 "
+            "RIGHT JOIN orders o ON o.order_id = z.order_id WHERE i.item_id",
+            False,
+        ),
+    ],
+)
+def test_a_key_that_is_null_was_not_matched(
+    shop: tuple[Any, OBQCValidator], source: str, passes: bool
+) -> None:
+    connection, validator = shop
+    sql = f"SELECT 1, SUM(o.total) FROM {source} IS NULL"
+    assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+def test_a_key_that_may_be_null_says_nothing(shop: tuple[Any, OBQCValidator]) -> None:
+    """BigQuery enforces no primary key, and compares an alias as written."""
+    _, validator = shop
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN order_items i "
+        "ON i.order_id = o.order_id WHERE i.item_id IS NULL"
+    )
+    assert validator.validate(sql, "postgres").is_valid
+    assert not validator.validate(sql, "bigquery").is_valid
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "CAST(i.order_id AS BIGINT) = o.order_id",
+        "i.order_id IS NOT DISTINCT FROM o.order_id",
+        "i.order_id + 0 = o.order_id",
+        "i.order_id - o.order_id = 0",
+        "i.order_id BETWEEN o.order_id AND o.order_id",
+    ],
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "orders o JOIN order_items i ON i.qty > 0 WHERE {}",
+        "orders o LEFT JOIN order_items i ON i.qty > 0 WHERE {}",
+        "orders o, order_items i WHERE {}",
+        "orders o JOIN (SELECT * FROM order_items WHERE qty > 0) i ON TRUE WHERE {}",
+    ],
+)
+def test_any_test_in_where_ties_a_join_as_in_on(
+    shop: tuple[Any, OBQCValidator], source: str, test: str
+) -> None:
+    connection, validator = shop
+    sql = f"SELECT 1, SUM(o.total) FROM {source.format(test)}"
+    assert _doubled(connection, sql), sql
+    assert not validator.validate(sql, "duckdb").is_valid, sql

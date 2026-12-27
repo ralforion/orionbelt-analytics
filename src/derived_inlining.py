@@ -56,7 +56,7 @@ from functools import partial as partial_call
 from itertools import islice
 
 from sqlglot import exp
-from sqlglot.dialects.dialect import DialectType
+from sqlglot.dialects.dialect import Dialect, DialectType
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
@@ -100,6 +100,10 @@ Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
 #: an exact or approximate number, text, a date ... -- "" where it is not
 #: known (:func:`_plain_folds`).
 Kinds = Mapping[str, Mapping[str, Mapping[str, str]]]
+
+#: Whether the column of a name of a table is NULL in no row of it, as its
+#: declared primary key is (:func:`keeps_unmatched`).
+Required = Callable[[exp.Table, str], bool]
 
 #: {schema: {table: the columns its star returns}}, for the tables whose star
 #: is known: written out as these, in the schema's order of them. A star over
@@ -157,6 +161,7 @@ def inlined(
     schema: Schema | None = None,
     visible: Visible | None = None,
     kinds: Kinds | None = None,
+    required: Required | None = None,
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -173,6 +178,7 @@ def inlined(
             it.
         kinds: The kind of value each of *schema*'s columns holds
             (:data:`Kinds`), for a column two joined columns fold into.
+        required: Which columns of a table are never NULL (:data:`Required`).
 
     Returns:
         The query with its relations written in: once, or -- when it reads
@@ -205,7 +211,7 @@ def inlined(
             for variant in islice(_union_variants(tree), MAX_VARIANTS):
                 written_in = _written_in(variant, dialect)
                 these.append(written_in)
-                inner = _outer_joins_inner(written_in)
+                inner = _outer_joins_inner(written_in, dialect, required)
                 if inner is not None:
                     these.append(_written_in(inner, dialect))
         except _FAILURES as error:
@@ -295,7 +301,9 @@ def _show_pairing(tree: exp.Expr) -> None:
             join.set("kind", kind)
 
 
-def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
+def _outer_joins_inner(
+    tree: exp.Expr, dialect: str = "", required: Required | None = None
+) -> exp.Expr | None:
     """A copy of *tree* whose outer joins beside a relation of joins are inner.
 
     sqlglot writes no relation in across an outer join -- one joined
@@ -319,7 +327,7 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
             if (join.side or "").upper() in ("LEFT", "RIGHT", "FULL")
             and (join.kind or "").upper() in ("", "OUTER")
             and not join.args.get("method")
-            and not _anti_join(select, join)
+            and not _anti_join(select, join, dialect, table_requires)
         ]
         if outer and any(
             isinstance(relation, exp.Subquery) and _joins_tables(relation.this)
@@ -327,6 +335,13 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
         ):
             return outer
         return []
+
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+
+    def table_requires(table: exp.Table, column: str) -> bool:
+        if required is None or (not table.db and table.name.lower() in ctes):
+            return False
+        return required(table, column)
 
     if not any(flipped(select) for select in tree.find_all(exp.Select)):
         return None
@@ -338,7 +353,12 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
     return copy
 
 
-def _anti_join(select: exp.Select, join: exp.Join) -> bool:
+def _anti_join(
+    select: exp.Select,
+    join: exp.Join,
+    dialect: str = "",
+    required: Required | None = None,
+) -> bool:
     """Whether outer *join* keeps only the rows it did not match, of no repeats.
 
     As :func:`keeps_unmatched` says, and made inner it would keep no row at
@@ -348,7 +368,7 @@ def _anti_join(select: exp.Select, join: exp.Join) -> bool:
     JOIN order_items m``, is.
     """
     _, kept = _outer_sides(select, join)
-    return keeps_unmatched(select, join) and not any(
+    return keeps_unmatched(select, join, None, dialect, required) and not any(
         isinstance(relation, exp.Subquery)
         and relation.alias_or_name in kept
         and _joins_tables(relation.this)
@@ -371,13 +391,16 @@ def keeps_unmatched(
     select: exp.Select,
     join: exp.Join,
     named: Mapping[str, Collection[str]] | None = None,
+    dialect: str = "",
+    required: Required | None = None,
 ) -> bool:
     """Whether *select* keeps only the rows outer *join* did not match.
 
     ``LEFT JOIN order_items i ON i.order_id = o.order_id WHERE i.order_id IS
     NULL`` returns each order without a line once: a column the join's
     equality compares is never NULL in a matched row, so none is returned.
-    So with ``USING (order_id)``, and a column NATURAL compares.
+    So with ``USING (order_id)``, and a column NATURAL compares; and with a
+    column that is NULL in no row of its table (*required*).
 
     Args:
         select: The SELECT.
@@ -385,21 +408,49 @@ def keeps_unmatched(
         named: What *join* compares by USING or NATURAL: each column -> the
             relations before it whose column that is
             (:attr:`src.group_grain.Folds.compared`).
+        dialect: The sqlglot dialect, which decides whether ``I.order_id``
+            is ``i.order_id``.
+        required: Which columns of a table are never NULL
+            (:data:`Required`); without it, none is known to be.
     """
+
+    def ref(column: exp.Column) -> tuple[str, str]:
+        return (
+            _normal(column.args.get("table"), dialect),
+            _normal(column.this, dialect),
+        )
+
     method = (join.args.get("method") or "").upper()
     if (join.kind or "").upper() not in ("", "OUTER") or method not in ("", "NATURAL"):
         return False
-    nullable, _ = _outer_sides(select, join)
-    if not nullable:
+    side = (join.side or "").upper()
+    if side not in ("LEFT", "RIGHT"):
         return False
+    before: list[exp.Join] = []
+    for other in select.args.get("joins") or []:
+        if other is join:
+            break
+        before.append(other)
+    from_ = _arg(select, "from")
+    earlier = ([from_.this] if from_ is not None else []) + [j.this for j in before]
+    nullable = {
+        _normal_name(relation, dialect): relation
+        for relation in ([join.this] if side == "LEFT" else earlier)
+    }
     compared = {
-        (column.table, column.name)
+        ref(column)
         for conjunct in conjuncts(join.args.get("on"))
         if isinstance(conjunct, exp.EQ)
         for column in (conjunct.this.unnest(), conjunct.expression.unnest())
-        if isinstance(column, exp.Column) and column.table in nullable
+        if isinstance(column, exp.Column) and ref(column)[0] in nullable
     }
-    using = {column.name for column in join.args.get("using") or []}
+    using = {
+        _normal(column.this if isinstance(column, exp.Column) else column, dialect)
+        for column in join.args.get("using") or []
+    }
+    # Before a RIGHT join, a column that is never NULL in its table may be in
+    # a row an earlier outer join did not match.
+    whole = side == "LEFT" or not any(other.side for other in before)
     where = _arg(select, "where")
     for conjunct in conjuncts(where.this if where is not None else None):
         if not isinstance(conjunct, exp.Is) or not isinstance(
@@ -407,20 +458,73 @@ def keeps_unmatched(
         ):
             continue
         column = conjunct.this.unnest()
-        if not isinstance(column, exp.Column) or column.table not in nullable:
+        if not isinstance(column, exp.Column) or ref(column)[0] not in nullable:
             continue
-        if (column.table, column.name) in compared:
+        table, name = ref(column)
+        if (table, name) in compared:
+            return True
+        if (
+            whole
+            and required is not None
+            and _never_null(nullable[table], column.name, required)
+        ):
             return True
         readers = (named or {}).get(column.name.lower())
-        if (join.side or "").upper() == "LEFT":
+        if side == "LEFT":
             # The joined relation's own column of the name.
-            if column.name in using or readers:
+            if name in using or readers:
                 return True
         elif readers is not None and list(readers) == [column.table.lower()]:
             # Of several folded before it, only the one it is compared with:
             # another may be NULL in a matched row.
             return True
     return False
+
+
+def _normal(name: exp.Expr | None, dialect: str) -> str:
+    """*name* as *dialect* compares it: case and quotes as they count there."""
+    if not isinstance(name, exp.Identifier):
+        return name.name if name is not None else ""
+    normal: exp.Expr = Dialect.get_or_raise(dialect or None).normalize_identifier(
+        name.copy()
+    )
+    return normal.name
+
+
+def _normal_name(relation: exp.Expr, dialect: str) -> str:
+    """The name *relation* is read by, as :func:`_normal` has it."""
+    alias = relation.args.get("alias")
+    name = alias.this if isinstance(alias, exp.TableAlias) else None
+    if name is None and isinstance(relation, exp.Table):
+        name = relation.this
+    return _normal(name, dialect) if name is not None else relation.alias_or_name
+
+
+def _never_null(relation: exp.Expr, column: str, required: Required) -> bool:
+    """Whether *column* of *relation* is a column of a table that is never NULL.
+
+    Also through a relation that keeps its rows and has no outer join.
+    """
+    alias = relation.args.get("alias")
+    if isinstance(alias, exp.TableAlias) and alias.args.get("columns"):
+        return False
+    if isinstance(relation, exp.Table):
+        return required(relation, column)
+    query = relation.this if isinstance(relation, exp.Subquery) else None
+    if not isinstance(query, exp.Select) or not keeps_rows(query):
+        return False
+    if any(join.side for join in query.args.get("joins") or []):
+        return False
+    outputs = [
+        p for p in query.expressions if p.alias_or_name.lower() == column.lower()
+    ]
+    value = outputs[0].unalias().unnest() if len(outputs) == 1 else None
+    if not isinstance(value, exp.Column) or not value.table:
+        return False
+    return any(
+        inner.alias_or_name == value.table and _never_null(inner, value.name, required)
+        for inner in _relation_holders_read(query)
+    )
 
 
 def conjuncts(condition: exp.Expr | None) -> list[exp.Expr]:
@@ -2351,6 +2455,10 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
         names = [projection.alias_or_name for projection in branches[0].selects]
         if any(len(branch.selects) != len(names) for branch in branches):
             continue
+        # The rows of a branch no join can match are read by nothing.
+        branches = [
+            branch for branch in branches if not _is_unread(subquery, branch, names)
+        ] or branches
         labels = _labels(branches)
         for branch in branches:
             variant = tree.copy()
@@ -2366,12 +2474,109 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
             for at in labels:
                 label = renamed.expressions[at].unalias()
                 label.meta[LABEL_OF] = label.meta.get(LABEL_OF, frozenset()) | {depth}
-            for table in renamed.find_all(exp.Table):
-                table.meta[BRANCH_OF] = table.meta.get(BRANCH_OF, frozenset()) | {depth}
+            marked = [
+                *renamed.find_all(exp.Table),
+                *(v for p in renamed.expressions for v in p.find_all(exp.Literal)),
+            ]
+            for node in marked if len(branches) > 1 else []:
+                node.meta[BRANCH_OF] = node.meta.get(BRANCH_OF, frozenset()) | {depth}
             target.set("this", renamed)
             yield from _union_variants(variant, depth + 1)
         return
     yield tree
+
+
+def _is_unread(subquery: exp.Subquery, branch: exp.Select, names: list[str]) -> bool:
+    """Whether the rows of *branch* change nothing in the query reading *subquery*.
+
+    It returns NULL where another branch returns the ``order_id`` the lines
+    are joined by (``UNION ALL BY NAME`` fills it in), and NULL equals none.
+    """
+    for name, projection in zip(names, branch.expressions, strict=True):
+        value = _uncast(projection.unalias())
+        if isinstance(value, exp.Null) and _drops_null(subquery, name):
+            return True
+    return False
+
+
+def _uncast(value: exp.Expr) -> exp.Expr:
+    """*value* out of its casts and parentheses: NULL if and as it is."""
+    value = value.unnest()
+    while isinstance(value, exp.Cast) and not isinstance(value, exp.TryCast):
+        value = value.this.unnest()
+    return value
+
+
+def _drops_null(relation: exp.Subquery, column: str) -> bool:
+    """Whether the rows of *relation* with a NULL *column* change nothing.
+
+    Its reader keeps none: ``WHERE`` or the ``ON`` of a join that keeps no
+    unmatched row of it requires *column* to equal something. Or it passes
+    *column* on to a reader that keeps none.
+    """
+    holder = relation.parent
+    select = holder.parent if isinstance(holder, (exp.From, exp.Join)) else None
+    alias = relation.args.get("alias")
+    if not isinstance(select, exp.Select) or (alias and alias.args.get("columns")):
+        return False
+    name = relation.alias_or_name
+    joins = select.args.get("joins") or []
+
+    def requires(condition: exp.Expr | None) -> bool:
+        for test in conjuncts(condition):
+            if not isinstance(test, exp.EQ):
+                continue
+            sides = [_uncast(side) for side in (test.this, test.expression)]
+            if all(isinstance(s, (exp.Column, exp.Literal)) for s in sides) and any(
+                isinstance(s, exp.Column) and s.table == name and s.name == column
+                for s in sides
+            ):
+                return True
+        return False
+
+    if isinstance(holder, exp.Join):
+        # Joined by it, such a row matches none before it.
+        if (holder.side or "").upper() in ("", "LEFT") and requires(
+            holder.args.get("on")
+        ):
+            return True
+        if not _plain_pairing(holder):
+            return False  # it may be the one row matched, in another's place
+    if any((join.args.get("method") or "").upper() == "POSITIONAL" for join in joins):
+        return False
+    where = _arg(select, "where")
+    if requires(where.this if where is not None else None):
+        return True
+    behind = isinstance(holder, exp.From)
+    for join in joins:
+        if join is holder:
+            behind = True
+        elif (
+            behind
+            and (join.side or "").upper() in ("", "RIGHT")
+            and (join.kind or "").upper() != "ANTI"
+            and requires(join.args.get("on"))
+        ):
+            return True
+    if not keeps_rows(select) or not isinstance(select.parent, exp.Subquery):
+        return False
+    return any(
+        isinstance(value := projection.unalias().unnest(), exp.Column)
+        and value.table == name
+        and value.name == column
+        and _drops_null(select.parent, projection.alias_or_name)
+        for projection in select.expressions
+    )
+
+
+def _plain_pairing(join: exp.Join) -> bool:
+    """Whether *join* pairs a row with every row it matches, inner or outer."""
+    return not join.args.get("method") and (join.kind or "").upper() in (
+        "",
+        "INNER",
+        "CROSS",
+        "OUTER",
+    )
 
 
 def _labels(branches: list[exp.Select]) -> list[int]:
@@ -2379,7 +2584,8 @@ def _labels(branches: list[exp.Select]) -> list[int]:
 
     ``'web' AS source`` and ``'store'``. All texts, compared as the loosest
     collation would -- case and padding aside, and ASCII only -- or all
-    whole numbers: any other may be equal where the database compares them.
+    whole numbers short enough for any type to hold exactly: any other may be
+    equal where the database compares them.
     """
     found = []
     for at in range(len(branches[0].expressions)):
@@ -2392,7 +2598,10 @@ def _labels(branches: list[exp.Select]) -> list[int]:
             continue
         if all(
             name.isascii()
-            and (True in texts or (name.isdigit() and name == str(int(name))))
+            and (
+                True in texts
+                or (name.isdigit() and len(name) < 8 and name == str(int(name)))
+            )
             for name in names
         ):
             found.append(at)
@@ -2897,13 +3106,57 @@ def _constants_ungrouped(tree: exp.Expr) -> None:
             for projection in select.expressions
             if projection.find(exp.AggFunc) is None
         ]
-        constants = [_constant(key.unalias(), select) for key in keys]
+        constants = [_constant_key(key.unalias(), select) for key in keys]
         if keys and all(constant is not None for constant in constants):
             group.set("all", None)
             group.set(
                 "expressions",
-                [exp.cast(c.copy(), "text") for c in constants if c is not None],
+                [c for c in constants if c is not None],
             )
+
+
+def _constant_key(key: exp.Expr, select: exp.Select) -> exp.Expr | None:
+    """*key* of *select* as a constant no position is read from, if it is one.
+
+    An expression of constants is one too, here or in a relation read:
+    ``CAST(i.source AS INTEGER)``.
+    """
+    constant = _constant(key, select)
+    if constant is not None:
+        return exp.cast(constant.copy(), "text")
+    if isinstance(key, exp.Column):
+        found = _output_read(key, select)
+        return _constant_key(*found) if found is not None else None
+    if isinstance(key, exp.Literal) or key.find(
+        exp.Query, exp.Star, exp.AggFunc, exp.Window, *ROW_GENERATORS
+    ):
+        return None
+    written = key.copy()
+    for column, copied in zip(
+        list(key.find_all(exp.Column)), list(written.find_all(exp.Column)), strict=True
+    ):
+        # A literal as it is: cast to text, a number is no number.
+        value = _constant(column, select) or _constant_key(column, select)
+        if value is None:
+            return None
+        copied.replace(exp.paren(value.copy()))
+    return written
+
+
+def _output_read(
+    column: exp.Column, select: exp.Select
+) -> tuple[exp.Expr, exp.Select] | None:
+    """The output *column* of *select* reads, and the relation's SELECT it is of."""
+    for relation in _relation_holders_read(select):
+        if column.table and relation.alias_or_name == column.table:
+            query = relation.this if isinstance(relation, exp.Subquery) else None
+            if not isinstance(query, exp.Select):
+                return None
+            for projection in query.expressions:
+                if projection.alias_or_name == column.name:
+                    return projection.unalias(), query
+            return None
+    return None
 
 
 def _columns_in(clause: exp.Expr) -> list[exp.Column]:
@@ -2917,26 +3170,11 @@ def _columns_in(clause: exp.Expr) -> list[exp.Column]:
 
 def _constant(value: exp.Expr, select: exp.Select) -> exp.Expr | None:
     """The literal *value* is in *select*, through the relations it reads."""
-    while isinstance(value, exp.Column) and value.table:
-        relation = next(
-            (
-                r
-                for r in _relation_holders_read(select)
-                if r.alias_or_name == value.table
-            ),
-            None,
-        )
-        if not isinstance(relation, exp.Subquery) or not isinstance(
-            relation.this, exp.Select
-        ):
+    while isinstance(value, exp.Column):
+        found = _output_read(value, select)
+        if found is None:
             return None
-        select = relation.this
-        output = next(
-            (p for p in select.expressions if p.alias_or_name == value.name), None
-        )
-        if output is None:
-            return None
-        value = output.unalias()
+        value, select = found
     return value if isinstance(value, exp.Literal) or value.is_number else None
 
 

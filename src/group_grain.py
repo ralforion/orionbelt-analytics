@@ -144,7 +144,8 @@ UNPLACED = "_oba_unplaced"
 
 #: The key of a table's ``meta`` naming the UNION ALLs it is written in for,
 #: as one branch of each (:mod:`src.derived_inlining`): the others' rows are
-#: beside it, though the query judged does not show them.
+#: beside it, though the query judged does not show them. Of a constant's too:
+#: the others may return another value in its place.
 BRANCH_OF = "oba_branch_of"
 
 
@@ -634,11 +635,19 @@ def _unions(select: exp.Select) -> dict[str, frozenset[int]]:
 
 
 def _told_apart(select: exp.Select) -> frozenset[int]:
-    """The UNION ALLs of which each group of *select* holds one branch's rows."""
+    """The UNION ALLs of which each group of *select* holds one branch's rows.
+
+    Those grouped by a label as it is or as text: another cast may make one
+    value of two labels, ``'01'`` and ``'1'`` as an integer. And those of
+    which ``WHERE`` compares a label with a constant of its own kind that the
+    query states there: with a number ``'01'`` and ``'1'`` both equal ``1``,
+    and a value that a union's branch returns, its own label too, may be
+    another in the next branch (:data:`BRANCH_OF`).
+    """
 
     def label(node: exp.Expr) -> frozenset[int]:
         value = node.unalias().unnest()
-        while isinstance(value, exp.Cast):
+        while isinstance(value, exp.Cast) and _is_unbounded_text(value.to):
             value = value.this.unnest()
         found: frozenset[int] = value.meta.get(LABEL_OF, frozenset())
         return found
@@ -654,9 +663,24 @@ def _told_apart(select: exp.Select) -> frozenset[int]:
     for test in _conjuncts(where.this if where is not None else None):
         if isinstance(test, exp.EQ):
             left, right = test.this.unnest(), test.expression.unnest()
-            if isinstance(left, exp.Literal) and isinstance(right, exp.Literal):
-                apart |= label(left) | label(right)
+            if (
+                isinstance(left, exp.Literal)
+                and isinstance(right, exp.Literal)
+                and left.is_string == right.is_string
+            ):
+                for of, stated in ((left, right), (right, left)):
+                    if not stated.meta.get(BRANCH_OF):
+                        apart |= label(of)
     return apart
+
+
+def _is_unbounded_text(to: exp.Expr) -> bool:
+    """Whether a cast to *to* keeps every text and whole number apart."""
+    return (
+        isinstance(to, exp.DataType)
+        and to.this in (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR)
+        and not to.expressions
+    )
 
 
 @dataclass(frozen=True)
