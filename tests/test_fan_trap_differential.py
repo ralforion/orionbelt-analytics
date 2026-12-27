@@ -209,3 +209,134 @@ def test_no_total_counted_twice_passes(
         if result.is_valid and not result.fan_trap_findings:
             passed.append(sql)
     assert passed == []
+
+
+#: What a CTE or derived table makes of the lines. Whatever it is called -- a
+#: CTE named after the table included -- its rows decide.
+_RELATIONS = {
+    "filter": "SELECT * FROM main.order_items WHERE qty > 0",
+    "one line": "SELECT * FROM main.order_items WHERE item_id = 3",
+    # One line a branch, both of one order.
+    "union": (
+        "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777216 "
+        "UNION ALL "
+        "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777217"
+    ),
+    "union in parentheses": (
+        "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777216 "
+        "UNION ALL (SELECT order_id, item_id FROM main.order_items WHERE item_id = 3 "
+        "UNION ALL "
+        "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777217)"
+    ),
+    "joined": (
+        "SELECT i.order_id, i.item_id FROM main.order_items i "
+        "JOIN main.orders m ON m.order_id = i.order_id"
+    ),
+    "left joined": (
+        "SELECT i.order_id, i.item_id FROM main.order_items i "
+        "LEFT JOIN main.orders m ON m.order_id = i.order_id"
+    ),
+    "generated": (
+        "SELECT order_id, item_id, UNNEST([1, 2]) AS n FROM main.order_items "
+        "WHERE item_id = 3"
+    ),
+    "joined, generated": (
+        "SELECT i.order_id, i.item_id, UNNEST([1, 2]) AS n FROM main.order_items i "
+        "JOIN main.orders m ON m.order_id = i.order_id WHERE i.item_id = 3"
+    ),
+    "joined, generated unnamed": (
+        "SELECT i.order_id, i.item_id, UNNEST([i.qty, 2]) FROM main.order_items i "
+        "JOIN main.orders m ON m.order_id = i.order_id WHERE i.item_id = 3"
+    ),
+    "left joined, generated": (
+        "SELECT i.order_id, i.item_id, UNNEST([1, 2]) AS n FROM main.order_items i "
+        "LEFT JOIN main.orders m ON m.order_id = i.order_id WHERE i.item_id = 3"
+    ),
+    "columns": "SELECT COLUMNS(*) FROM main.order_items",
+    "columns, key replaced": (
+        "SELECT COLUMNS(* REPLACE (3 AS item_id)) FROM main.order_items"
+    ),
+}
+_READERS = {
+    "comma": "orders o, {} i WHERE i.order_id = o.order_id",
+    "comma, first": "{} i, orders o WHERE i.order_id = o.order_id",
+    "cross": "orders o CROSS JOIN {} i WHERE i.order_id = o.order_id",
+    "on": "orders o JOIN {} i ON i.order_id = o.order_id WHERE TRUE",
+    "on a filter": "orders o JOIN {} i ON i.item_id > 0 WHERE i.order_id = o.order_id",
+    "left": "orders o LEFT JOIN {} i ON i.order_id = o.order_id WHERE TRUE",
+    "right": "{} i RIGHT JOIN orders o ON i.order_id = o.order_id WHERE TRUE",
+    "unmatched": (
+        "orders o LEFT JOIN {} i ON i.order_id = o.order_id WHERE i.order_id IS NULL"
+    ),
+}
+
+
+@pytest.mark.parametrize("called", ["order_items", "x", ""])
+@pytest.mark.parametrize("relation", list(_RELATIONS))
+def test_no_relation_hides_a_total_counted_twice(
+    shop: tuple[Any, OBQCValidator], relation: str, called: str
+) -> None:
+    connection, validator = shop
+    body = _RELATIONS[relation]
+    with_ = f"WITH {called} AS ({body}) " if called else ""
+    passed = []
+    ran = 0
+    for reader, (more, group) in itertools.product(
+        _READERS.values(),
+        [("", ""), (" AND i.item_id = 3", ""), ("", " GROUP BY i.item_id")],
+    ):
+        sql = (
+            f"{with_}SELECT 1, SUM(o.total) FROM "
+            f"{reader.format(called or f'({body})')}{more}{group}"
+        )
+        doubled = _doubled(connection, sql)
+        ran += doubled is not None
+        if doubled:
+            result = validator.validate(sql, "duckdb")
+            if result.is_valid and not result.fan_trap_findings:
+                passed.append(sql)
+    assert passed == []
+    assert ran == 3 * len(_READERS)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "order_items",
+        "(SELECT order_id FROM order_items WHERE qty > 1)",
+        "(SELECT * FROM order_items)",
+    ],
+)
+@pytest.mark.parametrize("measure", ["SUM(o.total)", "COUNT(*)"])
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "orders o LEFT JOIN {} i ON i.order_id = o.order_id",
+        "{} i RIGHT JOIN orders o ON i.order_id = o.order_id",
+    ],
+)
+def test_a_total_of_the_unmatched_orders_passes(
+    shop: tuple[Any, OBQCValidator], lines: str, measure: str, reader: str
+) -> None:
+    """Each order without a line, once: no fan-trap, not even a warning."""
+    _, validator = shop
+    sql = f"SELECT {measure} FROM {reader.format(lines)} WHERE i.order_id IS NULL"
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and not result.fan_trap_findings, sql
+    # Of a column a matched line may leave empty, it says nothing.
+    kept = sql.replace("i.order_id IS NULL", "i.qty IS NULL")
+    if measure != "COUNT(*)" and "SELECT order_id" not in lines:
+        assert validator.validate(kept, "duckdb").fan_trap_findings, kept
+
+
+def test_a_branch_keeps_its_own_rows_once(shop: tuple[Any, OBQCValidator]) -> None:
+    """The line's own quantity, each branch's rows summed once: no other
+    branch repeats them."""
+    _, validator = shop
+    sql = (
+        "SELECT o.order_id, SUM(i.qty) FROM (SELECT * FROM order_items WHERE qty = 1 "
+        "UNION ALL SELECT * FROM order_items WHERE qty = 2) i "
+        "JOIN orders o ON o.order_id = i.order_id GROUP BY o.order_id"
+    )
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and not result.fan_trap_findings

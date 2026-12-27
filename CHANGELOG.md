@@ -151,7 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line passed: it is now judged with the outer join made inner, which
   repeats a matched row as often, unless `WHERE` keeps only the rows it
   did not match (`WHERE i.order_id IS NULL`) and those are no relation of
-  joins' own; every choice of a union's branches is judged so. Tests run such queries on DuckDB itself. A name two columns of one table share but for case
+  joins' own; every choice of a union's branches is judged so, also of one
+  in parentheses, and a branch narrowed to one line no longer proves the
+  union holds one: the other branches may repeat its order. A relation
+  that joins tables and generates rows (`UNNEST` in its output), one made
+  by `COLUMNS(* ...)`, and one whose constant output the query groups by are
+  written into their reader too. Tests run such queries on DuckDB itself.
+  A name two columns of one table share but for case
   (ClickHouse's `Item_ID` and `item_id`) proves no key, and a primary key
   over it is none. And a left-out column no longer comes back from a star in the
   personal-data check, while a query naming it, or ClickHouse's
@@ -162,7 +168,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name its alias's `\0` or `\1` makes, which `RENAME` may rename, two of
   one name read apart as `x` and `x_1`, a column a `USING` or `NATURAL`
   join folds once, as `*` returns it, and another relation's of the name
-  apart), its
+  apart; `COLUMNS(* EXCLUDE (...) REPLACE (...))` as what its star
+  returns, a replaced column holding the replacement's value), its
   pattern matched as RE2 matches it -- case and all, each output holding
   its own column -- where Python reads it alike and the catalog spells
   the table's columns (elsewhere any column may match), and `* APPLY(f)`
@@ -190,7 +197,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RIGHT` turns that round. The `DISTINCT` and conditional-count warnings,
   two fan-out joins and disjoint facts judge joins the same way. An `ASOF`
   join to a derived table is no longer rewritten as an ordinary join when
-  OBQC writes the relation into its reader.
+  OBQC writes the relation into its reader. Nor does an outer join repeat a
+  row where `WHERE` keeps only those it did not match (`orders o LEFT JOIN
+  order_items i ... WHERE i.order_id IS NULL`), to a table or a relation
+  filtering one.
+- **OBQC reads a join's `WHERE` beside its `ON`.** `orders o JOIN order_items
+  i ON i.qty > 0 WHERE i.order_id = o.id` repeats each order per line, but
+  only the `ON` was read, which ties the lines to nothing, and the inflated
+  total passed.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after
   a table of the schema (`WITH order_items AS (SELECT DISTINCT order_id
   ...)`) was taken for that table, and a total joined to it was blocked. A

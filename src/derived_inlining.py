@@ -63,6 +63,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.schema import MappingSchema, normalize_name
 
 from .group_grain import (
+    BRANCH_OF,
     ROW_GENERATORS,
     as_re2,
     expands,
@@ -83,8 +84,13 @@ logger = logging.getLogger(__name__)
 MAX_VARIANTS = 32
 
 #: The alias of the UNNEST a rewrite joins where it wrote in a relation that
-#: repeats its table's rows (:func:`_copies_in_place`).
+#: repeats its table's rows (:func:`_copies_in_place`,
+#: :func:`_generators_joined`); sqlglot numbers a second one in a query.
 REPEATS = "_oba_repeats"
+
+#: What a rewrite calls an output without a name that generated rows, once
+#: they are joined instead (:func:`_generators_joined`).
+GENERATED = "_oba_generated"
 
 #: {schema: {table: {column: type}}}, as sqlglot's MappingSchema reads it.
 Schema = Mapping[str, Mapping[str, Mapping[str, str]]]
@@ -217,6 +223,8 @@ def inlined(
 
 def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
     """*variant* with every relation that keeps its rows written in."""
+    _generators_joined(variant, dialect)
+    _constants_ungrouped(variant)
     # Relations nested in relations first: a CTE filtering one that filters
     # a table is then one filter of that table.
     variant = merge_subqueries(variant)
@@ -242,7 +250,7 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
     matches as often as an inner join does, and one it does not match once,
     so the query with those outer joins inner repeats a table's rows where
     the query does: it is judged too. Only a relation that keeps its rows
-    and joins its tables by inner and cross joins alone counts, and no join
+    and joins its tables by inner, cross and outer joins counts, and no join
     the query keeps only the unmatched rows of (:func:`_anti_join`). None
     where no SELECT has one.
     """
@@ -276,28 +284,43 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
 def _anti_join(select: exp.Select, join: exp.Join) -> bool:
     """Whether outer *join* keeps only the rows it did not match, of no repeats.
 
-    ``LEFT JOIN x i ON i.order_id = o.order_id WHERE i.order_id IS NULL``
-    returns each order without a line once: a column the join's equality
-    compares is never NULL in a matched row, and no row of ``x`` is
-    returned. Made inner it would keep no row at all. But the rows it keeps
-    are the kept side's as they are: a relation of joins there (``order_items
+    As :func:`keeps_unmatched` says, and made inner it would keep no row at
+    all. But the rows it keeps are the kept side's as they are: a relation of joins there (``order_items
     m RIGHT JOIN x``) may repeat them itself, so that join is no such one --
     made inner, it is judged as the same query with ``x`` first, ``x LEFT
     JOIN order_items m``, is.
     """
-    side = (join.side or "").upper()
-    before = _relation_names_before(select, join)
-    joined = join.this.alias_or_name
-    nullable, kept = {
-        "LEFT": ({joined}, before),
-        "RIGHT": (before, {joined}),
-    }.get(side, (set(), set()))
-    if not nullable or any(
+    _, kept = _outer_sides(select, join)
+    return keeps_unmatched(select, join) and not any(
         isinstance(relation, exp.Subquery)
         and relation.alias_or_name in kept
         and _joins_tables(relation.this)
         for relation in _relation_holders_read(select)
-    ):
+    )
+
+
+def _outer_sides(select: exp.Select, join: exp.Join) -> tuple[set[str], set[str]]:
+    """The relations *join* may fill with NULLs, and those whose rows it keeps.
+
+    None of either for a join that is neither ``LEFT`` nor ``RIGHT``.
+    """
+    before = _relation_names_before(select, join)
+    joined = {join.this.alias_or_name}
+    sides = {"LEFT": (joined, before), "RIGHT": (before, joined)}
+    return sides.get((join.side or "").upper(), (set(), set()))
+
+
+def keeps_unmatched(select: exp.Select, join: exp.Join) -> bool:
+    """Whether *select* keeps only the rows outer *join* did not match.
+
+    ``LEFT JOIN order_items i ON i.order_id = o.order_id WHERE i.order_id IS
+    NULL`` returns each order without a line once: a column the join's
+    equality compares is never NULL in a matched row, so none is returned.
+    """
+    if (join.kind or "").upper() not in ("", "OUTER") or join.args.get("method"):
+        return False
+    nullable, _ = _outer_sides(select, join)
+    if not nullable:
         return False
     compared = {
         column.sql()
@@ -337,14 +360,13 @@ def _relation_names_before(select: exp.Select, join: exp.Join) -> set[str]:
 
 
 def _joins_tables(query: exp.Expr) -> bool:
-    """Whether *query* keeps its rows and joins by inner and cross joins only."""
+    """Whether *query* keeps its rows and joins by inner, cross and outer joins."""
     joins = list(query.args.get("joins") or []) if isinstance(query, exp.Select) else []
     return (
         bool(joins)
         and keeps_rows(query)
         and all(
-            not join.side
-            and (join.kind or "").upper() in ("", "INNER", "CROSS")
+            (join.kind or "").upper() in ("", "INNER", "CROSS", "OUTER")
             and not join.args.get("method")
             for join in joins
         )
@@ -610,6 +632,8 @@ def _prepared(
     keys by position with them (:func:`_unplace_positions`).
     """
     tree = _spread(parsed.copy(), dialect)
+    if dialect == "duckdb":
+        _write_matched_stars(tree)
     for coalesce in tree.find_all(exp.Coalesce):
         coalesce.meta[_WRITTEN_COALESCE] = True
     star_known = _star_known(schema, visible)
@@ -633,6 +657,25 @@ def _prepared(
         _write_repeats_apart(tree, star_known, star_columns, dialect)
     _unplace_positions(tree, star_known, dialect, star_columns)
     return tree
+
+
+def _write_matched_stars(tree: exp.Expr) -> None:
+    """Write each output ``COLUMNS(* ...)`` of *tree* as the star it is.
+
+    DuckDB returns for ``SELECT COLUMNS(* REPLACE (1 AS item_id))`` what
+    ``SELECT * REPLACE (1 AS item_id)`` does. Inside a function or under an
+    alias it is no star, and stays.
+    """
+    for select in tree.find_all(exp.Select):
+        for projection in list(select.expressions):
+            matcher = projection.unnest()
+            if not isinstance(matcher, exp.Columns) or matcher.args.get("unpack"):
+                continue
+            star = matcher.this
+            if isinstance(star, exp.Star) or (
+                isinstance(star, exp.Column) and isinstance(star.this, exp.Star)
+            ):
+                projection.replace(star)
 
 
 def _ctes_of(tree: exp.Expr) -> dict[str, list[exp.Expr]]:
@@ -2122,7 +2165,7 @@ def _expand(node: exp.Expr, env: dict[str, exp.Expr | None], budget: _Budget) ->
         _expand(child, env, budget)
 
 
-def _union_variants(tree: exp.Expr) -> Iterator[exp.Expr]:
+def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
     """*tree* once per choice of a branch for each UNION ALL read as a relation.
 
     The outermost union first: its chosen branch takes its place, under the
@@ -2130,7 +2173,10 @@ def _union_variants(tree: exp.Expr) -> Iterator[exp.Expr]:
     reads are chosen for in turn -- so a union that reads another through a
     CTE has both boundaries removed. Depth first and lazy, so a caller
     taking a few variants pays for a few. A query reading no union is
-    yielded as it is.
+    yielded as it is. *depth* is how many unions were chosen for already: it
+    names this one on the tables of its branch (:data:`BRANCH_OF`), since the
+    rows of its other branches are beside that branch's, unseen: a branch
+    fixed to one row does not fix the union to one.
 
     A union at the top of the query is read by nothing: each of its branches
     is a query of its own, judged as such. Nor is one that limits its rows
@@ -2155,8 +2201,10 @@ def _union_variants(tree: exp.Expr) -> Iterator[exp.Expr]:
                     for p, name in zip(renamed.selects, names, strict=True)
                 ],
             )
+            for table in renamed.find_all(exp.Table):
+                table.meta[BRANCH_OF] = table.meta.get(BRANCH_OF, frozenset()) | {depth}
             target.set("this", renamed)
-            yield from _union_variants(variant)
+            yield from _union_variants(variant, depth + 1)
         return
     yield tree
 
@@ -2170,8 +2218,13 @@ def _branches(query: exp.Expr) -> list[exp.Select]:
     """The SELECTs of a UNION ALL chain; empty if anything else is in it.
 
     Empty too when a union in the chain limits its rows: no branch alone
-    stands for what reaches its reader then.
+    stands for what reaches its reader then. A branch in parentheses is what
+    they hold.
     """
+    while isinstance(query, exp.Subquery) and not any(
+        value for name, value in query.args.items() if name != "this"
+    ):
+        query = query.this
     if isinstance(query, exp.Union) and not query.args.get("distinct"):
         if _limits(query):
             return []
@@ -2196,7 +2249,12 @@ def _generates_rows(query: exp.Select) -> bool:
 
 def _is_mark(join: exp.Join) -> bool:
     """Whether *join* is the UNNEST :func:`_mark_repeats` adds."""
-    return isinstance(join.this, exp.Unnest) and join.this.alias_or_name == REPEATS
+    return isinstance(join.this, exp.Unnest) and _is_repeats(join.this)
+
+
+def _is_repeats(rows: exp.Unnest) -> bool:
+    """Whether *rows* is that UNNEST, also as sqlglot renames a second one."""
+    return rows.alias_or_name.startswith(REPEATS)
 
 
 def keeps_rows(query: exp.Expr, generating: bool = False) -> bool:
@@ -2583,7 +2641,117 @@ def _mark_repeats(select: exp.Select, repeated: bool) -> None:
 
 def marks_repeats(tree: exp.Expr) -> bool:
     """Whether a rewrite marked a relation of *tree* as repeating rows."""
-    return any(node.alias_or_name == REPEATS for node in tree.find_all(exp.Unnest))
+    return any(_is_repeats(node) for node in tree.find_all(exp.Unnest))
+
+
+def _generators_joined(tree: exp.Expr, dialect: str = "") -> None:
+    """Write the row generators of a relation that joins tables as a join.
+
+    ``SELECT i.order_id, UNNEST([1, 2]) AS n FROM order_items i JOIN orders
+    m ...`` is no filter of one table (:func:`_filtered_table`), and sqlglot
+    writes in no relation whose output generates rows. Its rows are those of
+    its joins, each several times, as beside an UNNEST of two rows
+    (:func:`_mark_repeats`): so joined, it is written in like any relation
+    of joins. In its output an array of the columns it reads stands for the
+    generator: made of what it was, and no key. (Not a function of them:
+    sqlglot takes one it does not know for a generator itself.)
+    """
+    for subquery in tree.find_all(exp.Subquery):
+        query = subquery.this
+        if (
+            not isinstance(subquery.parent, (exp.From, exp.Join))
+            or not isinstance(query, exp.Select)
+            or not query.args.get("joins")
+            or not keeps_rows(query, generating=True)
+            or not _generates_rows(query)
+            or _filtered_table(query, dialect) is not None
+        ):
+            continue
+        for projection in query.expressions:
+            for node in list(projection.find_all(*ROW_GENERATORS)):
+                if node.find_ancestor(exp.Select) is not query:
+                    continue
+                made_of = exp.Array(
+                    expressions=[c.copy() for c in _own_columns(node, query)]
+                )
+                if node is projection:
+                    # Unnamed, it is read under no name a rewrite knows.
+                    node.replace(exp.alias_(made_of, GENERATED))
+                else:
+                    node.replace(made_of)
+        _mark_repeats(query, True)
+
+
+def _constants_ungrouped(tree: exp.Expr) -> None:
+    """Group no SELECT by a constant a relation it reads returns.
+
+    ``SELECT SUM(o.total) ... JOIN (SELECT order_id, 3 AS item_id ...) i ...
+    GROUP BY i.item_id`` makes one group of every row, as without the key.
+    sqlglot writes no such relation in: the key would become ``3``, a
+    position. So a key or an ``ORDER BY`` that is such an output becomes the
+    constant cast, which is none, and a ``GROUP BY ALL`` with no other key
+    is dropped.
+    """
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        order = select.args.get("order")
+        read = [n for clause in (group, order) if clause for n in _columns_in(clause)]
+        for column in read:
+            constant = _constant(column, select)
+            if constant is not None:
+                column.replace(exp.cast(constant.copy(), "text"))
+        if group is None or not group.args.get("all") or group.expressions:
+            continue
+        keys = [
+            projection
+            for projection in select.expressions
+            if projection.find(exp.AggFunc) is None
+        ]
+        if keys and all(_constant(key.unalias(), select) is not None for key in keys):
+            select.set("group", None)
+
+
+def _columns_in(clause: exp.Expr) -> list[exp.Column]:
+    select = clause.find_ancestor(exp.Select)
+    return [
+        column
+        for column in clause.find_all(exp.Column)
+        if column.find_ancestor(exp.Select) is select
+    ]
+
+
+def _constant(value: exp.Expr, select: exp.Select) -> exp.Expr | None:
+    """The literal *value* is in *select*, through the relations it reads."""
+    while isinstance(value, exp.Column) and value.table:
+        relation = next(
+            (
+                r
+                for r in _relation_holders_read(select)
+                if r.alias_or_name == value.table
+            ),
+            None,
+        )
+        if not isinstance(relation, exp.Subquery) or not isinstance(
+            relation.this, exp.Select
+        ):
+            return None
+        select = relation.this
+        output = next(
+            (p for p in select.expressions if p.alias_or_name == value.name), None
+        )
+        if output is None:
+            return None
+        value = output.unalias()
+    return value if isinstance(value, exp.Literal) or value.is_number else None
+
+
+def _own_columns(node: exp.Expr, query: exp.Select) -> list[exp.Column]:
+    """The columns *node* reads in *query* itself, not in a subquery."""
+    return [
+        column
+        for column in node.find_all(exp.Column)
+        if column.find_ancestor(exp.Select) is query
+    ]
 
 
 def _repeats(node: exp.Expr, dialect: str = "") -> bool:

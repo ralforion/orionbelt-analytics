@@ -825,6 +825,69 @@ def test_duckdb_reads_a_pattern_as_the_database_does(
 
 
 @pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # An output by itself, it is its star: the replacement's value.
+        (
+            "SELECT segment FROM (SELECT COLUMNS(* REPLACE (email AS segment)) "
+            "FROM customers)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT email FROM (SELECT (COLUMNS(* REPLACE (segment AS email))) "
+            "FROM customers)",
+            [],
+        ),
+        (
+            "SELECT x FROM (SELECT COLUMNS(* RENAME (email AS x)) FROM customers)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT * FROM (SELECT COLUMNS(* EXCLUDE (email, name)) FROM customers)",
+            [],
+        ),
+        (
+            "SELECT segment FROM (SELECT COLUMNS(* REPLACE (lower(email) AS segment)) "
+            "FROM customers)",
+            ["customers.email"],
+        ),
+        # In a function each is named after the column it is made of: the
+        # second email, email_1, is the segment's place.
+        (
+            "SELECT email_1 FROM (SELECT upper(COLUMNS(* EXCLUDE (id, name) "
+            "REPLACE (email AS segment))) FROM customers)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT segment FROM (SELECT upper(COLUMNS(* EXCLUDE (id, name) "
+            "REPLACE (segment AS email))) FROM customers)",
+            [],
+        ),
+        (
+            "SELECT email FROM (SELECT upper(COLUMNS(* EXCLUDE (id) "
+            "RENAME (email AS x))) FROM customers)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT segment FROM (SELECT upper(COLUMNS(* EXCLUDE (id) "
+            "REPLACE (lower(name) AS name))) FROM customers)",
+            [],
+        ),
+        (
+            "SELECT s FROM (SELECT struct_pack(*COLUMNS(* EXCLUDE (email, name))) "
+            "AS s FROM customers)",
+            [],
+        ),
+    ],
+)
+def test_columns_of_a_star_holds_what_the_star_returns(
+    shop: OBQCValidator, sql: str, expected: list[str]
+) -> None:
+    """Names and values checked on DuckDB."""
+    assert _returned(shop, sql) == expected
+
+
+@pytest.mark.parametrize(
     ("pattern", "read"),
     [
         ("mail", True),

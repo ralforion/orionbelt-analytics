@@ -142,6 +142,12 @@ _BOTH, _FORWARD = "both", "forward"
 UNPLACED = "_oba_unplaced"
 
 
+#: The key of a table's ``meta`` naming the UNION ALLs it is written in for,
+#: as one branch of each (:mod:`src.derived_inlining`): the others' rows are
+#: beside it, though the query judged does not show them.
+BRANCH_OF = "oba_branch_of"
+
+
 def unplace(key: exp.Expr) -> exp.Expr:
     """*key*, a grouping key by position, as one whose output is not known."""
     return exp.Anonymous(this=UNPLACED, expressions=[key])
@@ -559,7 +565,16 @@ def kept_once(select: exp.Select, catalog: Catalog, dialect: str = "") -> set[st
     if grain is None:
         return set()
     tables, edges = grain.tables, grain.edges
-    return grain.holding(lambda alias, known: _all_known(alias, tables, edges, known))
+    # One branch of a UNION ALL fixed to a row leaves the others' rows, each
+    # repeating the tables beside the union; a branch's own rows are its own.
+    unions = _unions(select)
+    every = frozenset().union(*unions.values())
+    return grain.holding(
+        lambda alias, known: (
+            every <= unions.get(alias, frozenset())
+            and _all_known(alias, tables, edges, known)
+        )
+    )
 
 
 def one_row_per_group(
@@ -586,7 +601,25 @@ def one_row_per_group(
     if grain is None:
         return set()
     tables, edges = grain.tables, grain.edges
-    return grain.holding(lambda alias, known: alias in _whole(tables, edges, known))
+    # What a branch of a UNION ALL fixes, another may fix otherwise: only what
+    # the tables beside the union fix alone makes one of them one row.
+    unions = _unions(select)
+    branches = {alias for alias, of in unions.items() if of}
+    own = [e for e in edges if not {e[0][0], e[1][0]} & branches]
+    return grain.holding(
+        lambda alias, known: (
+            alias not in branches
+            and alias in _whole(tables, own, {r for r in known if r[0] not in branches})
+        )
+    )
+
+
+def _unions(select: exp.Select) -> dict[str, frozenset[int]]:
+    """The UNION ALLs each relation of *select* is a branch of (:data:`BRANCH_OF`)."""
+    return {
+        node.alias_or_name.lower(): node.meta.get(BRANCH_OF, frozenset())
+        for node in _relations(select)
+    }
 
 
 @dataclass(frozen=True)

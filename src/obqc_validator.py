@@ -31,6 +31,7 @@ from .derived_inlining import (
     Schema,
     Visible,
     inlined,
+    keeps_unmatched,
     marks_repeats,
     worth_inlining,
 )
@@ -43,6 +44,7 @@ from .fan_trap_examples import (
     union_all_legs,
 )
 from .group_grain import (
+    Folds,
     Keyed,
     Merged,
     folded,
@@ -2500,7 +2502,7 @@ class OBQCValidator:
                 held = {
                     id(join.this)
                     for join in select.args.get("joins") or []
-                    if not (repeats := self._repeated_sides(join))[0]
+                    if not (repeats := self._repeated_sides(join, select))[0]
                     and not (
                         repeats[1]
                         and isinstance(join.this, exp.Table)
@@ -2602,7 +2604,8 @@ class OBQCValidator:
                     # Whether the join pairs a row with every row it
                     # matches, so that it can repeat rows at all.
                     "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
-                    and (join.args.get("method") or "").upper() not in _BOUNDED_METHODS,
+                    and (join.args.get("method") or "").upper() not in _BOUNDED_METHODS
+                    and not keeps_unmatched(select, join),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
@@ -2611,7 +2614,7 @@ class OBQCValidator:
                     "outer_tables": outer_tables,
                     # Whether the join may repeat the rows before it, and
                     # the joined table's (_repeated_sides).
-                    "repeats": self._repeated_sides(join),
+                    "repeats": self._repeated_sides(join, select),
                     # The ON condition as written and the names it uses, for a
                     # sketch that must keep the predicate the query states.
                     "on_node": None,
@@ -2670,6 +2673,9 @@ class OBQCValidator:
                     self._through_folds(
                         join_info, "on_comparisons", folds.read_at(position), visible
                     )
+                    self._tie_in_where(
+                        select, join, join_info, alias_map, cte_refs, dialect, folds
+                    )
                 elif join_info["table"] and (
                     join.args.get("using")
                     or (join.args.get("method") or "").upper() == "NATURAL"
@@ -2719,6 +2725,43 @@ class OBQCValidator:
                         )
 
                 result.parsed_joins.append(join_info)
+
+    def _tie_in_where(
+        self,
+        select: exp.Select,
+        join: exp.Join,
+        join_info: dict[str, Any],
+        alias_map: dict[str, str],
+        cte_refs: set[int],
+        dialect: str,
+        folds: Folds,
+    ) -> None:
+        """Add the tables WHERE ties a join with an ``ON`` to.
+
+        ``orders o JOIN order_items i ON i.qty > 0 WHERE i.order_id = o.id``
+        pairs what ``ON i.order_id = o.id`` would, and so does the comma join
+        of a relation filtering the lines, whose filter goes to the join's
+        ``ON`` once it is written in (:mod:`src.derived_inlining`). Read from
+        its ``ON`` alone, the join was tied to nothing, and its fan-out passed.
+        """
+        where = select.args.get("where")
+        if where is None:
+            return
+        visible = self._visible_references(select, None, cte_refs, dialect)
+        owner = partial(
+            self._sole_owner,
+            references=visible,
+            dialect=dialect,
+            merged=folds.read_at(),
+        )
+        named = self._relation_named_tables(where, alias_map, visible)
+        for table in self._where_anchors(select, join.this, alias_map, owner, visible):
+            if table.lower() in named:
+                continue
+            if table not in join_info["on_tables"]:
+                join_info["on_tables"].append(table)
+            # Reached through the table here, whatever ON reads by its name.
+            join_info["cte_anchors"] = join_info["cte_anchors"] - {table.lower()}
 
     def _read_named_columns(
         self,
@@ -5531,7 +5574,7 @@ class OBQCValidator:
         ]
 
     @staticmethod
-    def _repeated_sides(join: exp.Join) -> tuple[bool, bool]:
+    def _repeated_sides(join: exp.Join, select: exp.Select) -> tuple[bool, bool]:
         """Whether *join* may repeat the rows before it, and the joined table's.
 
         An ordinary join, NATURAL included, may repeat both. SEMI, ANTI,
@@ -5539,8 +5582,13 @@ class OBQCValidator:
         row at most, so those stay once each -- but several of them may meet
         the same joined row, which ClickHouse's SEMI and ANY show, so the
         joined table's rows may repeat. RIGHT turns that round, and FULL
-        keeps both sides open. POSITIONAL pairs rows one to one.
+        keeps both sides open. POSITIONAL pairs rows one to one. An outer
+        join of which *select*'s WHERE keeps only the rows it did not match
+        (``LEFT JOIN order_items i ... WHERE i.order_id IS NULL``) repeats
+        none.
         """
+        if keeps_unmatched(select, join):
+            return False, False
         kind = (join.args.get("kind") or "").upper()
         method = (join.args.get("method") or "").upper()
         side = (join.args.get("side") or "").upper()

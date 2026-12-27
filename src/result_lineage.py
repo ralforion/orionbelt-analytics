@@ -292,6 +292,18 @@ def _as_read(outputs: _Outputs) -> _Outputs:
     )
 
 
+def _matched_star(matcher: exp.Expr) -> tuple[exp.Star | None, str]:
+    """The star of DuckDB's ``COLUMNS(* ...)`` *matcher*, and the table it is of.
+
+    ``COLUMNS(c.* EXCLUDE (email))`` is ``c``'s; None for a pattern, a list or
+    a lambda.
+    """
+    argument = matcher.this if isinstance(matcher, exp.Columns) else None
+    if isinstance(argument, exp.Column) and isinstance(argument.this, exp.Star):
+        return argument.this, argument.table
+    return (argument, "") if isinstance(argument, exp.Star) else (None, "")
+
+
 def _same(name: str) -> str:
     return name
 
@@ -541,11 +553,17 @@ class _Lineage:
 
         ``*``, ``c.*``, ``* ILIKE '%mail%'`` and ``* LIKE 'e%'`` (which sqlglot
         reads as a comparison of the star) all return columns, and so does
-        ClickHouse's ``* APPLY(upper)``, each through the function.
+        ClickHouse's ``* APPLY(upper)``, each through the function. DuckDB's
+        ``COLUMNS(* REPLACE (...))``, an output by itself, is its star.
         """
         node = projection
         while isinstance(node, exp.Apply):
             node = node.this
+        matcher = node.unnest()
+        if isinstance(matcher, exp.Columns) and not matcher.args.get("unpack"):
+            star, table = _matched_star(matcher)
+            if star is not None:
+                return star, table, star.args.get("ilike") is not None
         pattern = isinstance(node, exp.Not)
         node = node.this if pattern else node
         if isinstance(node, exp.Predicate) and isinstance(
@@ -606,8 +624,16 @@ class _Lineage:
         scope: Scope,
         open_places: bool,
         once: dict[str, frozenset[int]] | None = None,
+        inside: bool = False,
     ) -> _Outputs:
-        """The outputs *star* makes of *sources*, a column *once* folds once."""
+        """The outputs *star* makes of *sources*, a column *once* folds once.
+
+        *inside* a function or under an alias (``upper(COLUMNS(* REPLACE
+        (email AS segment)))``), DuckDB names each output after the column it
+        is made of -- ``email``, whatever ``REPLACE`` or ``RENAME`` calls it
+        -- and after the whole expression where ``REPLACE`` gives one
+        (``upper(lower(email))``), any name that is no plain word.
+        """
         once = once or {}
         excluded: set[str] = set()
         patterns: list[re.Pattern[str]] = []
@@ -638,6 +664,16 @@ class _Lineage:
             for alias in star.args.get("rename") or []
             if isinstance(alias, exp.Alias)
         }
+        if inside:
+            renamed = {
+                self._fold(alias.alias): (
+                    self._fold(alias.this.name)
+                    if isinstance(alias.this, exp.Column)
+                    else _UNNAMED + ".*[^a-z0-9_].*"
+                )
+                for alias in star.args.get("replace") or []
+                if isinstance(alias, exp.Alias)
+            }
         joined = self._join_names(scope)
         parts = [(node, self._source(node, source)) for node, source in sources]
         ordered = not open_places and all(part.ordered for _, part in parts)
@@ -672,7 +708,7 @@ class _Lineage:
         for name, found in replaced.items():
             # A column the catalog lacks: its replacement is still returned.
             if name not in seen and name not in excluded:
-                items.append((name, found))
+                items.append((renamed.get(name, name) if inside else name, found))
                 ordered = False
         return _Outputs(tuple(items), ordered, tuple(others))
 
@@ -900,7 +936,24 @@ class _Lineage:
         it matches, as the database spells them, in its order -- known if the
         catalog knows the table's and none matched is one ``*`` leaves out;
         elsewhere any column may be one, and what it captured is not known.
+        DuckDB's ``COLUMNS(* EXCLUDE (...) REPLACE (...))`` matches what the
+        star returns, a replaced column holding its replacement's value.
         """
+        star, of = _matched_star(matcher)
+        if star is not None:
+            outputs = self._star(
+                star,
+                self._matched(scope, of),
+                scope,
+                open_places=star.args.get("ilike") is not None,
+                once=self._once(scope) if not of else {},
+                inside=True,
+            )
+            return (
+                [(matcher, name, None, found) for name, found in outputs.items],
+                set(outputs.everything()),
+                outputs.ordered,
+            )
         pattern = matcher_pattern(matcher)
         picks: list[_Picked] = []
         ordered = True
