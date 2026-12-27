@@ -228,6 +228,25 @@ _RELATIONS = {
         "UNION ALL "
         "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777217)"
     ),
+    # The second branch has a column more, and another order of them.
+    "union by name": (
+        "SELECT order_id, item_id FROM main.order_items WHERE item_id = 16777216 "
+        "UNION ALL BY NAME "
+        "SELECT item_id, qty, order_id FROM main.order_items WHERE item_id = 16777217"
+    ),
+    "union by name, a star": (
+        "SELECT order_id FROM main.order_items WHERE item_id = 16777216 "
+        "UNION ALL BY NAME SELECT * FROM main.order_items WHERE item_id = 16777217"
+    ),
+    "asof joined": (
+        "SELECT i.order_id, i.item_id FROM main.order_items i ASOF LEFT JOIN "
+        "main.orders m ON m.order_id = i.order_id AND m.order_id <= i.item_id"
+    ),
+    "joined, then tested": (
+        "SELECT i.order_id, i.item_id FROM main.order_items i "
+        "JOIN main.orders m ON m.order_id = i.order_id "
+        "SEMI JOIN main.orders t ON t.order_id = m.order_id"
+    ),
     "joined": (
         "SELECT i.order_id, i.item_id FROM main.order_items i "
         "JOIN main.orders m ON m.order_id = i.order_id"
@@ -265,6 +284,18 @@ _READERS = {
     "on a filter": "orders o JOIN {} i ON i.item_id > 0 WHERE i.order_id = o.order_id",
     "left": "orders o LEFT JOIN {} i ON i.order_id = o.order_id WHERE TRUE",
     "right": "{} i RIGHT JOIN orders o ON i.order_id = o.order_id WHERE TRUE",
+    "using": "orders o JOIN {} i USING (order_id) WHERE TRUE",
+    "before an asof": (
+        "orders o JOIN {} i ON i.order_id = o.order_id "
+        "ASOF LEFT JOIN orders p ON p.order_id <= o.order_id WHERE TRUE"
+    ),
+    "after a left": (
+        "orders o LEFT JOIN orders p ON p.order_id = o.order_id "
+        "JOIN {} i ON i.order_id = o.order_id WHERE TRUE"
+    ),
+    "unmatched, using": (
+        "orders o LEFT JOIN {} i USING (order_id) WHERE i.order_id IS NULL"
+    ),
     "unmatched": (
         "orders o LEFT JOIN {} i ON i.order_id = o.order_id WHERE i.order_id IS NULL"
     ),
@@ -313,6 +344,8 @@ def test_no_relation_hides_a_total_counted_twice(
     [
         "orders o LEFT JOIN {} i ON i.order_id = o.order_id",
         "{} i RIGHT JOIN orders o ON i.order_id = o.order_id",
+        "orders o LEFT JOIN {} i USING (order_id)",
+        "{} i RIGHT JOIN orders o USING (order_id)",
     ],
 )
 def test_a_total_of_the_unmatched_orders_passes(
@@ -340,3 +373,85 @@ def test_a_branch_keeps_its_own_rows_once(shop: tuple[Any, OBQCValidator]) -> No
     )
     result = validator.validate(sql, "duckdb")
     assert result.is_valid and not result.fan_trap_findings
+
+
+_TWO_LINES = (
+    "SELECT {} AS source, order_id FROM order_items WHERE item_id = 16777216 "
+    "UNION ALL SELECT {}, order_id FROM order_items WHERE item_id = 16777217"
+)
+
+
+@pytest.mark.parametrize(
+    ("labels", "outputs", "tail", "passes"),
+    [
+        (("'web'", "'store'"), "i.source, ", "GROUP BY i.source", True),
+        (("'web'", "'store'"), "i.source, ", "GROUP BY 1", True),
+        (("'web'", "'store'"), "i.source, ", "GROUP BY ALL", True),
+        (("'web'", "'store'"), "", "WHERE i.source = 'web'", True),
+        (("1", "2"), "i.source, ", "GROUP BY i.source", True),
+        # One label, one a collation may take for the other, or none read.
+        (("'web'", "'web'"), "i.source, ", "GROUP BY i.source", False),
+        (("'web'", "'WEB '"), "i.source, ", "GROUP BY i.source", False),
+        (("'web'", "'store'"), "", "", False),
+        (("'web'", "'store'"), "", "WHERE i.source <> 'x'", False),
+    ],
+)
+def test_a_label_tells_the_branches_of_a_union_apart(
+    shop: tuple[Any, OBQCValidator],
+    labels: tuple[str, str],
+    outputs: str,
+    tail: str,
+    passes: bool,
+) -> None:
+    """Two lines of one order, each in a branch: once per label."""
+    _, validator = shop
+    sql = (
+        f"SELECT {outputs}SUM(o.total) FROM orders o "
+        f"JOIN ({_TWO_LINES.format(*labels)}) i ON i.order_id = o.order_id {tail}"
+    )
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+def test_where_is_read_as_the_join_it_completes(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    """The sketch correlates its EXISTS, and COUNT(*) is warned of."""
+    _, validator = shop
+    joined = "orders o JOIN order_items i ON i.qty > 1 WHERE i.order_id = o.order_id"
+    (finding,) = validator.validate(
+        f"SELECT SUM(o.total) FROM {joined}", "duckdb"
+    ).fan_trap_findings
+    sketch = finding["example"]["sql"]
+    assert "order_items.qty > 1 AND order_items.order_id = orders.order_id" in sketch
+    counted = validator.validate(f"SELECT COUNT(*) FROM {joined}", "duckdb")
+    assert [f["kind"] for f in counted.fan_trap_findings] == [
+        "row_count_across_fan_out"
+    ]
+
+
+def test_where_ties_the_later_of_two_joins(shop: tuple[Any, OBQCValidator]) -> None:
+    """Each order meets one line, by the ASOF join: the join before it, one to
+    one, is not tied to the lines."""
+    connection, validator = shop
+    sql = (
+        "SELECT SUM(o.total) FROM orders p JOIN orders o ON o.order_id = p.order_id "
+        "ASOF JOIN order_items i ON i.qty <= p.total WHERE i.order_id = o.order_id"
+    )
+    assert _doubled(connection, sql.replace("SELECT SUM", "SELECT 1, SUM")) is False
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and not result.fan_trap_findings
+
+
+def test_an_anti_join_reads_the_column_it_compares(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    """The RIGHT join compares z's order_id, not i's: NULL in matched rows too."""
+    connection, validator = shop
+    sql = (
+        "SELECT 1, SUM(o.total) FROM order_items z "
+        "LEFT JOIN (SELECT order_id FROM order_items WHERE qty > 99) i "
+        "USING (order_id) RIGHT JOIN orders o USING (order_id) "
+        "WHERE i.order_id IS NULL"
+    )
+    assert _doubled(connection, sql)
+    assert not validator.validate(sql, "duckdb").is_valid

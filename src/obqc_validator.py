@@ -30,6 +30,7 @@ from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
     Schema,
     Visible,
+    conjuncts,
     inlined,
     keeps_unmatched,
     marks_repeats,
@@ -2501,8 +2502,12 @@ class OBQCValidator:
                 # unless it is measured), POSITIONAL's.
                 held = {
                     id(join.this)
-                    for join in select.args.get("joins") or []
-                    if not (repeats := self._repeated_sides(join, select))[0]
+                    for index, join in enumerate(select.args.get("joins") or [])
+                    if not (
+                        repeats := self._repeated_sides(
+                            join, select, folds.compared.get(index)
+                        )
+                    )[0]
                     and not (
                         repeats[1]
                         and isinstance(join.this, exp.Table)
@@ -2605,7 +2610,7 @@ class OBQCValidator:
                     # matches, so that it can repeat rows at all.
                     "pairing": (join.args.get("kind") or "").upper() in _PAIRING_KINDS
                     and (join.args.get("method") or "").upper() not in _BOUNDED_METHODS
-                    and not keeps_unmatched(select, join),
+                    and not keeps_unmatched(select, join, folds.compared.get(position)),
                     "grouped": grouped,
                     # Lower-cased tables the GROUP BY keys come from, and
                     # every table the SELECT reads outside FROM and WHERE;
@@ -2614,7 +2619,9 @@ class OBQCValidator:
                     "outer_tables": outer_tables,
                     # Whether the join may repeat the rows before it, and
                     # the joined table's (_repeated_sides).
-                    "repeats": self._repeated_sides(join, select),
+                    "repeats": self._repeated_sides(
+                        join, select, folds.compared.get(position)
+                    ),
                     # The ON condition as written and the names it uses, for a
                     # sketch that must keep the predicate the query states.
                     "on_node": None,
@@ -2674,7 +2681,7 @@ class OBQCValidator:
                         join_info, "on_comparisons", folds.read_at(position), visible
                     )
                     self._tie_in_where(
-                        select, join, join_info, alias_map, cte_refs, dialect, folds
+                        select, position, join_info, alias_map, cte_refs, dialect, folds
                     )
                 elif join_info["table"] and (
                     join.args.get("using")
@@ -2682,6 +2689,9 @@ class OBQCValidator:
                 ):
                     self._read_named_columns(
                         join, join_info, visible, folds.held.get(position, {})
+                    )
+                    self._tie_in_where(
+                        select, position, join_info, alias_map, cte_refs, dialect, folds
                     )
                 elif join_info["table"]:
                     # A comma join states the same relationship in WHERE.
@@ -2703,7 +2713,7 @@ class OBQCValidator:
                             merged=folds.read_at(),
                         )
                         join_info["on_tables"] = self._where_anchors(
-                            select, join.this, alias_map, owner, visible
+                            select, position, alias_map, owner, visible
                         )
                         join_info["cte_anchors"] = self._relation_named_tables(
                             where, alias_map, visible
@@ -2713,10 +2723,19 @@ class OBQCValidator:
                             **{n: t for n, t in visible.items() if t},
                         }
                         join_info["compared_tables"] = self._compared_tables(
-                            where, select, visible, join.this, True, owner
+                            where,
+                            select,
+                            visible,
+                            join.this,
+                            True,
+                            owner,
+                            self._names_through(select, position),
                         )
-                        # Which keys the WHERE compares, for the COUNT(*)
-                        # rule; the others judge a comma join by its tables.
+                        for tie in self._where_ties(select, position, owner):
+                            join_info["on_comparisons"] |= self._tied_columns(
+                                where.this, tie, seen_as, owner
+                            )
+                        # Every key the WHERE compares, for the COUNT(*) rule.
                         join_info["where_comparisons"] = self._column_comparisons(
                             where.this, seen_as, owner
                         )
@@ -2729,23 +2748,29 @@ class OBQCValidator:
     def _tie_in_where(
         self,
         select: exp.Select,
-        join: exp.Join,
+        position: int,
         join_info: dict[str, Any],
         alias_map: dict[str, str],
         cte_refs: set[int],
         dialect: str,
         folds: Folds,
     ) -> None:
-        """Add the tables WHERE ties a join with an ``ON`` to.
+        """Add what WHERE ties a join with an ``ON`` or ``USING`` by.
 
         ``orders o JOIN order_items i ON i.qty > 0 WHERE i.order_id = o.id``
         pairs what ``ON i.order_id = o.id`` would, and so does the comma join
         of a relation filtering the lines, whose filter goes to the join's
         ``ON`` once it is written in (:mod:`src.derived_inlining`). Read from
         its ``ON`` alone, the join was tied to nothing, and its fan-out passed.
+
+        Its record gains the tables, the columns compared -- which say the
+        relationship used -- and, for a sketch, the condition: as if the
+        ``ON`` stated them. An equality with a relation joined later is that
+        join's (:meth:`_where_ties`).
         """
+        join = select.args["joins"][position]
         where = select.args.get("where")
-        if where is None:
+        if where is None or not isinstance(join.this, exp.Table):
             return
         visible = self._visible_references(select, None, cte_refs, dialect)
         owner = partial(
@@ -2754,14 +2779,112 @@ class OBQCValidator:
             dialect=dialect,
             merged=folds.read_at(),
         )
+        ties = self._where_ties(select, position, owner)
+        if not ties:
+            return
         named = self._relation_named_tables(where, alias_map, visible)
-        for table in self._where_anchors(select, join.this, alias_map, owner, visible):
-            if table.lower() in named:
+        for tie in ties:
+            for table in self._condition_tables(tie, alias_map, select, owner, visible):
+                if table.lower() in named:
+                    continue
+                if table not in join_info["on_tables"]:
+                    join_info["on_tables"].append(table)
+                # Reached through the table here, whatever ON reads by its name.
+                join_info["cte_anchors"] = join_info.get("cte_anchors", set()) - {
+                    table.lower()
+                }
+        pairs = join_info["compared_tables"]
+        for pair in self._compared_tables(
+            where,
+            select,
+            visible,
+            join.this,
+            True,
+            owner,
+            self._names_through(select, position),
+        ):
+            if pair not in pairs:
+                pairs.append(pair)
+        seen_as = {**alias_map, **{n: t for n, t in visible.items() if t}}
+        on = join_info["on_node"]
+        stated = set() if on is None else {c.sql() for c in conjuncts(on)}
+        added: list[exp.Expr] = []
+        for tie in ties:
+            join_info["on_comparisons"] |= self._tied_columns(
+                where.this, tie, seen_as, owner
+            )
+        for conjunct in conjuncts(where.this):
+            if not any(tie is node for node in conjunct.walk() for tie in ties):
                 continue
-            if table not in join_info["on_tables"]:
-                join_info["on_tables"].append(table)
-            # Reached through the table here, whatever ON reads by its name.
-            join_info["cte_anchors"] = join_info["cte_anchors"] - {table.lower()}
+            if conjunct.sql() not in stated:
+                added.append(conjunct)
+        if on is not None and added:
+            join_info["on_node"] = exp.and_(on, *added)
+        self._through_folds(join_info, "on_comparisons", folds.read_at(), visible)
+
+    @classmethod
+    def _tied_columns(
+        cls,
+        where: exp.Expr,
+        tie: exp.EQ,
+        alias_map: dict[str, str],
+        owner: Callable[[str], str | None] | None,
+    ) -> _Comparisons:
+        """The columns *tie* compares, where *where* requires it of every row."""
+        if not any(conjunct.unnest() is tie for conjunct in conjuncts(where)):
+            return frozenset()
+        return cls._column_comparisons(tie, alias_map, owner)
+
+    @staticmethod
+    def _names_through(select: exp.Select, position: int) -> set[str]:
+        """The names of *select*'s relations up to the join at *position*, its own too."""
+        from_ = select.args.get("from_") or select.args.get("from")
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in select.args["joins"][: position + 1]]
+        return {(relation.alias_or_name or "").lower() for relation in relations}
+
+    @classmethod
+    def _where_ties(
+        cls,
+        select: exp.Select,
+        position: int,
+        owner: Callable[[str], str | None] | None = None,
+    ) -> list[exp.EQ]:
+        """WHERE's equalities between the relation joined at *position* and one before it.
+
+        One with a relation joined later says nothing of which rows this join
+        pairs: that join's rows are compared with this one's, and only that
+        join, by its own kind -- an ``ASOF`` join matches one row -- can
+        repeat any for it.
+
+        Args:
+            select: The SELECT owning the join and the WHERE.
+            position: The join's index.
+            owner: The name or alias an unqualified column is read through
+                (:meth:`_sole_owner`).
+        """
+        joined = select.args["joins"][position].this
+        where = select.args.get("where")
+        if where is None or not isinstance(joined, exp.Table):
+            return []
+        key = (joined.alias or joined.name).lower()
+        within = cls._names_through(select, position)
+        ties: list[exp.EQ] = []
+        for eq in where.find_all(exp.EQ):
+            # An equality inside a nested subquery belongs to that scope.
+            if eq.find_ancestor(exp.Select) is not select:
+                continue
+            # (c.id) is c.id: parentheses do not change what is compared.
+            left, right = eq.this.unnest(), eq.expression.unnest()
+            if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+                continue
+            qualifiers = {
+                (side.table.lower() if side.table else (owner and owner(side.name)))
+                for side in (left, right)
+            } - {None, ""}
+            if key in qualifiers and len(qualifiers) == 2 and qualifiers <= within:
+                ties.append(eq)
+        return ties
 
     def _read_named_columns(
         self,
@@ -3003,6 +3126,7 @@ class OBQCValidator:
         joined: exp.Expr | None,
         through: bool = False,
         owner: Callable[[str], str | None] | None = None,
+        within: set[str] | None = None,
     ) -> list[tuple[str, str]]:
         """Pairs of tables of the schema whose columns *condition* compares.
 
@@ -3021,6 +3145,7 @@ class OBQCValidator:
             through: Only tests naming *joined*, as WHERE also holds others.
             owner: The name or alias an unqualified column is read through
                 (:meth:`_sole_owner`); without it such a column names none.
+            within: Only tests whose relations are all among these.
 
         Returns:
             Each pair once, ``(other table, joined table)`` when the joined
@@ -3043,6 +3168,8 @@ class OBQCValidator:
                 elif owner is not None and (name := owner(column.name)):
                     names.add(name)
             if through and key not in names:
+                continue
+            if within is not None and not names <= within:
                 continue
             tables = {
                 table.lower(): table
@@ -3372,18 +3499,18 @@ class OBQCValidator:
     def _where_anchors(
         self,
         select: exp.Select,
-        joined: exp.Expr,
+        position: int,
         alias_map: dict[str, str],
         owner: Callable[[str], str | None] | None = None,
         references: dict[str, str | None] | None = None,
     ) -> list[str]:
-        """Tables that *joined* is tied to by an equality in this SELECT's WHERE.
+        """Tables the join at *position* is tied to by an equality in WHERE.
 
         The comma form's counterpart to reading anchors off an ON clause.
 
         Args:
             select: The SELECT owning the join and the WHERE.
-            joined: The table introduced by the comma join.
+            position: The join's index.
             alias_map: The scope's alias -> table name map.
             owner: The name or alias an unqualified column is read through
                 (:meth:`_sole_owner`).
@@ -3393,36 +3520,13 @@ class OBQCValidator:
             Table names the join attaches to, including the joined table
             itself, matching what an ON clause would have yielded.
         """
-        if not isinstance(joined, exp.Table):
-            return []
-
-        where = select.args.get("where")
-        if where is None:
-            return []
-
-        key = (joined.alias or joined.name).lower()
         anchors: list[str] = []
-
-        for eq in where.find_all(exp.EQ):
-            # An equality inside a nested subquery belongs to that scope.
-            if eq.find_ancestor(exp.Select) is not select:
-                continue
-            # (c.id) is c.id: parentheses do not change what is compared.
-            left, right = eq.this.unnest(), eq.expression.unnest()
-            if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
-                continue
-            qualifiers = {
-                (side.table.lower() if side.table else (owner and owner(side.name)))
-                for side in (left, right)
-            } - {None, ""}
-            if key not in qualifiers or len(qualifiers) < 2:
-                continue
+        for eq in self._where_ties(select, position, owner):
             for name in self._condition_tables(
                 eq, alias_map, select, owner, references
             ):
                 if name not in anchors:
                     anchors.append(name)
-
         return anchors
 
     def _duplication_sensitive_aggregates(self, select: exp.Select) -> list[Any]:
@@ -5574,7 +5678,11 @@ class OBQCValidator:
         ]
 
     @staticmethod
-    def _repeated_sides(join: exp.Join, select: exp.Select) -> tuple[bool, bool]:
+    def _repeated_sides(
+        join: exp.Join,
+        select: exp.Select,
+        named: dict[str, list[str]] | None = None,
+    ) -> tuple[bool, bool]:
         """Whether *join* may repeat the rows before it, and the joined table's.
 
         An ordinary join, NATURAL included, may repeat both. SEMI, ANTI,
@@ -5585,9 +5693,9 @@ class OBQCValidator:
         keeps both sides open. POSITIONAL pairs rows one to one. An outer
         join of which *select*'s WHERE keeps only the rows it did not match
         (``LEFT JOIN order_items i ... WHERE i.order_id IS NULL``) repeats
-        none.
+        none; *named* is what a USING or NATURAL join compares.
         """
-        if keeps_unmatched(select, join):
+        if keeps_unmatched(select, join, named):
             return False, False
         kind = (join.args.get("kind") or "").upper()
         method = (join.args.get("method") or "").upper()

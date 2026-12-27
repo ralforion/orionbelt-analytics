@@ -81,7 +81,7 @@ from __future__ import annotations
 import functools
 import re
 import warnings
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
 from math import prod
@@ -146,6 +146,12 @@ UNPLACED = "_oba_unplaced"
 #: as one branch of each (:mod:`src.derived_inlining`): the others' rows are
 #: beside it, though the query judged does not show them.
 BRANCH_OF = "oba_branch_of"
+
+
+#: The key of a constant's ``meta`` naming the UNION ALLs whose branches it
+#: tells apart: each returns another constant in its place (``'web' AS
+#: source``, ``'store'``), so rows of one value are one branch's.
+LABEL_OF = "oba_label_of"
 
 
 def unplace(key: exp.Expr) -> exp.Expr:
@@ -572,7 +578,7 @@ def kept_once(select: exp.Select, catalog: Catalog, dialect: str = "") -> set[st
     return grain.holding(
         lambda alias, known: (
             every <= unions.get(alias, frozenset())
-            and _all_known(alias, tables, edges, known)
+            and _all_known(alias, tables, edges, known, grain.lookups)
         )
     )
 
@@ -615,11 +621,42 @@ def one_row_per_group(
 
 
 def _unions(select: exp.Select) -> dict[str, frozenset[int]]:
-    """The UNION ALLs each relation of *select* is a branch of (:data:`BRANCH_OF`)."""
+    """The UNION ALLs each relation of *select* is a branch of (:data:`BRANCH_OF`).
+
+    Not one whose branches a grouping key, or a constant ``WHERE`` compares,
+    tells apart (:data:`LABEL_OF`): each group holds one branch's rows.
+    """
+    apart = _told_apart(select)
     return {
-        node.alias_or_name.lower(): node.meta.get(BRANCH_OF, frozenset())
+        node.alias_or_name.lower(): node.meta.get(BRANCH_OF, frozenset()) - apart
         for node in _relations(select)
     }
+
+
+def _told_apart(select: exp.Select) -> frozenset[int]:
+    """The UNION ALLs of which each group of *select* holds one branch's rows."""
+
+    def label(node: exp.Expr) -> frozenset[int]:
+        value = node.unalias().unnest()
+        while isinstance(value, exp.Cast):
+            value = value.this.unnest()
+        found: frozenset[int] = value.meta.get(LABEL_OF, frozenset())
+        return found
+
+    apart: frozenset[int] = frozenset()
+    group = select.args.get("group")
+    if group is not None:
+        # Under ROLLUP and the like nothing is kept once (_grain).
+        every = group.args.get("all") and not group.expressions
+        for key in select.expressions if every else group.expressions:
+            apart |= label(key)
+    where = select.args.get("where")
+    for test in _conjuncts(where.this if where is not None else None):
+        if isinstance(test, exp.EQ):
+            left, right = test.this.unnest(), test.expression.unnest()
+            if isinstance(left, exp.Literal) and isinstance(right, exp.Literal):
+                apart |= label(left) | label(right)
+    return apart
 
 
 @dataclass(frozen=True)
@@ -633,6 +670,9 @@ class _Grain:
     keys: list[list[Ref | None]]
     #: Tables a window function reads, which no grouping keeps once.
     windowed: set[str]
+    #: Relations of which a row of those before them meets one at most ->
+    #: those before them (:func:`_lookups`).
+    lookups: dict[str, frozenset[str]]
 
     def holding(self, test: Callable[[str, set[Ref]], bool]) -> set[str]:
         """The tables whose every reference passes *test* under each reading.
@@ -723,7 +763,35 @@ def _grain(
         [r if r is None or tables[r[0]][1].kind(r[1]) else None for r in readings]
         for readings in keys
     ]
-    return _Grain(tables, edges, pinned, keys, windowed)
+    return _Grain(tables, edges, pinned, keys, windowed, _lookups(select))
+
+
+#: Join kinds that match a row before them with one joined row at most, or
+#: only test for one.
+_ONE_MATCH_KINDS = frozenset({"SEMI", "ANTI", "ANY"})
+
+
+def _is_lookup(join: exp.Join) -> bool:
+    """Whether *join* adds one row at most to each row before it."""
+    if (join.args.get("side") or "").upper() not in ("", "LEFT"):
+        return False
+    return (join.args.get("method") or "").upper() == "ASOF" or (
+        not join.args.get("method")
+        and (join.args.get("kind") or "").upper() in _ONE_MATCH_KINDS
+    )
+
+
+def _lookups(select: exp.Select) -> dict[str, frozenset[str]]:
+    """The relations of *select* joined as lookups -> those before each."""
+    from_ = select.args.get("from_") or select.args.get("from")
+    before = [from_.this.alias_or_name.lower()] if from_ is not None else []
+    found: dict[str, frozenset[str]] = {}
+    for join in select.args.get("joins") or []:
+        name = join.this.alias_or_name.lower()
+        if _is_lookup(join):
+            found[name] = frozenset(before)
+        before.append(name)
+    return found
 
 
 def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]:
@@ -1101,8 +1169,9 @@ def _equalities(
 ) -> tuple[list[tuple[Ref, Ref, str]] | None, set[Ref]]:
     """The equalities that carry what is known, and the columns a constant fixes.
 
-    None for the edges when a join matches rows by no equality (ASOF,
-    POSITIONAL). A ``USING`` or ``NATURAL`` join compares what
+    None for the edges when a join matches rows by no equality and is no
+    lookup (POSITIONAL, ``RIGHT ASOF``); a lookup's condition carries nothing
+    (:func:`_lookups`). A ``USING`` or ``NATURAL`` join compares what
     :func:`folded` says, as its ``ON`` would. A name also read as an alias compares no certain column: ClickHouse
     reads ``WHERE student_id = 0`` beside ``0 AS student_id`` as ``0 = 0``.
 
@@ -1199,6 +1268,8 @@ def _equalities(
         dialect,
     )
     for index, join in enumerate(select.args.get("joins") or []):
+        if _is_lookup(join):
+            continue
         if (join.args.get("method") or "").upper() not in ("", "NATURAL"):
             # ASOF and POSITIONAL match rows by no equality.
             return None, set()
@@ -1541,19 +1612,25 @@ def _all_known(
     tables: dict[str, tuple[str, Keyed]],
     edges: list[tuple[Ref, Ref, str]],
     grouped: set[Ref],
+    lookups: Mapping[str, frozenset[str]],
 ) -> bool:
     """Whether *measured*'s key and the grouping keys fix one row of every table."""
     known = set(grouped)
     known.update((measured, column) for column in tables[measured][1].primary_key)
-    return _whole(tables, edges, known) == set(tables)
+    return _whole(tables, edges, known, lookups) == set(tables)
 
 
 def _whole(
     tables: dict[str, tuple[str, Keyed]],
     edges: list[tuple[Ref, Ref, str]],
     fixed: set[Ref],
+    lookups: Mapping[str, frozenset[str]] | None = None,
 ) -> set[str]:
-    """The references *fixed* columns fix to one row: their whole key is known."""
+    """The references *fixed* columns fix to one row: their whole key is known.
+
+    And each of *lookups* once those before it are fixed: one row of each
+    meets one of it.
+    """
     known = set(fixed)
     whole: set[str] = set()
     changed = True
@@ -1575,5 +1652,10 @@ def _whole(
             ):
                 whole.add(alias)
                 known.update((alias, column) for column in keyed.columns)
+                changed = True
+        for alias, before in (lookups or {}).items():
+            if alias in tables and alias not in whole and before <= whole:
+                whole.add(alias)
+                known.update((alias, column) for column in tables[alias][1].columns)
                 changed = True
     return whole

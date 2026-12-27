@@ -873,6 +873,17 @@ def test_duckdb_reads_a_pattern_as_the_database_does(
             "REPLACE (lower(name) AS name))) FROM customers)",
             [],
         ),
+        # COALESCE is named after the column it takes first.
+        (
+            "SELECT email FROM (SELECT lower(COLUMNS(* EXCLUDE (id, email) "
+            "REPLACE (coalesce(email, '') AS segment))) FROM customers)",
+            ["customers.email"],
+        ),
+        (
+            "SELECT email FROM (SELECT lower(COLUMNS(* EXCLUDE (id, email) "
+            "REPLACE (ifnull((email), '') AS segment))) FROM customers)",
+            ["customers.email"],
+        ),
         (
             "SELECT s FROM (SELECT struct_pack(*COLUMNS(* EXCLUDE (email, name))) "
             "AS s FROM customers)",

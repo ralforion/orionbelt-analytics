@@ -364,7 +364,7 @@ def test_a_total_grouped_so_that_nothing_repeats_passes(
         # The rows an ANTI join keeps fail its condition: oi.id = 1 fixes nothing.
         "SELECT oi.id, SUM(o.total) FROM orders o "
         "JOIN order_items oi ON oi.order_id = o.id "
-        "ANTI JOIN orders x ON x.id = oi.order_id AND oi.id = 1 GROUP BY oi.id",
+        "ANTI JOIN orders x ON x.id = oi.order_id AND oi.id = 1 GROUP BY oi.order_id",
         # Renamed columns: this oi.id is the quantity, no key at all.
         "SELECT oi.id, SUM(o.total) FROM orders o "
         "JOIN order_items AS oi(qty, order_id, id) ON oi.order_id = o.id "
@@ -587,6 +587,38 @@ def test_an_outer_join_carries_what_is_known_toward_its_nulls_only() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("sql", "kept"),
+    [
+        # A row meets one row of these at most, or is only tested.
+        (
+            "SELECT s.id, SUM(c.credits) "
+            + THROUGH
+            + "ANTI JOIN clubs k ON k.id = s.id GROUP BY s.id",
+            {"courses", "student_courses"},
+        ),
+        (
+            "SELECT s.id, SUM(c.credits) "
+            + THROUGH
+            + "SEMI JOIN clubs k ON k.id = s.id GROUP BY s.id",
+            {"courses", "student_courses"},
+        ),
+        # But several rows before it may meet one row of its own: a course.
+        (
+            "SELECT s.id, SUM(c.credits) FROM students s "
+            "JOIN student_courses sc ON sc.student_id = s.id "
+            "ASOF JOIN courses c ON c.id = sc.course_id AND c.credits >= 0 "
+            "GROUP BY s.id",
+            {"student_courses"},
+        ),
+    ],
+)
+def test_a_join_of_one_match_repeats_nothing_before_it(
+    sql: str, kept: set[str]
+) -> None:
+    assert _kept(sql) == kept
+
+
 def test_a_window_reading_no_measured_table_changes_nothing() -> None:
     assert "courses" in _kept(
         "SELECT s.id, SUM(c.credits), ROW_NUMBER() OVER (ORDER BY s.id) "
@@ -635,13 +667,10 @@ def test_a_grouping_key_may_be_a_position_or_an_output_name() -> None:
         "SELECT s.id, SUM(u.n) FROM students s JOIN unknown_t u ON u.id = s.id "
         "GROUP BY s.id",
         # Joins that match rows by other rules than every row's equality.
-        "SELECT s.id, SUM(c.credits) " + THROUGH + "ANTI JOIN clubs k ON k.id = s.id "
-        "GROUP BY s.id",
-        "SELECT s.id, SUM(c.credits) " + THROUGH + "SEMI JOIN clubs k ON k.id = s.id "
-        "GROUP BY s.id",
         "SELECT s.id, SUM(c.credits) FROM students s "
         "JOIN student_courses sc ON sc.student_id = s.id "
-        "ASOF JOIN courses c ON c.id = sc.course_id AND c.credits >= 0 GROUP BY s.id",
+        "ASOF RIGHT JOIN courses c ON c.id = sc.course_id AND c.credits >= 0 "
+        "GROUP BY s.id",
         "SELECT s.id, SUM(c.credits) FROM students s POSITIONAL JOIN courses c "
         "GROUP BY s.id",
     ],

@@ -64,6 +64,7 @@ from sqlglot.schema import MappingSchema, normalize_name
 
 from .group_grain import (
     BRANCH_OF,
+    LABEL_OF,
     ROW_GENERATORS,
     as_re2,
     expands,
@@ -225,9 +226,10 @@ def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
     """*variant* with every relation that keeps its rows written in."""
     _generators_joined(variant, dialect)
     _constants_ungrouped(variant)
+    _hide_pairing(variant)
     # Relations nested in relations first: a CTE filtering one that filters
     # a table is then one filter of that table.
-    variant = merge_subqueries(variant)
+    variant = _merged(variant)
     selects = list(variant.find_all(exp.Select))
     # Innermost first: a relation filtering one that repeats rows then reads
     # the repeats (_mark_repeats) and passes them on.
@@ -235,7 +237,62 @@ def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
         _copies_in_place(select, dialect)
     for select in selects:
         _derived_to_from(select)
-    return merge_subqueries(variant)
+    variant = _merged(variant)
+    _show_pairing(variant)
+    return variant
+
+
+def _merged(tree: exp.Expr) -> exp.Expr:
+    """*tree* with the relations sqlglot can merge written in, or as it is.
+
+    sqlglot looks an output up by its name, and fails on one of a star it
+    could not write out: the other rewrites then judge the query without it.
+    It writes into *tree* itself, so that is copied where one could fail it.
+    """
+    starred = any(
+        isinstance(subquery.this, exp.Select) and subquery.this.is_star
+        for subquery in tree.find_all(exp.Subquery)
+    )
+    try:
+        merged: exp.Expr = merge_subqueries(tree.copy() if starred else tree)
+    except KeyError as error:
+        if not starred:
+            raise
+        logger.debug("Not merging a relation without %s", error)
+        return tree
+    return merged
+
+
+#: The key of a join's ``meta`` holding the method and kind it was written
+#: with, while :func:`_written_in` hides them.
+_PAIRING = "oba_pairing"
+
+
+def _hide_pairing(tree: exp.Expr) -> None:
+    """Write each join that pairs rows its own way as an ordinary one.
+
+    sqlglot writes no relation into a query, nor one out of it, beside an
+    ``ASOF``, ``POSITIONAL`` or ClickHouse ``ANY`` join: which rows it pairs
+    may change. Which tables it can repeat does not, so for judging the
+    relation is written in around it, the join keeping its place and side
+    and, once done (:func:`_show_pairing`), its method.
+    """
+    for join in tree.find_all(exp.Join):
+        method, kind = join.args.get("method"), join.args.get("kind")
+        hidden = (method or "").upper() in ("ASOF", "POSITIONAL")
+        if hidden or (kind or "").upper() in ("ASOF", "ANY", "PASTE"):
+            join.meta[_PAIRING] = (method, kind)
+            join.set("method", None)
+            join.set("kind", None)
+
+
+def _show_pairing(tree: exp.Expr) -> None:
+    """Undo :func:`_hide_pairing`."""
+    for join in tree.find_all(exp.Join):
+        if _PAIRING in join.meta:
+            method, kind = join.meta.pop(_PAIRING)
+            join.set("method", method)
+            join.set("kind", kind)
 
 
 def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
@@ -250,7 +307,7 @@ def _outer_joins_inner(tree: exp.Expr) -> exp.Expr | None:
     matches as often as an inner join does, and one it does not match once,
     so the query with those outer joins inner repeats a table's rows where
     the query does: it is judged too. Only a relation that keeps its rows
-    and joins its tables by inner, cross and outer joins counts, and no join
+    and joins tables counts (:func:`_joins_tables`), and no join
     the query keeps only the unmatched rows of (:func:`_anti_join`). None
     where no SELECT has one.
     """
@@ -310,41 +367,68 @@ def _outer_sides(select: exp.Select, join: exp.Join) -> tuple[set[str], set[str]
     return sides.get((join.side or "").upper(), (set(), set()))
 
 
-def keeps_unmatched(select: exp.Select, join: exp.Join) -> bool:
+def keeps_unmatched(
+    select: exp.Select,
+    join: exp.Join,
+    named: Mapping[str, Collection[str]] | None = None,
+) -> bool:
     """Whether *select* keeps only the rows outer *join* did not match.
 
     ``LEFT JOIN order_items i ON i.order_id = o.order_id WHERE i.order_id IS
     NULL`` returns each order without a line once: a column the join's
     equality compares is never NULL in a matched row, so none is returned.
+    So with ``USING (order_id)``, and a column NATURAL compares.
+
+    Args:
+        select: The SELECT.
+        join: One of its joins.
+        named: What *join* compares by USING or NATURAL: each column -> the
+            relations before it whose column that is
+            (:attr:`src.group_grain.Folds.compared`).
     """
-    if (join.kind or "").upper() not in ("", "OUTER") or join.args.get("method"):
+    method = (join.args.get("method") or "").upper()
+    if (join.kind or "").upper() not in ("", "OUTER") or method not in ("", "NATURAL"):
         return False
     nullable, _ = _outer_sides(select, join)
     if not nullable:
         return False
     compared = {
-        column.sql()
-        for conjunct in _conjuncts(join.args.get("on"))
+        (column.table, column.name)
+        for conjunct in conjuncts(join.args.get("on"))
         if isinstance(conjunct, exp.EQ)
-        for column in (conjunct.this, conjunct.expression)
+        for column in (conjunct.this.unnest(), conjunct.expression.unnest())
         if isinstance(column, exp.Column) and column.table in nullable
     }
+    using = {column.name for column in join.args.get("using") or []}
     where = _arg(select, "where")
-    return any(
-        isinstance(conjunct, exp.Is)
-        and isinstance(conjunct.expression, exp.Null)
-        and isinstance(conjunct.this, exp.Column)
-        and conjunct.this.sql() in compared
-        for conjunct in _conjuncts(where.this if where is not None else None)
-    )
+    for conjunct in conjuncts(where.this if where is not None else None):
+        if not isinstance(conjunct, exp.Is) or not isinstance(
+            conjunct.expression, exp.Null
+        ):
+            continue
+        column = conjunct.this.unnest()
+        if not isinstance(column, exp.Column) or column.table not in nullable:
+            continue
+        if (column.table, column.name) in compared:
+            return True
+        readers = (named or {}).get(column.name.lower())
+        if (join.side or "").upper() == "LEFT":
+            # The joined relation's own column of the name.
+            if column.name in using or readers:
+                return True
+        elif readers is not None and list(readers) == [column.table.lower()]:
+            # Of several folded before it, only the one it is compared with:
+            # another may be NULL in a matched row.
+            return True
+    return False
 
 
-def _conjuncts(condition: exp.Expr | None) -> list[exp.Expr]:
+def conjuncts(condition: exp.Expr | None) -> list[exp.Expr]:
     """The conditions *condition* requires all of, out of any parentheses."""
     while isinstance(condition, exp.Paren):
         condition = condition.this
     if isinstance(condition, exp.And):
-        return _conjuncts(condition.this) + _conjuncts(condition.expression)
+        return conjuncts(condition.this) + conjuncts(condition.expression)
     return [condition] if condition is not None else []
 
 
@@ -360,14 +444,20 @@ def _relation_names_before(select: exp.Select, join: exp.Join) -> set[str]:
 
 
 def _joins_tables(query: exp.Expr) -> bool:
-    """Whether *query* keeps its rows and joins by inner, cross and outer joins."""
+    """Whether *query* keeps its rows and joins relations by their conditions.
+
+    By any join, ``ASOF`` too: it is written in as it is. One that only
+    tests rows, by ``SEMI`` and ``ANTI`` joins, joins none: it filters a
+    table (:func:`_filtered_table`).
+    """
     joins = list(query.args.get("joins") or []) if isinstance(query, exp.Select) else []
     return (
         bool(joins)
         and keeps_rows(query)
+        and any((join.kind or "").upper() not in ("SEMI", "ANTI") for join in joins)
         and all(
-            (join.kind or "").upper() in ("", "INNER", "CROSS", "OUTER")
-            and not join.args.get("method")
+            not join.args.get("using")
+            and (join.args.get("method") or "").upper() != "NATURAL"
             for join in joins
         )
     )
@@ -480,6 +570,7 @@ def _qualified(
                     _sqlglot_schema(attempt, visible, dialect) if attempt else None,
                     partial,
                 )
+                _align_by_name(qualified)
                 _write_star_keys(qualified)
                 _plain_folds(qualified, dialect, kinds)
                 return qualified
@@ -533,7 +624,7 @@ def _plain_folds(tree: exp.Expr, dialect: str, kinds: Kinds | None) -> None:
             ) or side == "FULL":
                 continue
             joined = join.this.alias_or_name
-            for conjunct in _conjuncts(join.args.get("on")):
+            for conjunct in conjuncts(join.args.get("on")):
                 if not (
                     isinstance(conjunct, exp.EQ)
                     and isinstance(conjunct.this, exp.Column)
@@ -634,6 +725,7 @@ def _prepared(
     tree = _spread(parsed.copy(), dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)
+    _align_by_name(tree)
     for coalesce in tree.find_all(exp.Coalesce):
         coalesce.meta[_WRITTEN_COALESCE] = True
     star_known = _star_known(schema, visible)
@@ -657,6 +749,75 @@ def _prepared(
         _write_repeats_apart(tree, star_known, star_columns, dialect)
     _unplace_positions(tree, star_known, dialect, star_columns)
     return tree
+
+
+def _align_by_name(tree: exp.Expr) -> None:
+    """Write each ``UNION ... BY NAME`` of *tree* as a union by position.
+
+    ``SELECT order_id, qty ... UNION ALL BY NAME SELECT qty, item_id ...``
+    returns ``order_id``, ``qty`` and ``item_id``, each NULL in a branch
+    without it: the branches are written so, each output at its place. One
+    with a star is left until the star is written out, and as it is where it
+    cannot be. Inner unions first, whose outputs an outer one aligns.
+    """
+    for union in reversed(list(tree.find_all(exp.Union))):
+        if not union.args.get("by_name") or union.args.get("on"):
+            continue
+        left, right = _leaves(union.left), _leaves(union.right)
+        if not left or not right or union.side or union.kind:
+            continue
+        lists = [_output_names(left[0]), _output_names(right[0])]
+        if any(names is None for names in lists):
+            continue
+        ours, theirs = (names or [] for names in lists)
+        if any(len(leaf.expressions) != len(ours) for leaf in left) or any(
+            len(leaf.expressions) != len(theirs) for leaf in right
+        ):
+            continue
+        first = {name.lower(): name for name in reversed([*ours, *theirs])}
+        order = list(dict.fromkeys(name.lower() for name in [*ours, *theirs]))
+        for leaves, names in ((left, ours), (right, theirs)):
+            places = {name.lower(): i for i, name in reversed(list(enumerate(names)))}
+            for leaf in leaves:
+                outputs = list(leaf.expressions)
+                leaf.set(
+                    "expressions",
+                    [
+                        (
+                            exp.alias_(outputs[places[name]].unalias(), first[name])
+                            if name in places
+                            else exp.alias_(exp.Null(), first[name])
+                        )
+                        for name in order
+                    ],
+                )
+        union.set("by_name", None)
+
+
+def _leaves(query: exp.Expr) -> list[exp.Select]:
+    """The SELECTs of a chain of set operations by position; empty if other."""
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if isinstance(query, exp.SetOperation):
+        if query.args.get("by_name"):
+            return []
+        left, right = _leaves(query.left), _leaves(query.right)
+        return [*left, *right] if left and right else []
+    return [query] if isinstance(query, exp.Select) else []
+
+
+def _output_names(select: exp.Select) -> list[str] | None:
+    """The names of *select*'s outputs; None with a star or ``COLUMNS()``.
+
+    An output without one is called by its text, as good as any here.
+    """
+    if any(
+        projection.find(exp.Star, exp.Columns) is not None
+        and projection.find(exp.AggFunc) is None
+        for projection in select.expressions
+    ):
+        return None
+    return [p.alias_or_name or p.sql() for p in select.expressions]
 
 
 def _write_matched_stars(tree: exp.Expr) -> None:
@@ -2190,6 +2351,7 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
         names = [projection.alias_or_name for projection in branches[0].selects]
         if any(len(branch.selects) != len(names) for branch in branches):
             continue
+        labels = _labels(branches)
         for branch in branches:
             variant = tree.copy()
             target = list(variant.find_all(exp.Subquery))[index]
@@ -2201,12 +2363,40 @@ def _union_variants(tree: exp.Expr, depth: int = 0) -> Iterator[exp.Expr]:
                     for p, name in zip(renamed.selects, names, strict=True)
                 ],
             )
+            for at in labels:
+                label = renamed.expressions[at].unalias()
+                label.meta[LABEL_OF] = label.meta.get(LABEL_OF, frozenset()) | {depth}
             for table in renamed.find_all(exp.Table):
                 table.meta[BRANCH_OF] = table.meta.get(BRANCH_OF, frozenset()) | {depth}
             target.set("this", renamed)
             yield from _union_variants(variant, depth + 1)
         return
     yield tree
+
+
+def _labels(branches: list[exp.Select]) -> list[int]:
+    """The outputs in which every one of *branches* returns another constant.
+
+    ``'web' AS source`` and ``'store'``. All texts, compared as the loosest
+    collation would -- case and padding aside, and ASCII only -- or all
+    whole numbers: any other may be equal where the database compares them.
+    """
+    found = []
+    for at in range(len(branches[0].expressions)):
+        values = [branch.expressions[at].unalias() for branch in branches]
+        if not all(isinstance(value, exp.Literal) for value in values):
+            continue
+        texts = {value.is_string for value in values}
+        names = {value.name.strip().lower() for value in values}
+        if len(texts) != 1 or len(names) != len(values):
+            continue
+        if all(
+            name.isascii()
+            and (True in texts or (name.isdigit() and name == str(int(name))))
+            for name in names
+        ):
+            found.append(at)
+    return found
 
 
 def _limits(node: exp.Expr) -> bool:
@@ -2690,7 +2880,7 @@ def _constants_ungrouped(tree: exp.Expr) -> None:
     sqlglot writes no such relation in: the key would become ``3``, a
     position. So a key or an ``ORDER BY`` that is such an output becomes the
     constant cast, which is none, and a ``GROUP BY ALL`` with no other key
-    is dropped.
+    is written with those.
     """
     for select in tree.find_all(exp.Select):
         group = select.args.get("group")
@@ -2707,8 +2897,13 @@ def _constants_ungrouped(tree: exp.Expr) -> None:
             for projection in select.expressions
             if projection.find(exp.AggFunc) is None
         ]
-        if keys and all(_constant(key.unalias(), select) is not None for key in keys):
-            select.set("group", None)
+        constants = [_constant(key.unalias(), select) for key in keys]
+        if keys and all(constant is not None for constant in constants):
+            group.set("all", None)
+            group.set(
+                "expressions",
+                [exp.cast(c.copy(), "text") for c in constants if c is not None],
+            )
 
 
 def _columns_in(clause: exp.Expr) -> list[exp.Column]:
@@ -2772,6 +2967,7 @@ def _plain(join: exp.Join) -> bool:
         not join.side
         and (join.kind or "").upper() in ("", "INNER", "CROSS")
         and not join.args.get("method")
+        and _PAIRING not in join.meta
     )
 
 
@@ -2842,18 +3038,24 @@ def _copies_in_place(select: exp.Select, dialect: str = "") -> None:
 
 
 def _derived_to_from(select: exp.Select) -> None:
-    """Move a derived table joined by inner joins only to ``FROM``.
+    """Move a derived table joined by an inner join to ``FROM``.
 
-    sqlglot writes a derived table into its reader from ``FROM`` alone. When
-    every join of *select* is an inner or a cross join, their order does not
-    matter: the first derived table that keeps its rows becomes the ``FROM``
-    and the other relations follow in their order. Each condition of the
-    joins goes to the ``ON`` of the first join after which every relation it
-    reads is there -- kept in an ``ON``, not moved to ``WHERE``, since which
-    columns a join compares is what says which relationship it uses.
+    sqlglot writes a derived table into its reader from ``FROM`` alone. The
+    order of inner and cross joins does not matter: the first derived table
+    so joined that keeps its rows becomes the ``FROM``, and the other
+    relations follow in their order. Each condition of those joins goes to
+    the ``ON`` of the first of them after which every relation it reads is
+    there -- kept in an ``ON``, since which columns a join compares is what
+    says which relationship it uses.
 
-    Nothing happens when ``FROM`` already holds one, or when a condition
-    reads something other than the relations of *select* by their names.
+    A ``LEFT``, ``ASOF``, ``SEMI`` or ``ANTI`` join among them stays as it
+    is: it adds to each row before it, or drops it, by relations that still
+    come before it. A condition that is complete only there goes to
+    ``WHERE``, never to its ``ON``.
+
+    Nothing happens when ``FROM`` already holds one, beside a ``RIGHT`` or
+    ``FULL`` join, or when a condition reads something other than the
+    relations of *select* by their names.
     """
     joins = select.args.get("joins") or []
     from_ = _arg(select, "from")
@@ -2862,12 +3064,8 @@ def _derived_to_from(select: exp.Select) -> None:
     if isinstance(from_.this, exp.Subquery) and keeps_rows(from_.this.this):
         return
     if any(
-        j.side
-        or (j.kind or "").upper() not in ("", "INNER", "CROSS")
-        or j.args.get("using")
-        # ASOF and POSITIONAL pair rows otherwise than by their conditions,
-        # and NATURAL by columns it does not name: rebuilt as plain joins,
-        # they would match rows the query does not.
+        (j.side or "").upper() not in ("", "LEFT") or j.args.get("using")
+        # NATURAL joins by columns it does not name.
         or j.args.get("method")
         for j in joins
     ):
@@ -2876,7 +3074,9 @@ def _derived_to_from(select: exp.Select) -> None:
         (
             i + 1
             for i, j in enumerate(joins)
-            if isinstance(j.this, exp.Subquery) and keeps_rows(j.this.this)
+            if _plain(j)
+            and isinstance(j.this, exp.Subquery)
+            and keeps_rows(j.this.this)
         ),
         None,
     )
@@ -2886,14 +3086,14 @@ def _derived_to_from(select: exp.Select) -> None:
     names = [r.alias_or_name.lower() for r in relations]
     if not all(names) or len(set(names)) != len(names):
         return
-    conjuncts: list[exp.Expr] = []
+    stated: list[exp.Expr] = []
     for join in joins:
         on = join.args.get("on")
-        if on is not None:
+        if on is not None and _plain(join):
             on = on.unnest()
-            conjuncts += list(on.flatten()) if isinstance(on, exp.And) else [on]
+            stated += list(on.flatten()) if isinstance(on, exp.And) else [on]
     reads: list[set[str]] = []
-    for conjunct in conjuncts:
+    for conjunct in stated:
         columns = list(conjunct.find_all(exp.Column))
         read = {c.table.lower() for c in columns}
         if (
@@ -2905,15 +3105,23 @@ def _derived_to_from(select: exp.Select) -> None:
         reads.append(read)
     order = [position, *(i for i in range(len(relations)) if i != position)]
     there = {names[position]}
-    pending = list(range(len(conjuncts)))
+    pending = list(range(len(stated)))
     rejoined = []
+    after: list[exp.Expr] = []
     for i in order[1:]:
         there.add(names[i])
         mine = [k for k in pending if reads[k] <= there]
         pending = [k for k in pending if k not in mine]
+        own = [stated[k].copy() for k in mine]
+        if i and not _plain(joins[i - 1]):
+            rejoined.append(joins[i - 1].copy())
+            after += own
+            continue
         join = exp.Join(this=relations[i].copy())
-        if mine:
-            join.set("on", exp.and_(*(conjuncts[k].copy() for k in mine)))
+        if own:
+            join.set("on", exp.and_(*own))
         rejoined.append(join)
     select.set(_key(select, "from"), exp.From(this=relations[position].copy()))
     select.set("joins", rejoined)
+    if after:
+        select.where(*after, copy=False)

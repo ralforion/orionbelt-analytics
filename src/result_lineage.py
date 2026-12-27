@@ -304,6 +304,21 @@ def _matched_star(matcher: exp.Expr) -> tuple[exp.Star | None, str]:
     return (argument, "") if isinstance(argument, exp.Star) else (None, "")
 
 
+def _replacement_name(value: exp.Expr) -> str:
+    """What DuckDB calls ``f(COLUMNS(* REPLACE (value AS c)))``, for ``c``.
+
+    The column *value* is, or a ``COALESCE`` or ``IFNULL`` of it first --
+    ``lower(coalesce(email, ''))`` is ``email`` -- and else the expression's
+    text, some name that is no plain word (:data:`_UNNAMED`).
+    """
+    value = value.unnest()
+    while isinstance(value, exp.Coalesce):
+        value = value.this.unnest()
+    if isinstance(value, exp.Column):
+        return value.name
+    return _UNNAMED + ".*[^a-z0-9_].*"
+
+
 def _same(name: str) -> str:
     return name
 
@@ -666,11 +681,7 @@ class _Lineage:
         }
         if inside:
             renamed = {
-                self._fold(alias.alias): (
-                    self._fold(alias.this.name)
-                    if isinstance(alias.this, exp.Column)
-                    else _UNNAMED + ".*[^a-z0-9_].*"
-                )
+                self._fold(alias.alias): self._fold(_replacement_name(alias.this))
                 for alias in star.args.get("replace") or []
                 if isinstance(alias, exp.Alias)
             }
