@@ -106,7 +106,7 @@ class Keyed:
     #: All of its columns, lower-cased.
     columns: tuple[str, ...]
     #: The kind of value each column holds, in the order of *columns*:
-    #: "exact" (integer, decimal), "approx" (float, double), "text", "date",
+    #: "exact" (integer; a decimal with its digits, :func:`decimal_kind`), "approx" (float, double), "text", "date",
     #: "boolean", "uuid", "binary" or "interval"; "" where it is not known,
     #: and for a timestamp or time of day, which a time zone can merge. Only
     #: a value of a key's own kind fixes the key.
@@ -883,7 +883,7 @@ def _output_readings(names: _Names, dialect: str = "") -> list[list[Ref | None]]
                     kinds = {
                         tables[m][1].kind(c) if m in tables else "" for m in members
                     }
-                    if len(kinds) == 1 and "" not in kinds:
+                    if common_kind(kinds):
                         keys.extend([[(m, c)] for m in sorted(members) if m in tables])
         elif isinstance(node, exp.Column):
             keys.append(names.readings(node, own))
@@ -1137,6 +1137,54 @@ _EXACT_DECIMAL_DIALECTS = frozenset(
 _EXACT_DIGITS = 18
 
 
+#: The digits a database's widest common decimal holds, before and after the
+#: point: DuckDB, Snowflake and Databricks round a value to fit in.
+_DECIMAL_DIGITS = 38
+
+#: The digits of a 64-bit integer, unsigned.
+_INTEGER_DIGITS = 20
+
+_DECIMAL_KIND = re.compile(r"exact(?:\((\d+),(\d+)\))?")
+
+
+def decimal_kind(precision: int, scale: int) -> str:
+    """The kind of value a ``DECIMAL(precision, scale)`` holds.
+
+    "exact" where every value is one of a 64-bit integer's; else with the
+    digits before and after its point, which say what it may be compared or
+    combined with unrounded (:func:`common_kind`).
+    """
+    whole = max(precision - scale, 0)
+    if scale <= 0 and whole <= _INTEGER_DIGITS:
+        return "exact"
+    return f"exact({whole},{max(scale, 0)})"
+
+
+def common_kind(kinds: Collection[str]) -> str:
+    """The one kind values of *kinds* have when compared or combined; "" if none.
+
+    Two decimals meet in one that holds the digits of both. Where that has
+    more than the database's widest, it rounds: beside a ``DECIMAL(38,0)``,
+    1.01 and 1.02 of a ``DECIMAL(38,2)`` are one value. One type stays as
+    it is.
+    """
+    found = set(kinds)
+    if len(found) == 1:
+        return found.pop()
+    shapes = [_DECIMAL_KIND.fullmatch(kind) for kind in found]
+    if not shapes or not all(shapes):
+        return ""
+    digits = [
+        (int(shape[1] or _INTEGER_DIGITS), int(shape[2] or 0))
+        for shape in shapes
+        if shape is not None
+    ]
+    whole, scale = (max(side) for side in zip(*digits, strict=True))
+    if whole + scale > _DECIMAL_DIGITS:
+        return ""
+    return decimal_kind(whole + scale, scale)
+
+
 def literal_kind(node: exp.Expr, dialect: str = "") -> str:
     """The kind of value a literal is in *dialect*; "" when not certain.
 
@@ -1157,7 +1205,10 @@ def literal_kind(node: exp.Expr, dialect: str = "") -> str:
     if sum(ch.isdigit() for ch in written) > _EXACT_DIGITS:
         return ""
     if "." in written:
-        return "exact" if dialect in _EXACT_DECIMAL_DIALECTS else ""
+        if dialect not in _EXACT_DECIMAL_DIALECTS:
+            return ""
+        digits = sum(ch.isdigit() for ch in written)
+        return decimal_kind(digits, len(written.partition(".")[2]))
     return "exact"
 
 
@@ -1224,7 +1275,7 @@ def _equalities(
         a, b = names.certain(left), names.certain(right)
         if a and b:
             # Only between columns known to hold the same kind of value.
-            if not kind(a) or kind(a) != kind(b):
+            if not common_kind({kind(a), kind(b)}):
                 return
             if side == "":
                 edges.append((a, b, _BOTH))
@@ -1256,7 +1307,7 @@ def _equalities(
                 continue
             if sources is None or len(sources) > 1:
                 return
-            if not kind(ref) or kind(ref) != value_kind:
+            if not common_kind({kind(ref), value_kind}):
                 return
             # The outer column a subquery reads fixes its value only if equal
             # values of it are one value: text may be equal under a collation

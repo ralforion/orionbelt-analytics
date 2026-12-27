@@ -18,6 +18,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -1240,6 +1241,31 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Schema introspection (delegated to driver)
     # ------------------------------------------------------------------
+
+    def current_catalog(self) -> str | None:
+        """The database, catalog or project connected to, as SQL names it.
+
+        None where a table's name states none, or it is not known: DuckDB
+        calls a file by its name up to the first dot, and ``:memory:``
+        ``memory``; MotherDuck's is the server's to say.
+        """
+        info = self.connection_info or {}
+        kind = info.get("type")
+        if kind == "duckdb":
+            path = str(info.get("database_path") or ":memory:")
+            if info.get("is_motherduck"):
+                return None
+            if path == ":memory:":
+                return "memory"
+            return Path(path).name.partition(".")[0] or None
+        key = {
+            "postgresql": "database",
+            "snowflake": "database",
+            "databricks": "catalog",
+            "bigquery": "project_id",
+        }.get(str(kind))
+        name = info.get(key) if key else None
+        return str(name) if name else None
 
     def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
         """The connected database's 128-bit integer columns, where it reports them.

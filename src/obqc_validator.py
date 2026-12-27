@@ -28,6 +28,7 @@ from sqlglot.errors import ParseError
 
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
+    ELSEWHERE,
     Required,
     Schema,
     Visible,
@@ -46,9 +47,12 @@ from .fan_trap_examples import (
     union_all_legs,
 )
 from .group_grain import (
+    Catalog,
     Folds,
     Keyed,
     Merged,
+    common_kind,
+    decimal_kind,
     folded,
     kept_once,
     one_row_per_group,
@@ -373,7 +377,30 @@ def _sql_kind(sql_type: str) -> str:
     while wrapped := _SQL_TYPE_WRAPPER.match(written):
         written = wrapped.group(1).strip()
     name = re.match(r"[a-z_][a-z0-9_]*", written)
-    return _SQL_KINDS.get(name.group(0), "") if name else ""
+    kind = _SQL_KINDS.get(name.group(0), "") if name else ""
+    digits = re.match(r"[a-z_][a-z0-9_]*\s*\((\d+)\s*(?:,\s*(-?\d+)\s*)?\)", written)
+    if name is None or kind != "exact" or digits is None:
+        return kind
+    first, second = int(digits[1]), int(digits[2] or 0)
+    if name.group(0) in _DECIMAL_WIDTHS:  # Decimal64(2): its scale
+        return decimal_kind(_DECIMAL_WIDTHS[name.group(0)], first)
+    if name.group(0) in _DECIMAL_NAMES:
+        return decimal_kind(first, second)
+    return kind  # INT(11): a display width
+
+
+#: SQL types whose digits their parameters state, as precision and scale.
+_DECIMAL_NAMES = frozenset(
+    {"decimal", "numeric", "number", "dec", "bignumeric", "bigdecimal"}
+)
+
+#: ClickHouse's decimals, whose one parameter is the scale -> their precision.
+_DECIMAL_WIDTHS = {
+    "decimal32": 9,
+    "decimal64": 18,
+    "decimal128": 38,
+    "decimal256": 76,
+}
 
 
 #: Dialects whose text equality may match keys their unique index keeps
@@ -786,6 +813,10 @@ class TableSchema:
 # Column-to-column equalities of a join condition: pairs of (table, column).
 _Comparisons = frozenset[frozenset[tuple[str, str]]]
 
+# Beside a pair compared by IS NOT DISTINCT FROM, the pair once more with this:
+# two NULLs match there, and a unique column may hold several.
+_NULLS_MATCH = ("", "")
+
 # Whether the query being judged changes what * returns for itself -- a
 # ClickHouse SETTINGS asterisk_include_materialized_columns = 1 -- so that no
 # star's width is known (OBQCValidator._star_width).
@@ -927,6 +958,8 @@ class OBQCValidator:
         # INTEGER proves a key on DuckDB. _wide_for is the connection the
         # list came from. See note_wide_integers().
         self._wide_integers: dict[tuple[str, str, str], str] | None = {}
+        # The database the ontology's tables are in. See note_catalog().
+        self._catalog: str | None = None
         self._wide_for: object = _NOT_ASKED
         self._graph: Graph | None = None
         self._base_uri: Namespace | None = None
@@ -2748,7 +2781,13 @@ class OBQCValidator:
                             merged=folds.read_at(),
                         )
                         join_info["on_tables"] = self._where_anchors(
-                            select, position, alias_map, owner, visible
+                            select,
+                            position,
+                            alias_map,
+                            owner,
+                            visible,
+                            self._grain_catalog(cte_refs, dialect),
+                            self._is_measured(join_info),
                         )
                         join_info["cte_anchors"] = self._relation_named_tables(
                             where, alias_map, visible
@@ -2766,7 +2805,14 @@ class OBQCValidator:
                             owner,
                             self._names_through(select, position),
                         )
-                        for tie in self._where_ties(select, position, owner):
+                        for tie in self._where_ties(
+                            select,
+                            position,
+                            owner,
+                            None,
+                            self._grain_catalog(cte_refs, dialect),
+                            self._is_measured(join_info),
+                        ):
                             join_info["on_comparisons"] |= self._tied_columns(
                                 where.this, tie, seen_as, owner
                             )
@@ -2857,6 +2903,15 @@ class OBQCValidator:
             join_info["on_node"] = exp.and_(on, *added)
         self._through_folds(join_info, "on_comparisons", folds.read_at(), visible)
 
+    @staticmethod
+    def _is_measured(join_info: dict[str, Any]) -> bool:
+        """Whether the SELECT aggregates the table a join introduces."""
+        table = (join_info.get("table") or "").lower()
+        measured = {(join_info.get("row_counted") or "").lower()}
+        for key in ("measure_tables", "counted_tables", "distinct_measure_tables"):
+            measured |= {name.lower() for name in join_info.get(key) or ()}
+        return table in measured
+
     @classmethod
     def _tied_columns(
         cls,
@@ -2884,6 +2939,8 @@ class OBQCValidator:
         position: int,
         owner: Callable[[str], str | None] | None = None,
         compared: dict[str, list[str]] | None = None,
+        catalog: Catalog | None = None,
+        measured: bool = True,
     ) -> list[exp.Expr]:
         """What WHERE ties the relation joined at *position* to one before it by.
 
@@ -2892,7 +2949,8 @@ class OBQCValidator:
         relation that no equality and nothing in the join's own condition
         compares it with, any test reading both, as in an ``ON``: ``i.order_id
         BETWEEN o.id AND o.id`` -- unless the join is by its primary key, so
-        that nothing is repeated (:meth:`_joined_by_key`).
+        that no row before it is repeated (:meth:`_joined_by_key`), and none
+        of its own rows, which several of those may meet, is *measured*.
 
         One with a relation joined later says nothing of which rows this join
         pairs: that join's rows are compared with this one's, and only that
@@ -2906,6 +2964,8 @@ class OBQCValidator:
                 (:meth:`_sole_owner`).
             compared: What the join compares by USING or NATURAL: each column
                 -> the relations before it whose column that is.
+            catalog: The keys of the tables; without it, none is known.
+            measured: Whether the SELECT aggregates the joined table.
         """
         joined = select.args["joins"][position].this
         where = select.args.get("where")
@@ -2959,35 +3019,43 @@ class OBQCValidator:
             readers = {name for names in (compared or {}).values() for name in names}
             tied |= readers or within
         untied = [test for test, names in other if names - tied - {key}]
-        if untied and self._joined_by_key(select, position, owner):
+        if (
+            untied
+            and not measured
+            and catalog is not None
+            and self._joined_by_key(select, position, catalog, owner)
+        ):
             return equal
         return equal + untied
 
+    @staticmethod
     def _joined_by_key(
-        self,
         select: exp.Select,
         position: int,
+        catalog: Catalog,
         owner: Callable[[str], str | None] | None = None,
     ) -> bool:
         """Whether a row meets one row at most of the table joined at *position*.
 
         Its whole primary key equals columns of the relations before it, of
-        its own kind of value: another may equal two keys.
+        its own kind of value: another may equal two keys, as may text of a
+        collation that ignores case. Not certain of renamed columns.
         """
         joins = select.args["joins"]
         from_ = select.args.get("from_") or select.args.get("from")
         relations = [from_.this] if from_ is not None else []
         relations += [join.this for join in joins[: position + 1]]
-        ctes = {cte.alias_or_name.lower() for cte in select.root().find_all(exp.CTE)}
-        tables = {
-            relation.alias_or_name.lower(): self._declared_table(relation)
-            for relation in relations
-            if isinstance(relation, exp.Table)
-            and (relation.db or relation.name.lower() not in ctes)
-        }
+        tables: dict[str, Keyed | None] = {}
+        for relation in relations:
+            alias = relation.args.get("alias")
+            if isinstance(alias, exp.TableAlias) and alias.args.get("columns"):
+                return False
+            tables[relation.alias_or_name.lower()] = (
+                catalog(relation) if isinstance(relation, exp.Table) else None
+            )
         joined = joins[position].this.alias_or_name.lower()
         table = tables.get(joined)
-        if table is None or not table.primary_keys:
+        if table is None or not table.primary_key:
             return False
 
         def read(column: exp.Expr) -> tuple[str, str]:
@@ -2995,9 +3063,8 @@ class OBQCValidator:
             if not isinstance(column, exp.Column):
                 return "", ""
             name = column.table.lower() or (owner and owner(column.name)) or ""
-            of = tables.get(name)
-            held = of.columns.get(column.name.lower()) if of is not None else None
-            return name, _value_kind(held) if held is not None else ""
+            keyed = tables.get(name)
+            return name, keyed.kind(column.name.lower()) if keyed is not None else ""
 
         where = select.args.get("where")
         conditions = (
@@ -3011,26 +3078,43 @@ class OBQCValidator:
             sides = (test.this.unnest(), test.expression.unnest())
             for own, against in (sides, sides[::-1]):
                 (name, kind), (beside, its_kind) = read(own), read(against)
-                if name == joined != beside and beside and kind and kind == its_kind:
+                same = common_kind({kind, its_kind})
+                if same and beside and name == joined != beside:
                     fixed.add(own.name.lower())
-        return {key.lower() for key in table.primary_keys} <= fixed
+        return set(table.primary_key) <= fixed
 
-    def _declared_table(self, node: exp.Table) -> TableSchema | None:
+    def note_catalog(self, name: str | None) -> None:
+        """Which database -- catalog, project -- the ontology's tables are in.
+
+        A name that states another, ``legacy.main.order_items``, is of none
+        of its tables; nor is one that states any, while none is known.
+        """
+        self._catalog = name.lower() if name else None
+
+    def _declared_table(self, node: exp.Table, dialect: str = "") -> TableSchema | None:
         """The ontology's table *node* names, if it is not one of another schema.
 
         ``legacy.order_items`` is not the ``main.order_items`` the ontology
         describes, and has none of its keys for certain. A schema the ontology
-        does not state is not held against a query that names one.
+        does not state is not held against a query that names one. Nor is
+        ``legacy.main.order_items`` it, of another database
+        (:meth:`note_catalog`).
         """
         if self._schema_cache is None:
             return None
         table = self._schema_cache.tables.get(node.name.lower())
-        if table is None or not node.db or not table.schema_declared:
+        if table is None or not node.db:
             return table
-        declared = table.schema_name.lower()
+        declared = table.schema_name.lower() if table.schema_declared else None
         # A schema of several parts, Dremio's folders, may be split over them.
-        path = ".".join(part.name for part in node.parts[:-1]).lower()
-        return table if declared in (node.db.lower(), path) else None
+        path = [part.name.lower() for part in node.parts[:-1]]
+        if ".".join(path) == declared:
+            return table
+        if dialect == "duckdb" and path == [self._catalog] and declared == "main":
+            return table  # shop.orders: the database's own main schema
+        if len(path) > 1 and ".".join(path[:-1]) != self._catalog:
+            return None
+        return table if declared in (None, path[-1]) else None
 
     def _read_named_columns(
         self,
@@ -3123,7 +3207,7 @@ class OBQCValidator:
         comparisons = set(join_info.get(compared) or ())
         added: list[str] = []
         for pair in list(comparisons):
-            if len(pair) != 2:
+            if len(pair) != 2 or _NULLS_MATCH in pair:
                 continue
             for side in pair:
                 (other,) = pair - {side}
@@ -3132,7 +3216,10 @@ class OBQCValidator:
                 for table in holders[side]:
                     if table.lower() in (side[0], other[0]):
                         continue
-                    comparisons.add(frozenset({(table.lower(), side[1]), other}))
+                    tied = frozenset({(table.lower(), side[1]), other})
+                    comparisons.add(tied)
+                    if pair | {_NULLS_MATCH} in comparisons:
+                        comparisons.add(tied | {_NULLS_MATCH})
                     if table not in added:
                         added.append(table)
         if not added:
@@ -3501,7 +3588,7 @@ class OBQCValidator:
         def catalog(node: exp.Table) -> Keyed | None:
             if self._is_cte_reference(node, cte_refs):
                 return None
-            table = self._declared_table(node)
+            table = self._declared_table(node, dialect)
             if table is None:
                 return None
             name = node.name.lower()
@@ -3550,7 +3637,8 @@ class OBQCValidator:
                 nothing.
 
         Returns:
-            Each equality as a pair of lower-cased (table, column).
+            Each equality as a pair of lower-cased (table, column), and a
+            null-safe one with :data:`_NULLS_MATCH` too.
         """
         scope = condition.find_ancestor(exp.Select)
 
@@ -3589,7 +3677,10 @@ class OBQCValidator:
                 continue
             if not (qualifier(left) and qualifier(right)):
                 continue
-            comparisons.add(frozenset({column_ref(left), column_ref(right)}))
+            pair = frozenset({column_ref(left), column_ref(right)})
+            comparisons.add(pair)
+            if isinstance(eq, exp.NullSafeEQ):
+                comparisons.add(pair | {_NULLS_MATCH})
         return frozenset(comparisons)
 
     @staticmethod
@@ -3650,6 +3741,8 @@ class OBQCValidator:
         alias_map: dict[str, str],
         owner: Callable[[str], str | None] | None = None,
         references: dict[str, str | None] | None = None,
+        catalog: Catalog | None = None,
+        measured: bool = True,
     ) -> list[str]:
         """Tables the join at *position* is tied to by an equality in WHERE.
 
@@ -3662,13 +3755,15 @@ class OBQCValidator:
             owner: The name or alias an unqualified column is read through
                 (:meth:`_sole_owner`).
             references: What each such name or alias reads.
+            catalog: The keys of the tables (:meth:`_where_ties`).
+            measured: Whether the SELECT aggregates the joined table.
 
         Returns:
             Table names the join attaches to, including the joined table
             itself, matching what an ON clause would have yielded.
         """
         anchors: list[str] = []
-        for eq in self._where_ties(select, position, owner):
+        for eq in self._where_ties(select, position, owner, None, catalog, measured):
             for name in self._condition_tables(
                 eq, alias_map, select, owner, references
             ):
@@ -5838,7 +5933,7 @@ class OBQCValidator:
             or self._is_cte_reference(table, cte_refs)
         ):
             return False
-        known = self._declared_table(table)
+        known = self._declared_table(table, dialect)
         return known is not None and column.lower() in {
             key.lower() for key in known.primary_keys
         }
@@ -5984,6 +6079,48 @@ class OBQCValidator:
             )
         ]
 
+    def _target_repeats(
+        self, rel: RelationshipInfo, on_comparisons: _Comparisons
+    ) -> bool:
+        """Whether a row may match several rows of the table *rel* references.
+
+        Where the data showed its key to repeat, or the join takes two NULLs
+        as equal and both columns may hold them: a ``UNIQUE`` column may hold
+        several, which ``c.code IS NOT DISTINCT FROM o.code`` all matches.
+        """
+        if rel.target_not_unique:
+            return True
+
+        def nullable(table: str, column: str) -> bool:
+            known = (
+                self._schema_cache.tables.get(table.lower())
+                if self._schema_cache is not None
+                else None
+            )
+            held = known.columns.get(column.lower()) if known is not None else None
+            return (
+                known is None
+                or held is None
+                or (
+                    held.is_nullable
+                    and column.lower() not in {k.lower() for k in known.primary_keys}
+                )
+            )
+
+        return any(
+            frozenset(
+                {
+                    (rel.from_table.lower(), child.lower()),
+                    (rel.to_table.lower(), parent.lower()),
+                    _NULLS_MATCH,
+                }
+            )
+            in on_comparisons
+            and nullable(rel.from_table, child)
+            and nullable(rel.to_table, parent)
+            for child, parent in rel.pairs
+        )
+
     def _fan_out_relationship(
         self,
         join_table: str,
@@ -6027,7 +6164,8 @@ class OBQCValidator:
         bounded = {
             rel.to_table.lower()
             for rel in used
-            if rel.relationship_type == "many_to_one" and not rel.target_not_unique
+            if rel.relationship_type == "many_to_one"
+            and not self._target_repeats(rel, on_comparisons)
             # A guessed key cannot outweigh a checked one: if customers.id
             # only looks unique, customers.code repeating still multiplies.
             and not rel.assumed
@@ -6047,7 +6185,7 @@ class OBQCValidator:
 
             if {many, one} != {joined, anchor}:
                 continue
-            if many != joined and not rel.target_not_unique:
+            if many != joined and not self._target_repeats(rel, on_comparisons):
                 continue
             if many != joined and one in bounded:
                 continue
@@ -6299,7 +6437,9 @@ class OBQCValidator:
                         join.get("on_comparisons", frozenset()),
                     ):
                         if rel.relationship_type == "many_to_one" and not (
-                            rel.target_not_unique
+                            self._target_repeats(
+                                rel, join.get("on_comparisons", frozenset())
+                            )
                         ):
                             parents.setdefault(rel.from_table.lower(), set()).add(
                                 rel.to_table.lower()
@@ -6769,7 +6909,9 @@ class OBQCValidator:
                 many, one = rel.to_table.lower(), rel.from_table.lower()
             else:
                 continue
-            if (many, one) == (here, there) and not rel.target_not_unique:
+            if (many, one) == (here, there) and not self._target_repeats(
+                rel, comparisons
+            ):
                 return True
         return False
 
@@ -6900,12 +7042,15 @@ class OBQCValidator:
         schema, visible = self._inline_schema()
         if _STAR_CHANGED.get():
             visible = {}  # every star a guess (_changes_star)
+        for table in parsed.find_all(exp.Table):
+            if table.catalog and self._declared_table(table, dialect) is None:
+                table.meta[ELSEWHERE] = True
         for variant in inlined(
             parsed,
             dialect,
             schema,
             visible,
-            self._inline_kinds(),
+            self._kinds_read(dialect),
             partial(self._never_null_column, cte_refs=set(), dialect=dialect),
         ):
             scratch = OBQCResult(is_valid=True)
@@ -7081,6 +7226,32 @@ class OBQCValidator:
             self._inline_schema_cached = (schema, visible)
             self._inline_schema_for = cache
         return self._inline_schema_cached
+
+    def _kinds_read(self, dialect: str) -> dict[str, dict[str, dict[str, str]]]:
+        """:meth:`_inline_kinds`, but none for DuckDB's 128-bit integers.
+
+        A union of two of them may be a DOUBLE; which columns are, beyond the
+        ontology's types, :meth:`note_wide_integers` says.
+        """
+        kinds = self._inline_kinds()
+        wide = self._wide_integers
+        cache = self._schema_cache
+        if dialect != "duckdb" or wide == {} or cache is None:
+            return kinds
+        named = {key[1:] for key in wide or {}}
+
+        def kind(table: str, column: str, known: str) -> str:
+            held = cache.tables[table.lower()].columns[column.lower()]
+            unsure = wide is None and held.sql_data_type.strip().upper() == "INTEGER"
+            return "" if unsure or (table.lower(), column.lower()) in named else known
+
+        return {
+            db: {
+                table: {c: kind(table, c, known) for c, known in columns.items()}
+                for table, columns in tables.items()
+            }
+            for db, tables in kinds.items()
+        }
 
     def _inline_kinds(self) -> dict[str, dict[str, dict[str, str]]]:
         """The kind of value each column of the ontology's tables holds.

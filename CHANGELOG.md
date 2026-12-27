@@ -158,7 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'store'`), as it is or as text, or `WHERE` compares it with one; a branch
   whose join column is NULL is left out, as no join matches it. A key is
   taken for none where another branch, that one too, may return another type:
-  beside a `FLOAT`, two integers may be one. `UNION ALL BY NAME` is read by its names, and a relation
+  beside a `FLOAT`, two integers may be one, and a decimal is rounded beside
+  another where 38 digits do not hold both. `UNION ALL BY NAME` is read by its names, and a relation
   beside or of an `ASOF` join like any other. A relation
   that joins tables and generates rows (`UNNEST` in its output), one made
   by `COLUMNS(* ...)`, and one whose constant output the query groups by are
@@ -210,14 +211,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filtering one, by `ON`, `USING` or `NATURAL`; the column tested may also be
   in the joined table's primary key, bare or cast. A declared key counts for
   the table of its own schema only, not for `legacy.order_items` beside a
-  described `main.order_items`. A `SEMI`, `ANTI` or `ASOF`
+  described `main.order_items`, nor for `archive.main.order_items` in another
+  database than the one connected to. A `SEMI`, `ANTI` or `ASOF`
   join no longer keeps OBQC from proving that a grouping holds each row
   once.
 - **OBQC reads a join's `WHERE` beside its `ON`.** `orders o JOIN order_items
   i ON i.qty > 0 WHERE i.order_id = o.id` repeats each order per line, but
   only the `ON` was read, which ties the lines to nothing, and the inflated
   total passed. So do a cast, `IS NOT DISTINCT FROM` and, where nothing else
-  ties the two tables, any test of both. An equality in `WHERE` ties the later of the two relations it
+  ties the two tables, any test of both. `IS NOT DISTINCT FROM` on a nullable
+  key repeats rows, two NULLs being equal there, and a suggested `EXISTS`
+  keeps it. An equality in `WHERE` ties the later of the two relations it
   compares, so an earlier one-to-one join is no longer blocked for it, and
   the columns it compares say which relationship a comma join uses.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after

@@ -702,6 +702,7 @@ def test_a_key_is_its_own_schema_s_alone(
         "CREATE OR REPLACE TABLE legacy.order_items AS SELECT * FROM "
         "(VALUES (NULL::INTEGER, 1, 1), (NULL, 1, 1)) t(item_id, order_id, qty)"
     )
+    validator.note_catalog("memory")
     sql = query.format(table)
     assert bool(_doubled(connection, sql)) is not passes, sql
     assert validator.validate(sql, "duckdb").is_valid is passes, sql
@@ -768,3 +769,240 @@ def test_a_range_beside_a_join_by_key_repeats_nothing(
         "WHERE z.qty < o.total"
     )
     assert validator.validate(sql, "duckdb").is_valid
+
+
+def test_a_key_is_its_own_database_s_alone(shop: tuple[Any, OBQCValidator]) -> None:
+    """An attached database has a schema called main too."""
+    connection, validator = shop
+    cursor = connection.cursor()
+    cursor.execute("ATTACH IF NOT EXISTS ':memory:' AS archive")
+    cursor.execute(
+        "CREATE OR REPLACE TABLE archive.main.order_items AS SELECT * FROM "
+        "(VALUES (NULL::INTEGER, 1, 1), (NULL, 1, 1)) t(item_id, order_id, qty)"
+    )
+    sql = (
+        "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN {}.main.order_items i "
+        "ON i.order_id = o.order_id WHERE i.item_id IS NULL"
+    )
+    assert _doubled(connection, sql.format("archive"))
+    validator.note_catalog("memory")
+    assert not validator.validate(sql.format("archive"), "duckdb").is_valid
+    assert validator.validate(sql.format("Memory"), "duckdb").is_valid
+    # DuckDB reads one part as a database too: its main schema's table.
+    short = sql.replace(".main.", ".")
+    assert validator.validate(short.format("memory"), "duckdb").is_valid
+    assert not validator.validate(short.format("archive"), "duckdb").is_valid
+    # Not known: a name that states any is vouched for by nothing.
+    validator.note_catalog(None)
+    assert not validator.validate(sql.format("memory"), "duckdb").is_valid
+
+
+@pytest.fixture(scope="module")
+def typed() -> tuple[Any, OBQCValidator]:
+    """Orders with a nullable unique key, decimal line keys, and text keys."""
+    connection = duckdb.connect()
+    connection.execute("""
+        CREATE TABLE codes (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE, credit INT);
+        INSERT INTO codes VALUES (1, 'a', 5), (2, NULL, 6), (3, NULL, 7);
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, code VARCHAR, total INT);
+        INSERT INTO orders VALUES (1, 'a', 30), (2, NULL, 30);
+        CREATE TABLE lines (item_id DECIMAL(38,2) PRIMARY KEY, order_id INT, qty INT);
+        INSERT INTO lines VALUES (1.01, 1, 1), (1.02, 1, 1), (5, 2, 2);
+        CREATE TABLE wide (item_id DECIMAL(38,0) PRIMARY KEY, n INT);
+        INSERT INTO wide VALUES (1, 1), (5, 2);
+        CREATE TABLE labels (k VARCHAR COLLATE NOCASE PRIMARY KEY, order_id INT);
+        INSERT INTO labels VALUES ('a', 1), ('A', 1), ('b', 2);
+        CREATE TABLE notes (note_id INTEGER PRIMARY KEY, k VARCHAR, order_id INT);
+        INSERT INTO notes VALUES (1, 'a', 1), (2, 'b', 2)
+        """)
+
+    def key(column: str, table: str) -> list[dict[str, str]]:
+        return [
+            {
+                "column": column,
+                "referenced_table": table,
+                "referenced_column": column,
+            }
+        ]
+
+    text = {"code": "VARCHAR"}
+    of_order = key("order_id", "orders")
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    generator.generate_from_schema(
+        [
+            _table("codes", ["id", "code", "credit"], "id", text, []),
+            _table(
+                "orders",
+                ["order_id", "code", "total"],
+                "order_id",
+                text,
+                key("code", "codes"),
+            ),
+            _table(
+                "lines",
+                ["item_id", "order_id", "qty"],
+                "item_id",
+                {"item_id": "DECIMAL(38, 2)"},
+                of_order,
+            ),
+            _table(
+                "wide", ["item_id", "n"], "item_id", {"item_id": "DECIMAL(38,0)"}, []
+            ),
+            _table("labels", ["k", "order_id"], "k", {"k": "VARCHAR"}, of_order),
+            _table(
+                "notes",
+                ["note_id", "k", "order_id"],
+                "note_id",
+                {"k": "VARCHAR"},
+                of_order,
+            ),
+        ]
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    return connection, validator
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "orders o JOIN codes c ON {}",
+        "orders o, codes c WHERE {}",
+        "orders o JOIN codes c ON c.credit > 0 WHERE {}",
+        "orders o JOIN (SELECT * FROM codes WHERE credit > 0) c ON {}",
+    ],
+)
+def test_two_nulls_match_in_a_null_safe_join(
+    typed: tuple[Any, OBQCValidator], source: str
+) -> None:
+    """A UNIQUE column holds several NULLs: an order without a code meets each."""
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM {source}"
+    plain = sql.format("c.code = o.code")
+    assert not _doubled(connection, plain)
+    assert validator.validate(plain, "duckdb").is_valid
+    safe = sql.format("c.code IS NOT DISTINCT FROM o.code")
+    assert _doubled(connection, safe)
+    assert not validator.validate(safe, "duckdb").is_valid
+
+
+def test_a_sketch_keeps_a_null_safe_equality(typed: tuple[Any, OBQCValidator]) -> None:
+    _, validator = typed
+    (finding,) = validator.validate(
+        "SELECT SUM(c.credit) FROM codes c "
+        "JOIN orders o ON c.code IS NOT DISTINCT FROM o.code",
+        "duckdb",
+    ).fan_trap_findings
+    assert "codes.code IS NOT DISTINCT FROM orders.code" in finding["example"]["sql"]
+
+
+@pytest.mark.parametrize(
+    ("beside", "passes"),
+    [
+        ("SELECT 0::DECIMAL(38,0) AS item_id", False),
+        ("SELECT item_id FROM wide", False),
+        ("SELECT 0::DECIMAL(38,2) AS item_id", True),
+        ("SELECT 0::DECIMAL(10,1) AS item_id", True),
+        ("SELECT 0 AS item_id", True),
+    ],
+)
+def test_a_decimal_too_wide_for_another_is_rounded(
+    typed: tuple[Any, OBQCValidator], beside: str, passes: bool
+) -> None:
+    """DECIMAL(38,2) beside DECIMAL(38,0) is DECIMAL(38,0): 1.01 and 1.02 are 1."""
+    connection, validator = typed
+    sql = (
+        "SELECT i.item_id, SUM(o.total) FROM orders o JOIN (SELECT order_id, item_id "
+        f"FROM lines UNION ALL BY NAME {beside}) i ON i.order_id = o.order_id "
+        "GROUP BY i.item_id"
+    )
+    assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Two keys, 'a' and 'A', equal one text.
+        "SELECT 1, SUM(o.total) FROM orders o JOIN notes n ON n.order_id = o.order_id "
+        "JOIN labels l ON l.k = n.k "
+        "WHERE l.order_id BETWEEN o.order_id AND o.order_id",
+        # l.item_id is the quantity.
+        "SELECT 1, SUM(o.total) FROM orders o JOIN notes n ON n.order_id = o.order_id "
+        "JOIN lines l(line, order_id, item_id) ON l.item_id = n.note_id "
+        "WHERE l.order_id BETWEEN o.order_id AND o.order_id",
+    ],
+)
+def test_a_range_beside_what_is_no_key_ties(
+    typed: tuple[Any, OBQCValidator], sql: str
+) -> None:
+    connection, validator = typed
+    assert _doubled(connection, sql), sql
+    assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+def test_a_range_ties_a_table_that_is_itself_added_up(
+    typed: tuple[Any, OBQCValidator],
+) -> None:
+    """Joined by its key, an order is met by each of its lines' rows."""
+    connection, validator = typed
+    sql = (
+        "SELECT SUM(o.total) FROM lines i JOIN notes n ON n.order_id = i.order_id "
+        "JOIN orders o ON o.order_id = n.note_id WHERE i.order_id <= o.order_id"
+    )
+    assert connection.execute(sql).fetchone()[0] > 60
+    assert not validator.validate(sql, "duckdb").is_valid
+
+
+@pytest.mark.parametrize("name", [None, "shop.duckdb", "My-Shop.v2.db"])
+async def test_obqc_is_told_the_database_connected_to(
+    tmp_path: Any, name: str | None
+) -> None:
+    """As DuckDB calls it, through the lookup each query's validator comes from."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import text
+
+    from src.database_manager import DatabaseManager
+    from src.handlers import query
+
+    path = str(tmp_path / name) if name else ":memory:"
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path, read_only=False)
+    try:
+        with manager.engine.connect() as connection:
+            (current,) = connection.execute(text("SELECT current_database()")).one()
+        assert manager.current_catalog() == current
+        validator = OBQCValidator()
+        services = SimpleNamespace(
+            provides=lambda _name: False,
+            get_session_obqc_validator=lambda _ctx: validator,
+        )
+        assert await query._obqc_validator(None, services, manager, None) is validator
+        assert validator._catalog == current.lower()
+    finally:
+        manager.disconnect()
+
+
+@pytest.mark.parametrize(
+    ("info", "catalog"),
+    [
+        ({"type": "postgresql", "database": "shop"}, "shop"),
+        (
+            {"type": "bigquery", "project_id": "my-project", "dataset": "d"},
+            "my-project",
+        ),
+        ({"type": "databricks", "catalog": "main", "schema": "s"}, "main"),
+        ({"type": "mysql", "database": "shop"}, None),
+        ({"type": "duckdb", "database_path": "md:x", "is_motherduck": True}, None),
+        ({}, None),
+    ],
+)
+def test_the_catalog_a_connection_names(
+    info: dict[str, Any], catalog: str | None
+) -> None:
+    from src.database_manager import DatabaseManager
+
+    manager = DatabaseManager()
+    manager.connection_info = info
+    assert manager.current_catalog() == catalog

@@ -67,6 +67,8 @@ from .group_grain import (
     LABEL_OF,
     ROW_GENERATORS,
     as_re2,
+    common_kind,
+    decimal_kind,
     expands,
     grouping_position,
     holds_star,
@@ -779,7 +781,12 @@ def _one_kind(
 ) -> bool:
     """Whether *first* and *second* are known to hold one kind of value."""
     found = [_kind_of(c, relations, kinds, ctes) for c in (first, second)]
-    return bool(found[0]) and found[0] == found[1]
+    return bool(common_kind(found))
+
+
+#: The key of a table's ``meta`` marking it one of another database, which is
+#: not the one *schema* and *kinds* describe under its name.
+ELSEWHERE = "oba_elsewhere"
 
 
 def _kind_of(
@@ -798,6 +805,7 @@ def _kind_of(
         kinds is None
         or not isinstance(relation, exp.Table)
         or (not relation.db and relation.name.lower() in ctes)
+        or relation.meta.get(ELSEWHERE)
     ):
         return ""
     holders = [
@@ -2531,14 +2539,14 @@ def _casts_columns(
     return {
         at
         for at in range(len(branches[0].expressions))
-        if len(
-            {
+        if (
+            found := {
                 _returned(branch.expressions[at], branch, kinds, ctes, dialect)
                 for branch in branches
                 if not isinstance(branch.expressions[at].unalias().unnest(), exp.Null)
             }
         )
-        > 1
+        and not common_kind(found)
     }
 
 
@@ -2557,7 +2565,7 @@ def _returned(
     """
     value = value.unalias().unnest()
     if isinstance(value, exp.Cast):
-        return _type_kind(value.to) or value.sql()
+        return _type_kind(value.to, dialect) or value.sql()
     if isinstance(value, exp.Neg):
         value = value.this.unnest()
     if isinstance(value, exp.Literal):
@@ -2570,7 +2578,8 @@ def _returned(
     )
     if isinstance(relation, exp.Table):
         kind = _kind_of(value, {value.table: relation}, kinds, ctes)
-        return kind or f"{value.name} of {relation.db}.{relation.name}".lower()
+        path = ".".join(part.name for part in relation.parts)
+        return kind or f"{value.name} of {path}".lower()
     inner = _branches(relation.this) if isinstance(relation, exp.Subquery) else []
     names = [p.alias_or_name for p in inner[0].expressions] if inner else []
     if names.count(value.name) == 1 and all(
@@ -2582,20 +2591,28 @@ def _returned(
             for branch in inner
             if not isinstance(branch.expressions[at].unalias().unnest(), exp.Null)
         }
-        if len(found) == 1:
-            return found.pop()
+        if kind := common_kind(found):
+            return kind
     return f"{value.sql()} of {select.sql()}"
 
 
-def _type_kind(to: exp.Expr) -> str:
+def _type_kind(to: exp.Expr, dialect: str) -> str:
     """The kind of value a cast to *to* returns; "" where a union may merge it."""
     if not isinstance(to, exp.DataType):
         return ""
     types = exp.DataType.Type
     if to.this in (types.INT128, types.UINT128, types.INT256, types.UINT256):
         return ""
-    if to.this in exp.DataType.INTEGER_TYPES or to.this == types.DECIMAL:
+    if to.this in exp.DataType.INTEGER_TYPES:
         return "exact"
+    if to.this == types.DECIMAL:
+        digits = [size.name for size in to.expressions]
+        if not all(size.isdigit() for size in digits):
+            return ""
+        if not digits:
+            # DECIMAL alone is DuckDB's DECIMAL(18,3), PostgreSQL's any number.
+            return decimal_kind(18, 3) if dialect == "duckdb" else "exact"
+        return decimal_kind(int(digits[0]), int(digits[1]) if digits[1:] else 0)
     if to.this in (types.FLOAT, types.DOUBLE):
         return "approx"
     if to.this in exp.DataType.TEXT_TYPES:

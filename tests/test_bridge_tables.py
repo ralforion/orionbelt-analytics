@@ -1497,7 +1497,12 @@ def test_a_literal_is_exact_only_where_the_dialect_reads_it_so(
         ("double precision", "approx"),
         ("Nullable(Float64)", "approx"),
         ("LowCardinality(Nullable(String))", "text"),
-        ("NUMBER(12,2)", "exact"),
+        ("NUMBER(12,2)", "exact(10,2)"),
+        ("NUMBER(18,0)", "exact"),
+        ("NUMBER(38, 0)", "exact(38,0)"),
+        ("Decimal64(4)", "exact(14,4)"),
+        ("Nullable(Decimal(38, 2))", "exact(36,2)"),
+        ("INT(11)", "exact"),
         ("bigint unsigned", "exact"),
         ("character varying(50)", "text"),
         # A timestamp has no kind: a time zone can merge two of them.
