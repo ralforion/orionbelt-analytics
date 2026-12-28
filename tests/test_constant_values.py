@@ -11,7 +11,14 @@ import pytest
 import sqlglot
 from sqlglot import exp
 
-from src.constant_values import UNKNOWN, elements, row_limit, same_value, value_of
+from src.constant_values import (
+    UNKNOWN,
+    elements,
+    other_value,
+    row_limit,
+    same_value,
+    value_of,
+)
 
 
 def _parsed(sql: str) -> exp.Expr:
@@ -38,7 +45,25 @@ def _parsed(sql: str) -> exp.Expr:
         "ABS(NULL)",
         "1 = 1.0",
         "2 < 1",
-        "'a' = 'b'",
+        "'a' = 'a'",
+        "128::SMALLINT",
+        "TRY_CAST(128 AS TINYINT)",
+        "TRY_CAST(-129 AS TINYINT)",
+        "16777217::FLOAT",
+        "16777218::FLOAT",
+        "1 OR FALSE",
+        "0 OR FALSE",
+        "NOT 2",
+        "1 AND NULL",
+        "2::BOOLEAN",
+        "0::BOOLEAN",
+        "'true'::BOOLEAN",
+        "TRUE::INT",
+        "2 BETWEEN 1 AND 2",
+        "3 IN (1, 2)",
+        "3 IN (1, NULL)",
+        "NULL IS NULL",
+        "0.1 + 0.2 = 0.3",
         "NOT (1 > 2)",
         "FALSE AND NULL",
         "TRUE AND NULL",
@@ -58,7 +83,31 @@ def test_a_constant_has_the_value_duckdb_gives_it(sql: str) -> None:
 
 @pytest.mark.parametrize(
     "sql",
-    ["random()", "x + 1", "1 / 3", "1 % 0", "1.5::INT", "'x'::INT", "LOWER('É')"],
+    [
+        "random()",
+        "x + 1",
+        "1 / 3",
+        "1 % 0",
+        "1.5::INT",
+        "'x'::INT",
+        "LOWER('É')",
+        # A collation says.
+        "'a' = 'b'",
+        # It does not fit, or not each type it may have holds it.
+        "128::TINYINT",
+        "9007199254740993::DOUBLE",
+        "99999999999999999999999999999.0 + 1",
+        "123456789 * 123456789",
+        "0.1::FLOAT",
+        "123456.789::DECIMAL(5, 1)",
+        # Written otherwise than it is here.
+        "1::DOUBLE::VARCHAR",
+        "'1_000'::INT",
+        "'\uff11'::INT",
+        "'yes'::BOOLEAN",
+        "COALESCE('1', 2)",
+        "x IN (1, 2)",
+    ],
 )
 def test_what_is_not_worked_out_is_unknown(sql: str) -> None:
     assert value_of(_parsed(sql)) is UNKNOWN
@@ -85,6 +134,26 @@ def test_equal_text_is_an_equal_value_only_of_what_returns_one(
 
 
 @pytest.mark.parametrize(
+    ("left", "right", "other"),
+    [
+        ("1", "2", True),
+        ("1", "1.0", False),
+        ("1", "NULL", True),
+        ("x", "x + 1", True),
+        ("x - 1", "x + 1", True),
+        ("x + 1", "x + 1.0", False),
+        ("x", "y + 1", False),
+        ("'a'", "'b'", False),
+        ("random()", "random() + 1", False),
+    ],
+)
+def test_two_values_are_told_apart_only_where_they_are_known_to_differ(
+    left: str, right: str, other: bool
+) -> None:
+    assert other_value(_parsed(left), _parsed(right)) is other
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         "[1, 2]",
@@ -107,7 +176,14 @@ def test_a_written_list_holds_what_duckdb_unnests(sql: str) -> None:
 
 @pytest.mark.parametrize(
     "sql",
-    ["[x FOR x IN range(3)]", "range(n)", "ARRAY(SELECT 1)", "range(0, 9, 2)", "x"],
+    [
+        "[x FOR x IN range(3)]",
+        "range(n)",
+        "ARRAY(SELECT 1)",
+        "range(0, 9, 2)",
+        "range(1000)",
+        "x",
+    ],
 )
 def test_a_list_that_is_not_written_is_not_counted(sql: str) -> None:
     assert elements(_parsed(sql)) is None
