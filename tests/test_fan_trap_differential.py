@@ -1317,6 +1317,18 @@ def numbered() -> tuple[Any, OBQCValidator]:
             True,
         ),
         (
+            "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('1900-01-01' AS DATE))",
+            False,
+        ),
+        (
+            "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('9999-12-31' AS DATE))",
+            False,
+        ),
+        (f"{NUM} AND o.num <> ALL ([]::INTEGER[])", True),
+        (f"{NUM} AND o.num <> ALL ((SELECT 2 WHERE FALSE))", True),
+        (f"{NUM} AND o.num = ANY (SELECT 1)", False),
+        (f"{NUM} AND o.num = SOME ([1, 2])", False),
+        (
             "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('2026-01-31' AS DATE))",
             False,
         ),

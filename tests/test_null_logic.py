@@ -215,6 +215,20 @@ def test_a_constant_is_not_null(value: str, dialect: str, holds: bool) -> None:
         ("TRIM(BOTH p FROM o)", "mysql", True),
         ("CURRENT_DATE", "bigquery", False),
         ("CURRENT_DATE(p)", "bigquery", True),
+        ("CURRENT_DATE(NULL)", "bigquery", True),
+        ("CURRENT_DATE()", "bigquery", False),
+        ("CURRENT_DATE('UTC')", "bigquery", False),
+        ("CURRENT_DATETIME('UTC')", "bigquery", False),
+        ("CURRENT_TIMESTAMP(3)", "snowflake", False),
+        ("TRY_CAST('0001-01-01' AS DATE)", "duckdb", False),
+        ("TRY_CAST('1900-01-01' AS DATE)", "duckdb", False),
+        ("TRY_CAST('9999-12-31' AS DATE)", "duckdb", False),
+        ("TRY_CAST('9999-12-31 23:59:59' AS TIMESTAMP)", "duckdb", False),
+        ("SAFE_CAST('1900-01-01' AS DATE)", "bigquery", False),
+        ("SAFE_CAST('1900-01-01 00:00:00' AS TIMESTAMP)", "bigquery", False),
+        ("SAFE_CAST('9999-12-31 23:59:59' AS TIMESTAMP)", "bigquery", True),
+        ("TRY_CAST('0000-01-01' AS DATE)", "duckdb", True),
+        ("CAST('1900-01-01' AS Nullable(Date))", "clickhouse", True),
         ("CURRENT_TIMESTAMP", "duckdb", False),
         ("SAFE_CAST(o AS STRING)", "bigquery", False),
         ("CAST(o AS STRING FORMAT 'x')", "bigquery", True),
@@ -235,20 +249,47 @@ def test_every_argument_may_make_a_value_null(
     assert may_hold(tree, lambda x: known.get(x.name), dialect, "text") is holds
 
 
-@pytest.mark.parametrize(
-    "condition",
-    [
-        "c > ALL (SELECT 1 WHERE FALSE)",
-        "c = ALL (SELECT 1 WHERE FALSE)",
-        "c <> ALL (SELECT 1 WHERE FALSE)",
-        "NOT (c = ANY (SELECT 1 WHERE FALSE))",
-    ],
-)
-def test_null_compares_with_each_of_no_values(condition: str) -> None:
-    ((rows,),) = (
-        duckdb.connect()
-        .execute(f"SELECT COUNT(*) FROM (SELECT NULL::INT AS c) WHERE {condition}")
-        .fetchall()
+EMPTY = "(SELECT 1 WHERE FALSE)"
+QUANTIFIED = [
+    f"c {operator} {quantifier} {values}"
+    for operator in ("=", "<>", ">")
+    for quantifier in ("ALL", "ANY", "SOME")
+    for values in (
+        EMPTY,
+        f"({EMPTY})",
+        "([]::INTEGER[])",
+        "(l)",
+        "(SELECT 2)",
+        "((SELECT 2))",
+        "([2])",
+        "(SELECT NULL::INT)",
     )
-    assert rows == 1
-    assert may_hold(sqlglot.parse_one(condition, read="duckdb"), lambda _: True)
+]
+
+
+@pytest.mark.parametrize("condition", QUANTIFIED)
+def test_null_compares_with_each_of_the_values(condition: str) -> None:
+    """With none ALL is true and ANY false, else NULL compares as NULL."""
+    connection = duckdb.connect()
+    empty = f"(SELECT NULL::INT AS c, []::INT[] AS l) WHERE {{}}{condition}"
+    for negated in ("", "NOT "):
+        sql = "SELECT COUNT(*) FROM " + empty.format(negated)
+        ((rows,),) = connection.execute(sql).fetchall()
+        tree = sqlglot.parse_one(negated + condition, read="duckdb")
+        held = may_hold(tree, lambda x: x.name == "c" or None, "duckdb")
+        assert held or not rows, negated + condition
+        # NULL = ANY (...) and NOT (NULL = ALL (...)) hold for no values.
+        assert held is ((" ALL " in condition) is not bool(negated))
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "snowflake", "databricks"])
+def test_a_quantifier_is_known_however_it_is_written(dialect: str) -> None:
+    for quantifier, holds in (("ALL", True), ("ANY", False), ("some", False)):
+        for values in ("(SELECT x FROM t)", "((SELECT x FROM t))"):
+            tree = sqlglot.parse_one(f"c = {quantifier} {values}", read=dialect)
+            assert may_hold(tree, lambda x: x.name == "c", dialect) is holds
+
+
+def test_clickhouse_may_find_null_among_any_values() -> None:
+    tree = sqlglot.parse_one("c = ANY (SELECT x FROM t)", read="clickhouse")
+    assert may_hold(tree, lambda x: x.name == "c", "clickhouse")
