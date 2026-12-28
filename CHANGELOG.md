@@ -219,9 +219,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   i ON i.qty > 0 WHERE i.order_id = o.id` repeats each order per line, but
   only the `ON` was read, which ties the lines to nothing, and the inflated
   total passed. So do a cast, `IS NOT DISTINCT FROM` and, where nothing else
-  ties the two tables, any test of both. `IS NOT DISTINCT FROM` on a nullable
-  key repeats rows, two NULLs being equal there, and a suggested `EXISTS`
-  keeps it. An equality in `WHERE` ties the later of the two relations it
+  ties the two tables, any test of both. A condition two NULLs meet (`IS NOT DISTINCT
+  FROM`, `COALESCE(c.code, '') = COALESCE(o.code, '')`) repeats rows on a
+  nullable key, unless `c.code IS NOT NULL` or another filter rules them out,
+  and a suggested `EXISTS` keeps it. An equality in `WHERE` ties the later of the two relations it
   compares, so an earlier one-to-one join is no longer blocked for it, and
   the columns it compares say which relationship a comma join uses.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after

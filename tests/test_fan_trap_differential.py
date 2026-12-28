@@ -886,6 +886,104 @@ def test_two_nulls_match_in_a_null_safe_join(
     assert not validator.validate(safe, "duckdb").is_valid
 
 
+NULL_SAFE = "c.code IS NOT DISTINCT FROM o.code"
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "CAST(c.code AS VARCHAR) IS NOT DISTINCT FROM o.code",
+        "TRY_CAST(c.code AS VARCHAR) IS NOT DISTINCT FROM CAST(o.code AS VARCHAR)",
+        f"({NULL_SAFE}) IS TRUE",
+        f"({NULL_SAFE}) = TRUE",
+        f"({NULL_SAFE}) IS NOT FALSE",
+        f"COALESCE({NULL_SAFE}, FALSE)",
+        f"CASE WHEN {NULL_SAFE} THEN TRUE ELSE FALSE END",
+        "NOT (c.code IS DISTINCT FROM o.code)",
+        "COALESCE(c.code, '~') = COALESCE(o.code, '~')",
+        "c.code = o.code OR (c.code IS NULL AND o.code IS NULL)",
+        "(c.code = o.code) IS NOT FALSE",
+    ],
+)
+@pytest.mark.parametrize(
+    "source", ["orders o JOIN codes c ON", "orders o, codes c WHERE"]
+)
+def test_two_nulls_match_however_it_is_written(
+    typed: tuple[Any, OBQCValidator], source: str, condition: str
+) -> None:
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM {source} {condition}"
+    assert _doubled(connection, sql), sql
+    assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    ("beside", "passes"),
+    [
+        ("c.code IS NOT NULL", True),
+        ("NOT o.code IS NULL", True),
+        ("o.code = 'a'", True),
+        ("c.code IN ('a', 'b')", True),
+        ("c.credit > 0", False),
+        ("(c.code IS NOT NULL OR c.credit > 0)", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "query",
+    [
+        "orders o JOIN codes c ON {0} WHERE {1}",
+        "orders o JOIN codes c ON {0} AND {1}",
+        "orders o LEFT JOIN codes c ON {0} AND {1}",
+        "orders o, codes c WHERE {0} AND {1}",
+    ],
+)
+def test_what_no_null_passes_leaves_a_null_safe_join_one_match(
+    typed: tuple[Any, OBQCValidator], query: str, beside: str, passes: bool
+) -> None:
+    connection, validator = typed
+    sql = "SELECT 1, SUM(o.total) FROM " + query.format(NULL_SAFE, beside)
+    assert bool(_doubled(connection, sql)) is not passes, sql
+    assert validator.validate(sql, "duckdb").is_valid is passes, sql
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        # An outer join keeps the rows its condition refuses.
+        "LEFT JOIN codes d ON d.id = o.order_id AND c.code IS NOT NULL",
+        # Another reference to the table is not the one joined.
+        "JOIN codes d ON d.id = 1 AND d.code IS NOT NULL",
+    ],
+)
+def test_a_filter_elsewhere_does_not_keep_nulls_apart(
+    typed: tuple[Any, OBQCValidator], rest: str
+) -> None:
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN codes c ON {NULL_SAFE} {rest}"
+    assert _doubled(connection, sql), sql
+    assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "orders o, codes c, lines i WHERE c.id = o.order_id AND i.item_id = c.id AND",
+        "orders o JOIN codes c ON c.id = o.order_id "
+        "JOIN lines i ON i.item_id = c.id WHERE",
+        "orders o JOIN codes c ON c.id = o.order_id "
+        "JOIN lines i ON i.qty > 0 WHERE i.item_id = c.id AND",
+    ],
+)
+def test_a_range_beside_a_primary_key_join_repeats_nothing(
+    typed: tuple[Any, OBQCValidator], source: str
+) -> None:
+    """Read alike in a comma join and in one with an ON."""
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM {source} i.qty <= o.total"
+    assert not _doubled(connection, sql)
+    assert validator.validate(sql, "duckdb").is_valid, sql
+
+
 def test_a_sketch_keeps_a_null_safe_equality(typed: tuple[Any, OBQCValidator]) -> None:
     _, validator = typed
     (finding,) = validator.validate(
@@ -954,7 +1052,9 @@ def test_a_range_ties_a_table_that_is_itself_added_up(
     assert not validator.validate(sql, "duckdb").is_valid
 
 
-@pytest.mark.parametrize("name", [None, "shop.duckdb", "My-Shop.v2.db"])
+@pytest.mark.parametrize(
+    "name", [None, "shop.duckdb", "My-Shop.v2.db", "temp.duckdb", "main.db"]
+)
 async def test_obqc_is_told_the_database_connected_to(
     tmp_path: Any, name: str | None
 ) -> None:
@@ -973,6 +1073,7 @@ async def test_obqc_is_told_the_database_connected_to(
         with manager.engine.connect() as connection:
             (current,) = connection.execute(text("SELECT current_database()")).one()
         assert manager.current_catalog() == current
+        assert current != "temp"  # the catalog of temporary tables
         validator = OBQCValidator()
         services = SimpleNamespace(
             provides=lambda _name: False,
@@ -994,7 +1095,8 @@ async def test_obqc_is_told_the_database_connected_to(
         ),
         ({"type": "databricks", "catalog": "main", "schema": "s"}, "main"),
         ({"type": "mysql", "database": "shop"}, None),
-        ({"type": "duckdb", "database_path": "md:x", "is_motherduck": True}, None),
+        # DuckDB is asked, on connecting.
+        ({"type": "duckdb", "database_path": "/data/temp.duckdb"}, None),
         ({}, None),
     ],
 )

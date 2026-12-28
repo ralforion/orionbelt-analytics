@@ -18,7 +18,6 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -263,6 +262,8 @@ class DatabaseManager:
         self.engine: Engine | None = None
         self.metadata = None
         self.connection_info: dict[str, Any] = {}
+        # What DuckDB calls the connected database. See current_catalog().
+        self._duckdb_catalog: str | None = None
         self._connection_pool_size = 5
         self._max_overflow = 10
         self._dremio_rest_connection: dict[str, Any] | None = None
@@ -1063,6 +1064,7 @@ class DatabaseManager:
             self._dremio_rest_connection = None
             self._sync_engine_from_driver()
 
+            self._duckdb_catalog = self._reported_catalog()
             is_motherduck = database_path.startswith("md:")
             self.connection_info = {
                 "type": "duckdb",
@@ -1242,22 +1244,32 @@ class DatabaseManager:
     # Schema introspection (delegated to driver)
     # ------------------------------------------------------------------
 
+    def _reported_catalog(self) -> str | None:
+        """The name DuckDB gives the database just connected to.
+
+        Asked, not derived from the file's: ``temp.duckdb`` is ``temp_db``,
+        ``temp`` being the catalog of temporary tables. None if it cannot say.
+        """
+        if self.engine is None:
+            return None
+        try:
+            with self.engine.connect() as connection:
+                name = connection.execute(text("SELECT current_database()")).scalar()
+        except Exception as e:
+            logger.warning(f"DuckDB did not name its database: {type(e).__name__}")
+            return None
+        return name if isinstance(name, str) and name else None
+
     def current_catalog(self) -> str | None:
         """The database, catalog or project connected to, as SQL names it.
 
-        None where a table's name states none, or it is not known: DuckDB
-        calls a file by its name up to the first dot, and ``:memory:``
-        ``memory``; MotherDuck's is the server's to say.
+        None where a table's name states none, or it is not known. DuckDB's
+        is what it said on connecting.
         """
         info = self.connection_info or {}
         kind = info.get("type")
         if kind == "duckdb":
-            path = str(info.get("database_path") or ":memory:")
-            if info.get("is_motherduck"):
-                return None
-            if path == ":memory:":
-                return "memory"
-            return Path(path).name.partition(".")[0] or None
+            return self._duckdb_catalog
         key = {
             "postgresql": "database",
             "snowflake": "database",

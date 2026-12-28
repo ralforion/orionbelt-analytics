@@ -69,6 +69,7 @@ from .name_suggestions import (
     listing,
     sql_name,
 )
+from .null_logic import may_hold
 from .personal_data import enabled as personal_data_enabled
 from .relationship_validation import (
     STATUS_CONFIRMED,
@@ -813,8 +814,8 @@ class TableSchema:
 # Column-to-column equalities of a join condition: pairs of (table, column).
 _Comparisons = frozenset[frozenset[tuple[str, str]]]
 
-# Beside a pair compared by IS NOT DISTINCT FROM, the pair once more with this:
-# two NULLs match there, and a unique column may hold several.
+# Beside a pair whose join also matches two NULLs, the pair once more with
+# this: a unique column may hold several. See OBQCValidator._nulls_met().
 _NULLS_MATCH = ("", "")
 
 # Whether the query being judged changes what * returns for itself -- a
@@ -2824,7 +2825,117 @@ class OBQCValidator:
                             join_info, "where_comparisons", folds.read_at(), visible
                         )
 
+                if nulls := self._nulls_met(
+                    select, position, join_info["table"], cte_refs, dialect, folds
+                ):
+                    for key in ("on_comparisons", "where_comparisons"):
+                        join_info[key] = join_info.get(key, frozenset()) | nulls
                 result.parsed_joins.append(join_info)
+
+    def _nulls_met(
+        self,
+        select: exp.Select,
+        position: int,
+        joined: str | None,
+        cte_refs: set[int],
+        dialect: str,
+        folds: Folds,
+    ) -> _Comparisons:
+        """The key columns by which a join pairs rows holding NULL in both.
+
+        Per relationship between the joined table and one before it whose two
+        columns the join's condition, or WHERE, reads: those of its columns
+        that may both be NULL in a row the SELECT keeps, whatever compares
+        them (:func:`src.null_logic.may_hold`).
+
+        Args:
+            select: The SELECT owning the join.
+            position: The join's index.
+            joined: The joined table; None for a derived table.
+            cte_refs: The table nodes that read a CTE.
+            dialect: The sqlglot dialect.
+            folds: What its USING and NATURAL joins compare.
+
+        Returns:
+            Each as its pair of (table, column) with :data:`_NULLS_MATCH`.
+        """
+        joins = select.args["joins"]
+        join = joins[position]
+        if not joined or not isinstance(join.this, exp.Table):
+            return frozenset()
+        alias = join.this.alias_or_name.lower()
+        within = self._names_through(select, position) - {alias}
+        visible = self._visible_references(select, None, cte_refs, dialect)
+        where = select.args.get("where")
+        # Every row kept passed the join's own condition and WHERE, and that
+        # of each other inner join where no join keeps rows it did not match.
+        widened = any((j.side or "").upper() in ("RIGHT", "FULL") for j in joins)
+        conditions: list[tuple[exp.Expr, int | None]] = [
+            (j.args["on"], at)
+            for at, j in enumerate(joins)
+            if j.args.get("on") is not None
+            and (
+                j is join
+                or (
+                    not (widened or j.side or j.args.get("method"))
+                    and (j.kind or "").upper() in ("", "INNER")
+                )
+            )
+        ]
+        if where is not None:
+            conditions.append((where.this, None))
+        owners = {
+            at: partial(
+                self._sole_owner,
+                references=self._visible_references(select, at, cte_refs, dialect),
+                dialect=dialect,
+                merged=folds.read_at(at),
+            )
+            for _, at in conditions
+        }
+
+        def ref(column: exp.Column, at: int | None) -> tuple[str, str]:
+            name = column.name.lower()
+            return (column.table or owners[at](name) or "").lower(), name
+
+        def holds(
+            condition: exp.Expr, at: int | None, null: set[tuple[str, str]]
+        ) -> bool:
+            return may_hold(condition, lambda column: ref(column, at) in null)
+
+        # What the join itself compares, not another join.
+        read = {
+            ref(column, at)
+            for condition, at in conditions
+            if at in (position, None)
+            for column in condition.find_all(exp.Column)
+            if column.find_ancestor(exp.Select) is select
+        }
+        for name, (members, _) in folds.read_at().items():
+            if any((member, name) in read for member in members):
+                read |= {(member, name) for member in members}
+        equal = folds.compared.get(position) or {}
+
+        met = set()
+        for other in within:
+            table = visible.get(other)
+            for rel in self._relationships_between(joined, table) if table else ():
+                for child, parent in rel.pairs:
+                    ends = {
+                        rel.from_table.lower(): child.lower(),
+                        rel.to_table.lower(): parent.lower(),
+                    }
+                    if len(ends) != 2:
+                        continue
+                    own = (alias, ends[joined.lower()])
+                    its = (other, ends[(table or "").lower()])
+                    if not {own, its} <= read or own[1] == its[1] in equal:
+                        continue
+                    if all(
+                        holds(condition, at, {own, its}) for condition, at in conditions
+                    ):
+                        met.add(frozenset({*ends.items(), _NULLS_MATCH}))
+        return frozenset(met)
 
     def _tie_in_where(
         self,
@@ -2860,7 +2971,14 @@ class OBQCValidator:
             dialect=dialect,
             merged=folds.read_at(),
         )
-        ties = self._where_ties(select, position, owner, folds.compared.get(position))
+        ties = self._where_ties(
+            select,
+            position,
+            owner,
+            folds.compared.get(position),
+            self._grain_catalog(cte_refs, dialect),
+            self._is_measured(join_info),
+        )
         if not ties:
             return
         named = self._relation_named_tables(where, alias_map, visible)
@@ -3207,7 +3325,7 @@ class OBQCValidator:
         comparisons = set(join_info.get(compared) or ())
         added: list[str] = []
         for pair in list(comparisons):
-            if len(pair) != 2 or _NULLS_MATCH in pair:
+            if len(pair) != 2:
                 continue
             for side in pair:
                 (other,) = pair - {side}
@@ -3218,8 +3336,6 @@ class OBQCValidator:
                         continue
                     tied = frozenset({(table.lower(), side[1]), other})
                     comparisons.add(tied)
-                    if pair | {_NULLS_MATCH} in comparisons:
-                        comparisons.add(tied | {_NULLS_MATCH})
                     if table not in added:
                         added.append(table)
         if not added:
@@ -3637,8 +3753,7 @@ class OBQCValidator:
                 nothing.
 
         Returns:
-            Each equality as a pair of lower-cased (table, column), and a
-            null-safe one with :data:`_NULLS_MATCH` too.
+            Each equality as a pair of lower-cased (table, column).
         """
         scope = condition.find_ancestor(exp.Select)
 
@@ -3679,8 +3794,6 @@ class OBQCValidator:
                 continue
             pair = frozenset({column_ref(left), column_ref(right)})
             comparisons.add(pair)
-            if isinstance(eq, exp.NullSafeEQ):
-                comparisons.add(pair | {_NULLS_MATCH})
         return frozenset(comparisons)
 
     @staticmethod
@@ -6356,7 +6469,7 @@ class OBQCValidator:
         the filters, is never taken as the key.
         """
         on = join_info.get("on_node")
-        if on is None:
+        if on is None or on.find(exp.NullSafeEQ):
             return False
         on = on.unnest()
         conjuncts = list(on.flatten()) if isinstance(on, exp.And) else [on]
@@ -6371,7 +6484,12 @@ class OBQCValidator:
         }
         return (
             len(conjuncts) == len(key)
-            and set(join_info.get("on_comparisons", frozenset())) == key
+            and {
+                pair
+                for pair in join_info.get("on_comparisons", frozenset())
+                if _NULLS_MATCH not in pair
+            }
+            == key
         )
 
     def _written_condition(
