@@ -10,8 +10,9 @@ how they are written: ``ABS(-1)`` and ``1`` are one value, two ``uuid()`` are
 two. What is not worked out here is :data:`UNKNOWN`.
 """
 
+import struct
 from collections.abc import Callable
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any
 
 from sqlglot import exp
@@ -31,15 +32,30 @@ _VOLATILE_NAMES = frozenset(
     {"nextval", "generateuuidv4", "generateuuidv7", "uuidv4", "uuidv7", "randomuuid"}
 )
 
-#: The longest range written out (:func:`elements`).
-_LONGEST_RANGE = 1000
+#: The longest range written out (:func:`elements`); a longer one is several.
+_LONGEST_RANGE = 32
+
+#: The most digits a number is followed with: any type a database may give it
+#: holds as many exactly, but FLOAT.
+_MOST_DIGITS = 15
+_EXACT = Context(prec=60)
+
+#: The integer types, by the bits each holds a value in.
+_BITS = {
+    exp.DataType.Type.TINYINT: 8,
+    exp.DataType.Type.SMALLINT: 16,
+    exp.DataType.Type.INT: 32,
+    exp.DataType.Type.BIGINT: 64,
+}
+
+_FLOATS = (exp.DataType.Type.FLOAT, exp.DataType.Type.DOUBLE)
 
 _ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
-    exp.Add: lambda a, b: a + b,
-    exp.Sub: lambda a, b: a - b,
-    exp.Mul: lambda a, b: a * b,
+    exp.Add: _EXACT.add,
+    exp.Sub: _EXACT.subtract,
+    exp.Mul: _EXACT.multiply,
     # The sign of the dividend, as in SQL.
-    exp.Mod: lambda a, b: a % b if b else UNKNOWN,
+    exp.Mod: lambda a, b: _EXACT.remainder(a, b) if b else UNKNOWN,
 }
 _COMPARISONS: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
     exp.EQ: lambda a, b: a == b,
@@ -51,25 +67,70 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 }
 
 
-def _cast(value: Any, to: exp.DataType) -> Any:
-    if value is None:
-        return None
-    if to.is_type(*exp.DataType.INTEGER_TYPES):
+def _number(value: Any) -> Any:
+    """*value*, if it is a number each type holds exactly."""
+    if not isinstance(value, Decimal):
+        return value
+    if not value.is_finite():
+        return UNKNOWN
+    value = value.normalize(_EXACT)
+    digits, exponent = value.as_tuple().digits, value.as_tuple().exponent
+    whole = len(digits) + max(int(exponent), 0)
+    return UNKNOWN if max(whole, -int(exponent)) > _MOST_DIGITS else value
+
+
+def _truth(value: Any) -> Any:
+    """*value* where a condition is read: a number but 0 is true."""
+    if isinstance(value, Decimal):
+        return bool(value)
+    return UNKNOWN if isinstance(value, str) else value
+
+
+def _cast(value: Any, to: exp.DataType, tries: bool, whole_text: bool) -> Any:
+    """*value* cast; one that does not fit is NULL where the cast *tries*."""
+    if value is None or value is UNKNOWN:
+        return value
+    if to.is_type(exp.DataType.Type.BOOLEAN):
         if isinstance(value, str):
-            try:
-                value = Decimal(value.strip())
-            except InvalidOperation:
+            return {"true": True, "false": False}.get(value.lower(), UNKNOWN)
+        return _truth(value)
+    if to.this in _BITS:
+        if isinstance(value, bool):
+            value = Decimal(value)
+        if isinstance(value, str):
+            text = value.strip(" ")
+            digits = text[1:] if text[:1] in ("+", "-") else text
+            if not (digits.isascii() and digits.isdigit()):
                 return UNKNOWN
-        whole = isinstance(value, Decimal) and value == value.to_integral_value()
-        return value if whole else UNKNOWN
-    if to.is_type(*exp.DataType.TEXT_TYPES) and not to.expressions:
-        if isinstance(value, Decimal):
-            whole = value.as_tuple().exponent == 0
-            return str(value) if whole else UNKNOWN
-        return value if isinstance(value, str) else UNKNOWN
-    if to.is_type(*exp.DataType.REAL_TYPES) and isinstance(value, Decimal):
-        return value if value == value.to_integral_value() else UNKNOWN
+            value = _number(Decimal(text))
+        if value is UNKNOWN or value != value.to_integral_value():
+            return UNKNOWN
+        most = 2 ** (_BITS[to.this] - 1)
+        if -most <= value < most:
+            return value
+        return None if tries else UNKNOWN
+    if to.is_type("text", "varchar") and not to.expressions:
+        if isinstance(value, str):
+            return value
+        # A number is written as its type is: 1.0 where it is a DOUBLE.
+        return str(int(value)) if whole_text else UNKNOWN
+    if to.this in _FLOATS and isinstance(value, Decimal):
+        if value != value.to_integral_value():
+            return UNKNOWN
+        if to.is_type(exp.DataType.Type.FLOAT):
+            # Rounded to the 24 bits it has.
+            return Decimal(struct.unpack("f", struct.pack("f", float(value)))[0])
+        return value
     return UNKNOWN
+
+
+def _is_integer(node: exp.Expr) -> bool:
+    """Whether *node* is written as an integer, or cast to one."""
+    if isinstance(node, (exp.Paren, exp.Neg)):
+        return _is_integer(node.this)
+    if isinstance(node, exp.Cast):
+        return node.to.this in _BITS
+    return isinstance(node, exp.Literal) and node.is_int
 
 
 def value_of(node: exp.Expr) -> Any:
@@ -84,14 +145,14 @@ def value_of(node: exp.Expr) -> Any:
         if node.is_string:
             return node.this
         try:
-            return Decimal(node.this)
+            return _number(Decimal(node.this))
         except InvalidOperation:
             return UNKNOWN
     if isinstance(node, exp.Cast):
-        value = value_of(node.this)
-        return value if value is UNKNOWN else _cast(value, node.to)
+        tries = isinstance(node, exp.TryCast)
+        return _cast(value_of(node.this), node.to, tries, _is_integer(node.this))
     if isinstance(node, (exp.And, exp.Or)):
-        sides = [value_of(node.this), value_of(node.expression)]
+        sides = [_truth(value_of(side)) for side in (node.this, node.expression)]
         decides = isinstance(node, exp.Or)
         if any(side is decides for side in sides):
             return decides
@@ -99,11 +160,21 @@ def value_of(node: exp.Expr) -> Any:
             return UNKNOWN
         return None if None in sides else not decides
     if isinstance(node, exp.Coalesce):
-        for part in (node.this, *node.expressions):
-            value = value_of(part)
-            if value is not None:
-                return value
-        return None
+        values = [value_of(part) for part in (node.this, *node.expressions)]
+        held = [value for value in values if value is not None]
+        if len({type(value) for value in held}) > 1:
+            # Cast to one type.
+            return UNKNOWN
+        return held[0] if held else None
+    if isinstance(node, exp.Between):
+        low = exp.GTE(this=node.this, expression=node.args["low"])
+        high = exp.LTE(this=node.this, expression=node.args["high"])
+        return value_of(exp.And(this=low, expression=high))
+    if isinstance(node, exp.In) and node.expressions and not node.args.get("query"):
+        return _any_equal(node.this, node.expressions)
+    if isinstance(node, exp.Is) and isinstance(node.expression, exp.Null):
+        value = value_of(node.this)
+        return value if value is UNKNOWN else value is None
     if isinstance(node, (exp.Neg, exp.Abs, exp.Sign, exp.Not, exp.Lower, exp.Upper)):
         return _unary(node, value_of(node.this))
     if type(node) in _ARITHMETIC or type(node) in _COMPARISONS:
@@ -111,11 +182,22 @@ def value_of(node: exp.Expr) -> Any:
     return UNKNOWN
 
 
+def _any_equal(node: exp.Expr, others: list[exp.Expr]) -> Any:
+    """The value of ``node IN (others)``."""
+    found = [value_of(exp.EQ(this=node, expression=other)) for other in others]
+    if True in found:
+        return True
+    if UNKNOWN in found:
+        return UNKNOWN
+    return None if None in found else False
+
+
 def _unary(node: exp.Expr, value: Any) -> Any:
     if value is None or value is UNKNOWN:
         return value
     if isinstance(node, exp.Not):
-        return not value if isinstance(value, bool) else UNKNOWN
+        value = _truth(value)
+        return value if value is UNKNOWN else not value
     if isinstance(node, (exp.Lower, exp.Upper)):
         if not isinstance(value, str) or not value.isascii():
             return UNKNOWN
@@ -136,11 +218,12 @@ def _binary(node: exp.Expr, left: Any, right: Any) -> Any:
         return None
     numbers = isinstance(left, Decimal) and isinstance(right, Decimal)
     if type(node) in _ARITHMETIC:
-        return _ARITHMETIC[type(node)](left, right) if numbers else UNKNOWN
-    # Text is ordered by a collation, but equal text is equal.
-    texts = isinstance(left, str) and isinstance(right, str)
-    if numbers or (texts and (left == right or isinstance(node, (exp.EQ, exp.NEQ)))):
+        return _number(_ARITHMETIC[type(node)](left, right)) if numbers else UNKNOWN
+    if numbers:
         return _COMPARISONS[type(node)](left, right)
+    if left == right and isinstance(left, str) and isinstance(node, (exp.EQ, exp.NEQ)):
+        return isinstance(node, exp.EQ)
+    # Whether other text is equal, and what comes first, a collation says.
     return UNKNOWN
 
 
@@ -166,6 +249,30 @@ def same_value(left: exp.Expr, right: exp.Expr) -> bool:
     if a is not UNKNOWN and b is not UNKNOWN:
         return type(a) is type(b) and bool(a == b)
     return left == right and not is_volatile(left) and not left.find(exp.Anonymous)
+
+
+def other_value(left: exp.Expr, right: exp.Expr) -> bool:
+    """Whether two expressions over one row are known to be two values.
+
+    Two constants, or one expression and a number more or less: ``x + 1``.
+    """
+    a, b = value_of(left), value_of(right)
+    if a is not UNKNOWN and b is not UNKNOWN:
+        # NULL is a value of its own to a grouping, and no match to a join.
+        # Text may be equal to other text in a collation.
+        return a != b and not isinstance(a, str) and not isinstance(b, str)
+    (base, more), (other, by) = _offset(left), _offset(right)
+    return more != by and same_value(base, other)
+
+
+def _offset(node: exp.Expr) -> tuple[exp.Expr, Decimal]:
+    """*node* as an expression and the whole number added to it."""
+    node = node.unnest()
+    if isinstance(node, (exp.Add, exp.Sub)):
+        by = value_of(node.expression)
+        if isinstance(by, Decimal) and by == by.to_integral_value():
+            return node.this.unnest(), -by if isinstance(node, exp.Sub) else by
+    return node, Decimal(0)
 
 
 def elements(argument: exp.Expr) -> list[exp.Expr] | None:
@@ -205,11 +312,11 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
             return None
         last -= bool(argument.args.get("is_end_exclusive"))
         if first == int(first) and last == int(last) and last - first < _LONGEST_RANGE:
-            return [_number(n) for n in range(int(first), int(last) + 1)]
+            return [_literal(n) for n in range(int(first), int(last) + 1)]
     return None
 
 
-def _number(value: int) -> exp.Expr:
+def _literal(value: int) -> exp.Expr:
     return exp.Literal.number(value)
 
 
