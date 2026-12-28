@@ -2846,6 +2846,14 @@ class OBQCValidator:
                         join_info[key] = join_info.get(key, frozenset()) | nulls
                 result.parsed_joins.append(join_info)
 
+    def _declared_kind(self, table: str, column: str) -> str:
+        """The kind of value a column holds as the ontology states its type."""
+        known = self._schema_cache.tables.get(table) if self._schema_cache else None
+        held = known.columns.get(column) if known is not None else None
+        if held is None or not held.sql_type_declared:
+            return ""
+        return _sql_kind(held.sql_data_type)
+
     def _nulls_met(
         self,
         select: exp.Select,
@@ -2915,6 +2923,16 @@ class OBQCValidator:
             for at, j in enumerate(joins)
             if j.args.get("on") is not None and passed(at)
         ]
+        # Only its own condition reads what a SEMI join adds: a relation
+        # joined later may take the name again.
+        apart: dict[tuple[int | None, str], str] = {
+            (at, name): f"{name} of join {at}"
+            for at, j in enumerate(joins)
+            if at != position
+            and (j.kind or "").upper() in ("SEMI", "ANTI")
+            and (j.side or "").upper() != "RIGHT"
+            for name in [j.this.alias_or_name.lower()]
+        }
         # USING and NATURAL keep no row without the columns they compare: the
         # joined relation's, and that of the one relation it is compared with.
         never = {
@@ -2922,8 +2940,9 @@ class OBQCValidator:
             for at, compared in folds.compared.items()
             if passed(at)
             for column, readers in compared.items()
+            for joins_name in [joins[at].this.alias_or_name.lower()]
             for name in (
-                joins[at].this.alias_or_name.lower(),
+                apart.get((at, joins_name), joins_name),
                 *(readers if len(readers) == 1 else ()),
             )
         }
@@ -2941,7 +2960,8 @@ class OBQCValidator:
 
         def ref(column: exp.Column, at: int | None) -> tuple[str, str]:
             name = column.name.lower()
-            return (column.table or owners[at](name) or "").lower(), name
+            relation = (column.table or owners[at](name) or "").lower()
+            return apart.get((at, relation), relation), name
 
         def outer(column: exp.Column) -> bool:
             """Whether *column* is read from *select*: a subquery's only by the
@@ -2976,19 +2996,21 @@ class OBQCValidator:
                     ):
                         pinned.setdefault(ref(column, at), values)
 
-        def kept(null: dict[tuple[str, str], bool]) -> bool:
+        def kept(null: dict[tuple[str, str], bool], kind: str) -> bool:
             """Whether a row may be kept in which *null* columns are NULL, or
-            where false, are not."""
+            where false, are not; both hold *kind*, "" where not known."""
 
             def value(column: exp.Column, at: int | None) -> Any:
                 if not outer(column):
                     return None
                 held = ref(column, at)
                 is_null = null.get(held)
-                return pinned.get(held, False) if is_null is False else is_null
+                if is_null is False and kind == "text":
+                    return pinned.get(held, False)
+                return is_null
 
             def met(condition: exp.Expr, at: int | None) -> bool:
-                return may_hold(condition, lambda c: value(c, at), dialect)
+                return may_hold(condition, lambda c: value(c, at), dialect, kind)
 
             return not any(null.get(column) for column in never) and all(
                 met(condition, at) for condition, at in conditions
@@ -3022,11 +3044,13 @@ class OBQCValidator:
                     its = (other, ends[(table or "").lower()])
                     if not {own, its} <= read or own[1] == its[1] in equal:
                         continue
-                    if kept({own: True, its: True}):
+                    kinds = {self._declared_kind(*end) for end in ends.items()}
+                    kind = kinds.pop() if len(kinds) == 1 else ""
+                    if kept({own: True, its: True}, kind):
                         met.add(frozenset({*ends.items(), _NULLS_MATCH}))
                     one = _referenced(rel).lower()
                     target, source = (own, its) if one == joined.lower() else (its, own)
-                    if kept({target: True, source: False}):
+                    if kept({target: True, source: False}, kind):
                         met.add(frozenset({*ends.items(), _null_target(one)}))
         return frozenset(met)
 

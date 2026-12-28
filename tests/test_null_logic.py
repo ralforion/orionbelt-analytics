@@ -7,6 +7,7 @@
 import duckdb
 import pytest
 import sqlglot
+from sqlglot import exp
 
 from src.null_logic import may_hold, stated
 
@@ -85,9 +86,10 @@ def test_a_setting_may_let_null_match(
         ("'a'", "'b'", False),
         ("'a'", "'A'", True),  # under a collation that ignores case
         ("'a'", "'a '", True),
-        ("'1'", "1.0", True),
-        ("1", "-1", False),
-        ("'2024-01-01'", "'2024-1-1'", True),
+        ("'1'", "'01'", True),
+        ("'NaN'", "'NaN'", True),
+        ("'A1'", "'A2'", False),
+        ("''", "'~'", True),  # under one that ignores punctuation
         ("'e'", "'\u00e9'", True),
     ],
 )
@@ -95,7 +97,62 @@ def test_two_values_differ_only_where_that_is_certain(
     value: str, against: str, holds: bool
 ) -> None:
     only = stated(sqlglot.parse_one(value))
+
+    def held(column: exp.Column) -> bool | set[str]:
+        return True if column.name == "c" else {only or ""}
+
     tree = sqlglot.parse_one(f"COALESCE(c, {against}) = o")
-    assert (
-        may_hold(tree, lambda column: True if column.name == "c" else {only}) is holds
-    )
+    assert may_hold(tree, held, kind="text") is holds
+    # Beside anything but text, either may be read as another type.
+    for other in ("c, d", "CAST(c AS DATE)", "c, 1"):
+        tree = sqlglot.parse_one(f"COALESCE({other}, {against}) = o")
+        known = {"c": True, "o": {only or ""}}
+        assert may_hold(tree, lambda x: known.get(x.name), kind="text")
+
+
+def test_a_number_is_no_certain_value() -> None:
+    """16777216 and 16777217 are one REAL."""
+    assert stated(sqlglot.parse_one("16777216")) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "kind", "dialect", "holds"),
+    [
+        ("CAST(o AS BIGINT)", "exact", "duckdb", False),
+        ("CAST(o AS INT)", "exact", "postgres", False),
+        ("CAST(o AS VARCHAR)", "exact", "databricks", False),
+        ("LOWER(o)", "text", "duckdb", False),
+        ("CAST(o AS INT)", "exact", "databricks", True),
+        ("TRY_CAST(o AS INT)", "exact", "duckdb", True),
+        ("CAST(o AS INT)", "text", "duckdb", True),
+        ("CAST(o AS BIGINT)", "", "duckdb", True),
+        ("NULLIF(o, 1)", "exact", "duckdb", True),
+    ],
+)
+def test_a_cast_that_holds_the_value_is_not_null(
+    value: str, kind: str, dialect: str, holds: bool
+) -> None:
+    tree = sqlglot.parse_one(f"c IS NOT DISTINCT FROM {value}", read=dialect)
+    assert may_hold(tree, lambda x: x.name == "c", dialect, kind) is holds
+
+
+@pytest.mark.parametrize(
+    ("query", "holds"),
+    [
+        ("SELECT 1 FROM t WHERE t.x = c", False),
+        ("SELECT * FROM t WHERE t.x = c", False),
+        ("SELECT t.x AS y FROM t JOIN u ON u.x = t.x WHERE t.x = c", False),
+        ("SELECT 1 FROM t WHERE t.x IS NOT DISTINCT FROM c", True),
+        ("SELECT COUNT(*) FROM t WHERE t.x = c", True),
+        ("SELECT HISTOGRAM(t.x) FROM t WHERE t.x = c", True),
+        ("SELECT anything(t.x) FROM t WHERE t.x = c", True),
+        ("SELECT 1 FROM t WHERE t.x = c ORDER BY COUNT(*)", True),
+        ("SELECT 1 FROM t WHERE t.x = c HAVING COUNT(*) = 0", True),
+        ("SELECT 1 FROM t WHERE t.x = c GROUP BY ()", True),
+        ("SELECT 1 FROM t WHERE t.x = c UNION ALL SELECT 1", True),
+    ],
+)
+def test_exists_is_false_only_where_no_row_can_come(query: str, holds: bool) -> None:
+    tree = sqlglot.parse_one(f"EXISTS ({query})", read="duckdb")
+    known = {"c": True}
+    assert may_hold(tree, lambda x: known.get(x.name), "duckdb") is holds

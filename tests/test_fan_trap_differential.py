@@ -1036,6 +1036,33 @@ def test_a_code_may_match_every_missing_one_in_a_comma_join(
             "(SELECT 1 FROM marks m WHERE m.code = o.code)",
             False,
         ),
+        # The name of a SEMI join's relation is free again after it.
+        (
+            "marks m SEMI JOIN codes o ON o.id > 0 JOIN orders o "
+            "ON o.order_id = m.mark_id AND o.code IS NOT NULL JOIN codes c ON {}",
+            False,
+        ),
+        (
+            "marks m SEMI JOIN labels o ON o.k = m.code OR m.mark_id = 2 JOIN orders o "
+            "ON o.order_id = m.mark_id JOIN codes c ON {}",
+            True,
+        ),
+        (
+            "marks m SEMI JOIN codes o ON o.code = 'a' JOIN orders o "
+            "ON o.order_id = m.mark_id JOIN codes c ON {}",
+            True,
+        ),
+        # These return a row though nothing matches.
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT HISTOGRAM(m.code) FROM marks m WHERE m.code = o.code)",
+            True,
+        ),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT 1 FROM marks m WHERE m.code = o.code ORDER BY COUNT(*))",
+            True,
+        ),
         # These keep an order without a code.
         ("orders o LEFT JOIN marks m USING (code) JOIN codes c ON {}", True),
         ("orders o ANTI JOIN marks m USING (code) JOIN codes c ON {}", True),
@@ -1206,3 +1233,65 @@ def test_the_catalog_a_connection_names(
     manager = DatabaseManager()
     manager.connection_info = info
     assert manager.current_catalog() == catalog
+
+
+@pytest.fixture(scope="module")
+def numbered() -> tuple[Any, OBQCValidator]:
+    """Orders referencing a nullable unique number: a REAL, and an INTEGER."""
+    connection = duckdb.connect()
+    connection.execute("""
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, near REAL UNIQUE, num INT UNIQUE);
+        INSERT INTO refs VALUES (1, 5, 1), (2, NULL, NULL), (3, NULL, NULL);
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, near REAL, num INT,
+                             total INT);
+        INSERT INTO orders VALUES (1, 16777216, 1, 30), (2, NULL, NULL, 30)
+        """)
+
+    def of(column: str) -> dict[str, str]:
+        return {
+            "column": column,
+            "referenced_table": "refs",
+            "referenced_column": column,
+        }
+
+    types = {"near": "REAL"}
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    generator.generate_from_schema(
+        [
+            _table("refs", ["id", "near", "num"], "id", types, []),
+            _table(
+                "orders",
+                ["order_id", "near", "num", "total"],
+                "order_id",
+                types,
+                [of("near"), of("num")],
+            ),
+        ]
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    return connection, validator
+
+
+@pytest.mark.parametrize(
+    ("condition", "doubled"),
+    [
+        ("COALESCE(c.near, 16777217) = o.near AND o.near = 16777216", True),
+        ("CAST(o.num AS BIGINT) IS NOT DISTINCT FROM c.num", True),
+        (
+            "CAST(o.num AS BIGINT) IS NOT DISTINCT FROM c.num AND o.num IS NOT NULL",
+            False,
+        ),
+        (
+            "CAST(o.num AS BIGINT) IS NOT DISTINCT FROM c.num AND c.num IS NOT NULL",
+            False,
+        ),
+    ],
+)
+def test_a_number_is_compared_as_the_type_it_has(
+    numbered: tuple[Any, OBQCValidator], condition: str, doubled: bool
+) -> None:
+    connection, validator = numbered
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN refs c ON {condition}"
+    assert bool(_doubled(connection, sql)) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
