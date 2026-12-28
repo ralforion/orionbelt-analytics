@@ -413,7 +413,7 @@ def _has_values(node: exp.Expr, row: _Row) -> bool:
     given = node.expressions if isinstance(node, exp.Anonymous) else [node.this]
     if len(given) != 1:
         return False
-    values = given[0].unnest()
+    values = _opened(given[0])
     if isinstance(values, exp.Tuple):  # LIKE ALL ('a%', 'b%')
         return len(values.expressions) > 1
     if isinstance(values, exp.Cast) and values.to.this == exp.DataType.Type.ARRAY:
@@ -439,12 +439,45 @@ def _is_scalar(node: exp.Expr, row: _Row) -> bool:
     return isinstance(node, (exp.Boolean, exp.Literal, exp.Null))
 
 
+def _leaves_row(limit: object) -> bool:
+    """Whether *limit* is a LIMIT of a number that is not 0, and no more."""
+    return (
+        isinstance(limit, exp.Limit)
+        and _states_only(limit, "expression")
+        and isinstance(limit.expression, exp.Literal)
+        and bool(re.fullmatch(r"0*[1-9]\d*", limit.expression.name))
+    )
+
+
+def _stating(query: exp.Expr) -> set[str]:
+    """What *query* states, but for what leaves a row if there is one."""
+    given = {arg for arg, value in query.args.items() if value}
+    if _leaves_row(query.args.get("limit")):
+        given.discard("limit")
+    return given - {"order"}
+
+
+def _opened(node: exp.Expr) -> exp.Expr:
+    """*node* out of parentheses, but for those with a clause that may empty it.
+
+    ``((SELECT 8) LIMIT 0)`` returns no row: unnest() would lose the LIMIT.
+    In a function, as sqlglot reads ``ALL``, the clause is around the query.
+    """
+    while (
+        (isinstance(node, (exp.Paren, exp.Subquery)) and _stating(node) == {"this"})
+        or isinstance(node, exp.Order)
+        or _leaves_row(node)
+    ):
+        node = node.this
+    return node
+
+
 def _has_rows(query: exp.Expr, row: _Row) -> bool:
     """Whether *query* is sure to return a row: constants, or an aggregate of all."""
-    query = query.unnest()
-    given = {arg for arg, value in query.args.items() if value}
+    query = _opened(query)
+    given = _stating(query)
     if isinstance(query, exp.Values):
-        return bool(query.expressions)
+        return given == {"expressions"}
     if isinstance(query, exp.Union):
         return given <= {"this", "expression", "distinct"} and (
             _has_rows(query.this, row) or _has_rows(query.expression, row)
