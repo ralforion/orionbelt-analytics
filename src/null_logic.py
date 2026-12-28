@@ -211,6 +211,8 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         ):
             return _ANY
         # With each value NULL compares as NULL. Of none, ALL is true, ANY false.
+        if any(_has_values(end, row) for end in (node.this, node.expression)):
+            return _NOTHING
         return frozenset({_NULL, _TRUE if quantifier == "ALL" else _FALSE})
     if isinstance(node, (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)):
         if row.dialect == "postgres" and exp.Null in (
@@ -241,7 +243,8 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
             )
             return frozenset({_NULL, _FALSE}) if literal else _ANY
         # NULL IN (SELECT ...) is false where that returns no row.
-        listed = bool(node.expressions) and not node.args.get("query")
+        query = node.args.get("query")
+        listed = _has_rows(query, row) if query else bool(node.expressions)
         return _NOTHING if listed else frozenset({_NULL, _FALSE})
     if isinstance(node, exp.Coalesce):
         found: set[str] = set()
@@ -302,6 +305,65 @@ def _quantifier(node: exp.Expr | None) -> str | None:
     if isinstance(node, exp.Anonymous):
         return {"ALL": "ALL", "ANY": "ANY", "SOME": "ANY"}.get(node.name.upper())
     return None
+
+
+def _has_values(node: exp.Expr, row: _Row) -> bool:
+    """Whether *node*, an ``ALL (...)`` or ``ANY (...)``, is sure to have a value."""
+    if not _quantifier(node):
+        return False
+    given = node.expressions if isinstance(node, exp.Anonymous) else [node.this]
+    if len(given) != 1:
+        return False
+    values = given[0].unnest()
+    if isinstance(values, exp.Tuple):  # LIKE ALL ('a%', 'b%')
+        return len(values.expressions) > 1
+    if isinstance(values, exp.Cast) and values.to.this == exp.DataType.Type.ARRAY:
+        values = values.this
+        if isinstance(values, exp.Literal):  # '{8,9}'::int[]
+            return bool(re.match(r"\{[{\s]*\w", values.name))
+    if isinstance(values, exp.Array):
+        return any(_is_scalar(item, row) for item in values.expressions)
+    return _has_rows(values, row)
+
+
+def _is_scalar(node: exp.Expr, row: _Row) -> bool:
+    """Whether *node* is one value: not a query, a comprehension or an array.
+
+    In PostgreSQL an array of empty arrays is empty, and a column may be one.
+    """
+    if isinstance(node, exp.Column):
+        return row.dialect not in ("", "postgres") and not node.is_star
+    if isinstance(node, exp.Cast) and node.to.this in exp.DataType.NESTED_TYPES:
+        return False
+    if isinstance(node, (exp.Alias, exp.Cast, exp.Neg, exp.Paren)):
+        return _is_scalar(node.this, row)
+    return isinstance(node, (exp.Boolean, exp.Literal, exp.Null))
+
+
+def _has_rows(query: exp.Expr, row: _Row) -> bool:
+    """Whether *query* is sure to return a row: constants, or an aggregate of all."""
+    query = query.unnest()
+    given = {arg for arg, value in query.args.items() if value}
+    if isinstance(query, exp.Values):
+        return bool(query.expressions)
+    if isinstance(query, exp.Union):
+        return given <= {"this", "expression", "distinct"} and (
+            _has_rows(query.this, row) or _has_rows(query.expression, row)
+        )
+    if not isinstance(query, exp.Select):
+        return False
+    # Not MAX in PostgreSQL, where it may be of arrays, see _is_scalar().
+    aggregates: tuple[type[exp.Expr], ...] = (exp.Avg, exp.Count, exp.Sum)
+    if row.dialect not in ("", "postgres"):
+        aggregates += (exp.Max, exp.Min)
+    values = [value.unalias() for value in query.expressions]
+    aggregated = [isinstance(value, aggregates) for value in values]
+    if not all(
+        found or _is_scalar(value, row)
+        for value, found in zip(values, aggregated, strict=True)
+    ):
+        return False
+    return given <= {"expressions", "distinct"} | (_ROWS if any(aggregated) else set())
 
 
 def _states_only(node: exp.Expr, *others: str) -> bool:
