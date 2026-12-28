@@ -1396,6 +1396,7 @@ def test_a_value_made_null_meets_every_missing_code(
 
 ONE_LINE = "SELECT order_id FROM main.lines WHERE item_id = 5"
 LINES = "SELECT order_id FROM main.lines"
+FIRST = "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY order_id) = 1"
 
 
 @pytest.mark.parametrize(
@@ -1479,3 +1480,103 @@ def test_a_generator_in_a_sort_key_repeats_rows(
     for sql in queries:
         assert bool(_doubled(connection, sql)) is doubled, sql
         assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("relation", "doubled"),
+    [
+        # An output nothing reads tells no two rows apart.
+        (f"SELECT DISTINCT order_id, UNNEST(range(qty)) AS n {LINES[16:]}", True),
+        (f"SELECT order_id, UNNEST([1, 2]) AS n {LINES[16:]} GROUP BY order_id", True),
+        (f"SELECT order_id, UNNEST([1, 2]) AS n {LINES[16:]} GROUP BY 1, 2", True),
+        (f"SELECT order_id, UNNEST([1, 2]) AS n {LINES[16:]} LIMIT 6", True),
+        (
+            f"SELECT MAX(order_id) AS order_id, UNNEST([1, 2]) AS n {LINES[16:]}",
+            True,
+        ),
+        (f"SELECT order_id, UNNEST([7, 7]) AS n {LINES[16:]} GROUP BY 1, 2", False),
+        (
+            "SELECT DISTINCT ON (order_id) order_id, UNNEST([1, 2]) AS n "
+            f"{LINES[16:]}",
+            False,
+        ),
+        # A comprehension is written as one element.
+        (f"{ONE_LINE} ORDER BY UNNEST([x FOR x IN range(qty)]::INT[])", True),
+        # Rows are merged by their values, however those are written.
+        (f"SELECT DISTINCT ON (UNNEST([uuid(), uuid()])) {ONE_LINE[7:]}", True),
+        (f"{LINES} GROUP BY order_id, UNNEST([uuid()])", True),
+        (f"{LINES} GROUP BY order_id, ABS(UNNEST([-1, 2]))", True),
+        (f"{LINES} GROUP BY order_id, ABS(UNNEST([-1, 1]))", False),
+        (f"{LINES} GROUP BY order_id, UNNEST(['1', '01']::INT[])", False),
+        (f"SELECT DISTINCT ON (order_id, ABS(UNNEST([-1, 1]))) {LINES[7:]}", False),
+        # A LIMIT leaves one row only where it says so.
+        (f"{ONE_LINE} ORDER BY UNNEST(range(250)) LIMIT 1%", True),
+        (f"{ONE_LINE} ORDER BY UNNEST([1, 2]) LIMIT 2", True),
+        (f"{ONE_LINE} ORDER BY UNNEST([1, 2]) LIMIT 1 + 1", True),
+        (f"{ONE_LINE} ORDER BY UNNEST([1, 2]) LIMIT (1)", False),
+        (f"{ONE_LINE} ORDER BY UNNEST([1, 2]) FETCH FIRST ROW ONLY", False),
+        # QUALIFY and HAVING come after the grouping, before the sort keys.
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) {FIRST}", False),
+        (f"{LINES} {FIRST} ORDER BY UNNEST([1, 2])", True),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) {FIRST[:-1]} 0", False),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST([1, 2]) "
+            f"{FIRST.replace('ROW_NUMBER', 'RANK')}",
+            True,
+        ),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST([1, 2]) "
+            f"{FIRST.replace('order_id', 'order_id, UNNEST([1, 2])', 1)}",
+            True,
+        ),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) HAVING COUNT(*) > 0", True),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) HAVING UNNEST([1, 2]) = 1", False),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST(range(qty)) "
+            "HAVING UNNEST(range(qty)) = 0",
+            False,
+        ),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) HAVING FALSE", False),
+    ],
+)
+def test_what_is_left_of_generated_rows(
+    typed: tuple[Any, OBQCValidator], relation: str, doubled: bool
+) -> None:
+    connection, validator = typed
+    total = "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN"
+    for sql in (
+        f"WITH i AS ({relation}) {total} i ON i.order_id = o.order_id",
+        f"WITH lines AS ({relation}) {total} lines i ON i.order_id = o.order_id",
+        f"{total} (SELECT * FROM ({relation}) z) i ON i.order_id = o.order_id",
+    ):
+        assert bool(_doubled(connection, sql)) is doubled, sql
+        assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("relation", "condition"),
+    [
+        (f"SELECT order_id, UNNEST([1, 2]) AS n {LINES[16:]} GROUP BY 1", "i.n = 1"),
+        (f"SELECT DISTINCT order_id, UNNEST([1, 2]) AS n {LINES[16:]}", "1 = i.n"),
+        (
+            "SELECT order_id, ROW_NUMBER() OVER (PARTITION BY order_id) AS n "
+            f"{LINES[16:]} GROUP BY order_id, UNNEST([1, 2])",
+            "i.n = 1",
+        ),
+    ],
+)
+def test_an_output_that_is_read_tells_generated_rows_apart(
+    typed: tuple[Any, OBQCValidator], relation: str, condition: str
+) -> None:
+    connection, validator = typed
+    for sql in (
+        f"SELECT 1, SUM(o.total) FROM orders o LEFT JOIN ({relation}) i "
+        f"ON i.order_id = o.order_id AND {condition}",
+        f"SELECT i.n, SUM(o.total) FROM orders o JOIN ({relation}) i "
+        "ON i.order_id = o.order_id GROUP BY i.n",
+        f"WITH i(order_id, n) AS ({relation.replace(' AS n', ' AS m')}) "
+        "SELECT i.n, SUM(o.total) FROM orders o JOIN i "
+        "ON i.order_id = o.order_id GROUP BY i.n",
+    ):
+        assert not _doubled(connection, sql), sql
+        assert validator.validate(sql, "duckdb").is_valid, sql
