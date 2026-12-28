@@ -250,20 +250,38 @@ def test_every_argument_may_make_a_value_null(
 
 
 EMPTY = "(SELECT 1 WHERE FALSE)"
+MAYBE_EMPTY = (
+    EMPTY,
+    f"({EMPTY})",
+    "([]::INTEGER[])",
+    "(l)",
+    "([x for x in [1] if x > 5])",
+    "(ARRAY(SELECT 1 WHERE FALSE))",
+    "([8, 9][3:])",
+    "(SELECT unnest([]::INT[]))",
+    "(SELECT 2 LIMIT 0)",
+    f"(SELECT MAX(k) FROM {EMPTY} t(k) GROUP BY k)",
+    f"(SELECT MAX(k) FROM {EMPTY} t(k) HAVING FALSE)",
+    "(SELECT 8 EXCEPT SELECT 8)",
+)
+HAS_VALUES = (
+    "(SELECT 2)",
+    "((SELECT 2))",
+    "([8, 9])",
+    "([8, 9]::INTEGER[])",
+    "(ARRAY[-1, NULL])",
+    "([o, 9])",
+    "(SELECT NULL::INT)",
+    f"(SELECT MAX(k) FROM {EMPTY} t(k))",
+    f"((SELECT COUNT(*) FROM {EMPTY} t(k)))",
+    "(VALUES (8), (9))",
+    "(SELECT 8 UNION ALL SELECT 1 WHERE FALSE)",
+)
 QUANTIFIED = [
     f"c {operator} {quantifier} {values}"
     for operator in ("=", "<>", ">")
     for quantifier in ("ALL", "ANY", "SOME")
-    for values in (
-        EMPTY,
-        f"({EMPTY})",
-        "([]::INTEGER[])",
-        "(l)",
-        "(SELECT 2)",
-        "((SELECT 2))",
-        "([2])",
-        "(SELECT NULL::INT)",
-    )
+    for values in MAYBE_EMPTY + HAS_VALUES
 ]
 
 
@@ -271,15 +289,17 @@ QUANTIFIED = [
 def test_null_compares_with_each_of_the_values(condition: str) -> None:
     """With none ALL is true and ANY false, else NULL compares as NULL."""
     connection = duckdb.connect()
-    empty = f"(SELECT NULL::INT AS c, []::INT[] AS l) WHERE {{}}{condition}"
+    empty = f"(SELECT NULL::INT AS c, 3 AS o, []::INT[] AS l) WHERE {{}}{condition}"
     for negated in ("", "NOT "):
         sql = "SELECT COUNT(*) FROM " + empty.format(negated)
         ((rows,),) = connection.execute(sql).fetchall()
         tree = sqlglot.parse_one(negated + condition, read="duckdb")
         held = may_hold(tree, lambda x: x.name == "c" or None, "duckdb")
         assert held or not rows, negated + condition
-        # NULL = ANY (...) and NOT (NULL = ALL (...)) hold for no values.
-        assert held is ((" ALL " in condition) is not bool(negated))
+        # NULL = ALL (...) and NOT (NULL = ANY (...)) hold for no values only.
+        empty_holds = (" ALL " in condition) is not bool(negated)
+        assert held is (empty_holds and condition.endswith(MAYBE_EMPTY))
+        assert held is bool(rows)
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "snowflake", "databricks"])
@@ -288,6 +308,40 @@ def test_a_quantifier_is_known_however_it_is_written(dialect: str) -> None:
         for values in ("(SELECT x FROM t)", "((SELECT x FROM t))"):
             tree = sqlglot.parse_one(f"c = {quantifier} {values}", read=dialect)
             assert may_hold(tree, lambda x: x.name == "c", dialect) is holds
+
+
+@pytest.mark.parametrize(
+    ("values", "holds"),
+    [
+        ("ARRAY[8, 9]", False),
+        ("ARRAY[8, 9]::int[]", False),
+        ("'{8,9}'::int[]", False),
+        ("'{}'::int[]", True),
+        ("'{{},{}}'::int[]", True),
+        ("ARRAY[]::int[]", True),
+        ("ARRAY[ARRAY[]::int[]]", True),
+        ("ARRAY[l]", True),
+        ("(SELECT MAX(l) FROM t)", True),
+        ("(SELECT COUNT(*) FROM t)", False),
+    ],
+)
+def test_postgresql_flattens_arrays(values: str, holds: bool) -> None:
+    tree = sqlglot.parse_one(f"c <> ALL ({values})", read="postgres")
+    assert may_hold(tree, lambda x: x.name == "c" or None, "postgres") is holds
+
+
+@pytest.mark.parametrize(
+    ("query", "holds"),
+    [
+        ("SELECT 2", False),
+        ("SELECT MAX(x) FROM t", False),
+        ("SELECT x FROM t", True),
+        ("SELECT 2 WHERE FALSE", True),
+    ],
+)
+def test_null_is_not_in_a_query_with_no_rows_only(query: str, holds: bool) -> None:
+    tree = sqlglot.parse_one(f"c NOT IN ({query})", read="duckdb")
+    assert may_hold(tree, lambda x: x.name == "c", "duckdb") is holds
 
 
 def test_clickhouse_may_find_null_among_any_values() -> None:
