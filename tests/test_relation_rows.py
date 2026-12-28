@@ -98,6 +98,8 @@ SEVERAL = [
     "SELECT order_id, line_id FROM lines GROUP BY 1, 2 HAVING COUNT(*) > 0",
     "SELECT DISTINCT order_id, product_id FROM lines",
     "SELECT DISTINCT ON (line_id) order_id FROM lines",
+    "SELECT order_id FROM lines GROUP BY order_id, uuid()",
+    "SELECT order_id FROM lines ORDER BY qty LIMIT 90%",
     "SELECT order_id, product_id FROM lines UNION SELECT order_id, 9 FROM lines",
     "SELECT order_id, line_id FROM lines EXCEPT SELECT 9, 9",
     "SELECT order_id FROM lines EXCEPT ALL SELECT 9",
@@ -118,6 +120,8 @@ ONE = [
     "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
     "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY ALL",
     "SELECT order_id FROM lines ORDER BY qty LIMIT 1",
+    "SELECT order_id FROM lines LIMIT (1)",
+    "SELECT DISTINCT order_id, UNNEST([7, 7]) AS n FROM lines",
     "SELECT MAX(order_id) AS order_id FROM lines",
     "SELECT MAX(order_id) AS order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
     "SELECT DISTINCT order_id FROM lines",
@@ -170,6 +174,12 @@ def test_one_row_per_order_passes(
         (SEVERAL[4], " AND i.product_id = 2", ""),
         (SEVERAL[4], "", "i.product_id"),
         (SEVERAL[8], "", "i.product_id"),
+        (
+            "SELECT order_id, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id",
+            " AND i.n = 1",
+            "",
+        ),
+        ("SELECT DISTINCT order_id, UNNEST([1, 2]) AS n FROM lines", "", "i.n"),
         (
             "SELECT order_id, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) "
             "AS n FROM lines",

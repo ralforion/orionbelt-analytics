@@ -1144,6 +1144,23 @@ def _tells_apart(
     return len(different) >= rows
 
 
+def _write_merged(
+    outputs: list[exp.Expr], keys: list[exp.Expr], rows: list[list[exp.Expr]] | None
+) -> None:
+    """Write each of *outputs* that is one of *keys* as its value, if it has one.
+
+    ``SELECT DISTINCT order_id, UNNEST([7, 7]) AS n`` returns a row per order.
+    """
+    if rows is None or len(rows) != 1:
+        return
+    values = list(zip([key.copy() for key in keys], rows[0], strict=True))
+    for output in outputs:
+        value = next((v for key, v in values if key == output), None)
+        if value is not None and output.parent is not None:
+            named = isinstance(output.parent, exp.Alias)
+            output.replace(value.copy() if named else exp.alias_(value, "unnest"))
+
+
 def _take_generators(query: exp.Expr, dialect: str) -> bool | None:
     """Take the row generators out of *query*'s keys, and say what they did.
 
@@ -1235,6 +1252,9 @@ def _take_generators(query: exp.Expr, dialect: str) -> bool | None:
         for node in _generators_in(select.selects):
             if node.parent is not select and not _is_grouped(node, grouping):
                 node.replace(_at_step(node, 0, dialect))
+    if distinct is not None and not distinct.args.get("on"):
+        _write_merged(after, after, apart)
+    _write_merged(outputs, grouping, groups)
     _set_keys(query, "group", groups, group_told)
     _set_keys(inner, "distinct", apart, True)
     _set_keys(query, "order", apart if distinct is None else None, False)

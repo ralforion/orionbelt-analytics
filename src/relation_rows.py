@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 
 from sqlglot import exp
 
+from .constant_values import is_volatile, row_limit
 from .group_grain import ROW_GENERATORS
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
@@ -179,14 +180,8 @@ def aggregates(select: exp.Select) -> bool:
 
 def _one_row(query: exp.Expr) -> bool:
     """Whether *query* states ``LIMIT 1`` (or 0), or ``FETCH FIRST ROW ONLY``."""
-    limit = query.args.get("limit")
-    if isinstance(limit, exp.Limit):
-        count = limit.expression
-    elif isinstance(limit, exp.Fetch) and not limit.args.get("limit_options"):
-        count = limit.args.get("count") or exp.Literal.number(1)
-    else:
-        return False
-    return isinstance(count, exp.Literal) and count.name in ("0", "1")
+    limit = row_limit(query)
+    return limit is not None and limit <= 1
 
 
 def _numbered(test: exp.Expr) -> tuple[exp.Expr, bool] | None:
@@ -306,7 +301,49 @@ def _picked_key(value: exp.Expr, keys: list[exp.Expr]) -> exp.Expr:
     return value
 
 
+def _generates(node: exp.Expr) -> bool:
+    """Whether *node* holds a row generator, not in a query inside."""
+    return any(
+        isinstance(part, ROW_GENERATORS)
+        for part in node.walk(prune=lambda n: isinstance(n, exp.Query))
+    )
+
+
 def _missing(
+    query: exp.Expr,
+    columns: set[str],
+    name: str,
+    outside: list[exp.Expr],
+    keys_of: KeysOf,
+) -> Missing | None:
+    """:func:`missing`, and what the generators in the outputs leave open.
+
+    They run after the grouping and QUALIFY, and make rows of what those
+    leave: one that is left only where the output is fixed too.
+    """
+    found = _missing_before(query, columns, name, outside, keys_of)
+    if (
+        found is None
+        or not isinstance(query, exp.Select)
+        or query.args.get("distinct")
+        or _one_row(query)
+    ):
+        return found
+    group = query.args.get("group")
+    outputs = {p.alias_or_name.lower(): p.unalias() for p in query.expressions}
+    keys = [_output(key, query, outputs) for key in group.expressions] if group else []
+    for output in query.expressions:
+        if (
+            _generates(output)
+            and output.alias_or_name.lower() not in columns
+            # A key the rows are grouped by is read, not run again.
+            and not any(part in keys for part in output.walk())
+        ):
+            return Missing(found.columns, certain=True)
+    return found
+
+
+def _missing_before(
     query: exp.Expr,
     columns: set[str],
     name: str,
@@ -321,8 +358,6 @@ def _missing(
         return _missing_of_set(query, columns, name, outside, keys_of)
     if not isinstance(query, exp.Select) or query.is_star:
         return None
-    if _own(query, *ROW_GENERATORS):
-        return Missing(certain=True)
     group = query.args.get("group")
     if group is None and aggregates(query):
         return Missing()
@@ -339,7 +374,13 @@ def _missing(
         for key in keys:
             key = _bare(key)
             refs = _refs(key)
-            if key in given or refs <= known:
+            if key in given:
+                continue
+            if _generates(key) or is_volatile(key):
+                # Several rows, or another value in each.
+                found.certain = True
+                continue
+            if refs <= known:
                 continue
             for ref in refs - known:
                 found.columns.add(ref[1])
