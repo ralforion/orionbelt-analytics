@@ -271,6 +271,11 @@ MAYBE_EMPTY = (
     "((VALUES (8)) LIMIT 0)",
     "(VALUES (8) LIMIT 0)",
     "(SELECT 8 LIMIT 1 OFFSET 1)",
+    "(SELECT 8 ORDER BY UNNEST([]::INT[]))",
+    "((SELECT 8) ORDER BY UNNEST([]::INT[]))",
+    "(SELECT DISTINCT ON (UNNEST([]::INT[])) 8)",
+    "(SELECT 8 UNION SELECT 9 ORDER BY UNNEST([]::INT[]))",
+    f"(SELECT MAX(k) FROM {EMPTY} t(k) ORDER BY UNNEST([]::INT[]))",
 )
 HAS_VALUES = (
     "(SELECT 2)",
@@ -287,6 +292,8 @@ HAS_VALUES = (
     "((SELECT 8) LIMIT 1)",
     "((SELECT 8) ORDER BY 1)",
     "(SELECT 8 ORDER BY 1 LIMIT 10)",
+    "(SELECT DISTINCT ON (o) 8)",
+    "(SELECT 8 UNION SELECT 9)",
 )
 QUANTIFIED = [
     f"c {operator} {quantifier} {values}"

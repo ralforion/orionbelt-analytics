@@ -655,6 +655,132 @@ def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | Non
     return None
 
 
+#: What a rewrite calls a relation it puts beside its repeats
+#: (:func:`_repeats_beside`).
+SORTED = "_oba_sorted"
+
+#: Functions that return several rows and that sqlglot does not know.
+_NAMED_GENERATORS = frozenset(
+    {
+        "generate_subscripts",
+        "json_array_elements",
+        "json_array_elements_text",
+        "json_each",
+        "json_each_text",
+        "json_object_keys",
+        "jsonb_array_elements",
+        "jsonb_array_elements_text",
+        "jsonb_each",
+        "jsonb_each_text",
+        "jsonb_object_keys",
+        "jsonb_path_query",
+        "regexp_matches",
+        "regexp_split_to_table",
+        "string_to_table",
+    }
+)
+
+
+def _name_generators(tree: exp.Expr) -> None:
+    """Write each generator sqlglot does not know as one it does, but in FROM."""
+    for node in list(tree.find_all(exp.Anonymous)):
+        if node.name.lower() in _NAMED_GENERATORS and not isinstance(
+            node.parent, (exp.From, exp.Join, exp.Lateral, exp.Table)
+        ):
+            node.replace(exp.Explode(this=exp.Tuple(expressions=node.expressions)))
+
+
+def _open_parentheses(tree: exp.Expr) -> None:
+    """Write a relation in more parentheses than it needs in none of them.
+
+    ``FROM ((SELECT ...)) i``: the rewrites look for a query right inside.
+    """
+    for holder in _relation_holders(tree):
+        while isinstance(holder.this, exp.Subquery) and not any(
+            value for arg, value in holder.this.args.items() if arg != "this"
+        ):
+            holder.set("this", holder.this.this)
+
+
+def _own_generators(clause: exp.Expr) -> list[exp.Expr]:
+    """The row generators in *clause*, but for those of a query inside it."""
+    return [
+        node
+        for node in clause.walk(prune=lambda n: isinstance(n, exp.Query))
+        if isinstance(node, ROW_GENERATORS)
+    ]
+
+
+def _is_relation(query: exp.Expr) -> bool:
+    """Whether *query* is read as a relation, itself or as part of one."""
+    node = query
+    while isinstance(node.parent, (exp.SetOperation, exp.Subquery)):
+        node = node.parent
+    return isinstance(node.parent, (exp.CTE, exp.From, exp.Join))
+
+
+def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
+    """Write each relation a sort key repeats the rows of as one beside repeats.
+
+    ``SELECT order_id FROM order_items ORDER BY UNNEST([1, 2])`` returns
+    every row twice, as with the UNNEST in an output, and so do one in
+    ``DISTINCT ON`` and in ``GROUP BY``, and one that sorts a union or a
+    query in parentheses. Without such keys the relation is read beside an
+    UNNEST of two rows (:func:`_mark_repeats`). One that generates one row
+    (:func:`_spread`) is only left out. The statement's own keys repeat its
+    answer, and are judged as written.
+    """
+    # Innermost first: what is put around a query then holds it as rewritten.
+    for query in reversed(list(tree.find_all(exp.Query))):
+        if not _is_relation(query):
+            continue
+        repeated = False
+        for arg in ("order", "distinct", "group"):
+            clause = query.args.get(arg)
+            if not isinstance(clause, exp.Expr):
+                continue
+            # The ON of a DISTINCT is a tuple of its keys.
+            keys = clause.args.get("on") if arg == "distinct" else clause
+            if keys is None:
+                continue
+            kept = []
+            for key in keys.expressions:
+                generators = _own_generators(key)
+                if generators:
+                    repeated |= any(
+                        _one_row_outputs(node, dialect) is None for node in generators
+                    )
+                else:
+                    kept.append(key)
+            if len(kept) == len(keys.expressions):
+                continue
+            if kept:
+                keys.set("expressions", kept)
+            else:
+                query.set(arg, None)
+        if not repeated:
+            continue
+        beside = exp.Select(
+            expressions=[
+                exp.Column(this=exp.Star(), table=exp.to_identifier(SORTED)),
+            ]
+        )
+        held = query.copy()
+        if isinstance(held, exp.Subquery):
+            # A relation keeps its name; what it holds is put beside.
+            alias = held.args.get("alias")
+            held.set("alias", None)
+        else:
+            alias = None
+        relation = exp.Subquery(
+            this=held, alias=exp.TableAlias(this=exp.to_identifier(SORTED))
+        )
+        beside.set(_key(beside, "from"), exp.From(this=relation))
+        _mark_repeats(beside, True)
+        in_place = isinstance(query.parent, (exp.CTE, exp.Subquery))
+        query.replace(beside if in_place else exp.Subquery(this=beside, alias=alias))
+
+
 def _qualified(
     parsed: exp.Expr,
     dialect: str,
@@ -836,7 +962,8 @@ def _prepared(
 ) -> exp.Expr:
     """A copy of *parsed*, written as sqlglot is to qualify it.
 
-    The outputs that generate one row written out (:func:`_spread`),
+    The outputs that generate one row written out (:func:`_spread`), sort
+    keys that generate several beside them (:func:`_repeats_beside`),
     ``COLUMNS()`` written out (:func:`_write_columns`), ClickHouse's
     aliases read (:func:`_read_as_aliases`) -- with *columns_first*, as
     under ``prefer_column_name_to_alias`` -- a relation's outputs that
@@ -844,6 +971,9 @@ def _prepared(
     keys by position with them (:func:`_unplace_positions`).
     """
     tree = _spread(parsed.copy(), dialect)
+    _name_generators(tree)
+    _open_parentheses(tree)
+    _repeats_beside(tree, dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)
     _align_by_name(tree)

@@ -1360,6 +1360,12 @@ def numbered() -> tuple[Any, OBQCValidator]:
         (f"{NUM} AND NOT (o.num = ANY ([8, 9]))", False),
         (f"{NUM} AND o.num NOT IN (SELECT 8)", False),
         (f"{NUM} AND o.num NOT IN ((SELECT 8) LIMIT 1)", False),
+        (f"{NUM} AND o.num NOT IN (SELECT 8 ORDER BY UNNEST([]::INT[]))", True),
+        (f"{NUM} AND o.num <> ALL ((SELECT 8) ORDER BY UNNEST([]::INT[]))", True),
+        (
+            f"{NUM} AND o.num NOT IN (SELECT DISTINCT ON (UNNEST([]::INT[])) 8)",
+            True,
+        ),
         (f"{NUM} AND o.num NOT IN ((SELECT 8) LIMIT 0)", True),
         (f"{NUM} AND o.num NOT IN ((SELECT 8) OFFSET 1)", True),
         (f"{NUM} AND o.num <> ALL (((SELECT 8) LIMIT 0))", True),
@@ -1521,3 +1527,45 @@ def test_a_value_made_null_meets_every_missing_code(
     sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN codes c ON {condition}"
     assert bool(_doubled(connection, sql)) is doubled, sql
     assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+ONE_LINE = "SELECT order_id FROM main.lines WHERE item_id = 5"
+
+
+@pytest.mark.parametrize(
+    ("relation", "doubled"),
+    [
+        (f"{ONE_LINE} ORDER BY UNNEST(range(qty))", True),
+        (f"{ONE_LINE} ORDER BY 1, abs(UNNEST([1, 2])) DESC", True),
+        (f"{ONE_LINE} ORDER BY generate_subscripts([1, 2], 1)", True),
+        (f"({ONE_LINE}) ORDER BY UNNEST([1, 2])", True),
+        (f"(({ONE_LINE} ORDER BY UNNEST([1, 2])))", True),
+        (f"SELECT * FROM ({ONE_LINE} ORDER BY UNNEST([1, 2])) z", True),
+        (f"SELECT * FROM ({ONE_LINE}) z ORDER BY UNNEST([1, 2])", True),
+        (f"SELECT DISTINCT ON (UNNEST([1, 2])) {ONE_LINE[7:]}", True),
+        (
+            "SELECT l.order_id FROM main.lines l JOIN orders m "
+            "ON m.order_id = l.order_id WHERE l.item_id = 5 ORDER BY UNNEST([1, 2])",
+            True,
+        ),
+        (f"({ONE_LINE} ORDER BY UNNEST([1, 2])) UNION ALL {ONE_LINE} AND FALSE", True),
+        (f"{ONE_LINE} ORDER BY UNNEST([1])", False),
+        (f"{ONE_LINE} ORDER BY abs(qty)", False),
+        (f"{ONE_LINE} ORDER BY (SELECT UNNEST([1, 2]) LIMIT 1)", False),
+        (f"(({ONE_LINE}))", False),
+    ],
+)
+@pytest.mark.parametrize("name", ["i", "lines"])
+def test_a_generator_in_a_sort_key_repeats_rows(
+    typed: tuple[Any, OBQCValidator], relation: str, doubled: bool, name: str
+) -> None:
+    """DuckDB returns a row for each value, as for an UNNEST in an output."""
+    connection, validator = typed
+    total = "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN"
+    queries = [
+        f"WITH {name} AS ({relation}) {total} {name} x ON x.order_id = o.order_id",
+        f"{total} ({relation}) {name} ON {name}.order_id = o.order_id",
+    ]
+    for sql in queries:
+        assert bool(_doubled(connection, sql)) is doubled, sql
+        assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
