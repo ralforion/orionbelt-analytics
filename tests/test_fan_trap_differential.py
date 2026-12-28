@@ -1530,6 +1530,7 @@ def test_a_value_made_null_meets_every_missing_code(
 
 
 ONE_LINE = "SELECT order_id FROM main.lines WHERE item_id = 5"
+LINES = "SELECT order_id FROM main.lines"
 
 
 @pytest.mark.parametrize(
@@ -1549,6 +1550,50 @@ ONE_LINE = "SELECT order_id FROM main.lines WHERE item_id = 5"
             True,
         ),
         (f"({ONE_LINE} ORDER BY UNNEST([1, 2])) UNION ALL {ONE_LINE} AND FALSE", True),
+        # What merges rows before they repeat, or beside the generator.
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2])", True),
+        (f"SELECT DISTINCT ON (order_id, UNNEST([1, 2])) {LINES[7:]}", True),
+        (f"{LINES} GROUP BY order_id ORDER BY UNNEST([7, 7])", True),
+        (f"({LINES} GROUP BY order_id) ORDER BY UNNEST([1, 2])", True),
+        (f"{LINES} UNION {LINES} ORDER BY UNNEST([1, 2])", True),
+        (
+            "SELECT MAX(order_id) AS order_id, SUM(qty) AS q FROM main.lines "
+            "GROUP BY order_id, UNNEST([1, 2])",
+            True,
+        ),
+        (
+            f"SELECT * FROM ({LINES} GROUP BY order_id) z ORDER BY UNNEST([1, 2])",
+            True,
+        ),
+        # In step with a longer list, a shorter one is NULL.
+        (f"{LINES} GROUP BY order_id, UNNEST([7, 7]), UNNEST([1])", True),
+        (
+            f"SELECT DISTINCT ON (order_id, UNNEST([1])) {LINES[7:]} "
+            "ORDER BY UNNEST([1, 2])",
+            True,
+        ),
+        (f"{ONE_LINE} ORDER BY UNNEST([]), UNNEST([1, 2])", True),
+        # A generator of one value is that value, and still tells rows apart.
+        (f"SELECT DISTINCT ON (UNNEST([order_id])) {LINES[7:]}", False),
+        (f"SELECT DISTINCT ON (UNNEST([order_id]::INT[])) {LINES[7:]}", False),
+        (f"SELECT DISTINCT ON (UNNEST([1])) {LINES[7:]}", False),
+        (f"SELECT DISTINCT ON (order_id, UNNEST([7, 7])) {LINES[7:]}", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([1])", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([order_id, order_id])", False),
+        # DISTINCT merges what a sort key or the grouping repeats.
+        (f"SELECT DISTINCT {LINES[7:]} ORDER BY UNNEST([1, 2])", False),
+        (f"(SELECT DISTINCT {LINES[7:]}) ORDER BY UNNEST([1, 2])", False),
+        (f"SELECT DISTINCT {LINES[7:]} GROUP BY order_id, UNNEST([1, 2])", False),
+        (f"{LINES} ORDER BY UNNEST([1, 2]) LIMIT 1", False),
+        # No value, no row; one value, one row, however it is written.
+        (f"{LINES} ORDER BY UNNEST([])", False),
+        (f"{LINES} ORDER BY UNNEST(NULL::INT[])", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([]::INT[])", False),
+        (f"{ONE_LINE} ORDER BY UNNEST([1]::INT[])", False),
+        (f"{ONE_LINE} ORDER BY UNNEST(TRY_CAST(([1]) AS INT[]))", False),
+        (f"{ONE_LINE} ORDER BY UNNEST(range(1))", False),
+        ("SELECT order_id, UNNEST([1]::INT[]) AS n " + ONE_LINE[16:], False),
+        ("SELECT order_id, UNNEST([]) AS n " + ONE_LINE[16:], False),
         (f"{ONE_LINE} ORDER BY UNNEST([1])", False),
         (f"{ONE_LINE} ORDER BY abs(qty)", False),
         (f"{ONE_LINE} ORDER BY (SELECT UNNEST([1, 2]) LIMIT 1)", False),

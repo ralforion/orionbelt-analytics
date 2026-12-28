@@ -752,6 +752,45 @@ def _spread(tree: exp.Expr, dialect: str) -> exp.Expr:
     return tree
 
 
+#: The longest range written out (:func:`_elements`); a longer one is several.
+_LONGEST_RANGE = 20
+
+
+def _elements(argument: exp.Expr) -> list[exp.Expr] | None:
+    """What a list is written to hold, or None where that is not written.
+
+    ``[a, b]``, in parentheses or cast to a list (``[a]::INT[]``, each element
+    then cast), nothing for NULL, and a range of two integers.
+    """
+    if isinstance(argument, exp.Paren):
+        return _elements(argument.this)
+    if isinstance(argument, exp.Null):
+        return []
+    if isinstance(argument, exp.Array):
+        return [element.copy() for element in argument.expressions]
+    if isinstance(argument, exp.Cast):
+        elements, to = _elements(argument.this), argument.to
+        if not elements:
+            return elements
+        if not to.is_type(exp.DataType.Type.ARRAY) or len(to.expressions) != 1:
+            return None
+        kind = type(argument)
+        return [kind(this=e, to=to.expressions[0].copy()) for e in elements]
+    if isinstance(argument, exp.GenerateSeries) and not argument.args.get("step"):
+        start, end = argument.args.get("start"), argument.args.get("end")
+        if (
+            isinstance(start, exp.Literal)
+            and isinstance(end, exp.Literal)
+            and start.is_int
+            and end.is_int
+        ):
+            first, last = int(start.this), int(end.this)
+            last -= bool(argument.args.get("is_end_exclusive"))
+            if last - first < _LONGEST_RANGE:
+                return [exp.Literal.number(n) for n in range(first, last + 1)]
+    return None
+
+
 def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | None:
     """What *projection* is, if it generates one row (:func:`_spread`)."""
     alias = projection.alias if isinstance(projection, exp.Alias) else ""
@@ -764,11 +803,12 @@ def _one_row_outputs(projection: exp.Expr, dialect: str) -> list[exp.Expr] | Non
         return None
     if named or argument is None or argument.find(exp.Query) is not None:
         return None
-    if isinstance(argument, exp.Array) and len(argument.expressions) == 1:
-        (element,) = argument.expressions
-        if isinstance(element, exp.Array):
+    elements = _elements(argument)
+    if elements is not None and len(elements) == 1:
+        (element,) = elements
+        if element.find(exp.Array) is not None:
             return None
-        return [exp.alias_(element.copy(), alias or "unnest")]
+        return [exp.alias_(element, alias or "unnest")]
     if (
         dialect == "duckdb"
         and isinstance(argument, exp.Struct)
@@ -850,52 +890,226 @@ def _is_relation(query: exp.Expr) -> bool:
     return isinstance(node.parent, (exp.CTE, exp.From, exp.Join))
 
 
+def _generated(node: exp.Expr, dialect: str) -> list[exp.Expr] | None:
+    """The values a row generator is written to return, None if not written."""
+    outputs = _one_row_outputs(node, dialect)
+    if outputs is not None:
+        return [outputs[0].unalias()] if len(outputs) == 1 else None
+    if node.find(exp.Query) is not None:
+        # ARRAY(SELECT ...) is written as a list of one query.
+        return None
+    if type(node) is exp.Explode and not node.expressions:
+        return _elements(node.this) if node.this is not None else None
+    if isinstance(node, exp.Unnest) and len(node.expressions) == 1:
+        return _elements(node.expressions[0])
+    return None
+
+
+def _longest(generators: list[exp.Expr], dialect: str) -> int | None:
+    """How many rows *generators* make of one: the longest list's, run in step.
+
+    None where a list is not written, which is taken for several.
+    """
+    lists = [_generated(node, dialect) for node in generators]
+    if any(values is None for values in lists):
+        return None
+    return max((len(values or []) for values in lists), default=1)
+
+
+def _in_step(
+    generators: list[exp.Expr], rows: int, dialect: str
+) -> list[tuple[exp.Expr, ...]]:
+    """The different rows among the first *rows* of *generators*.
+
+    A list shorter than that is NULL from its end on.
+    """
+    lists = [_generated(node, dialect) or [] for node in generators]
+    different: list[tuple[exp.Expr, ...]] = []
+    for at in range(rows):
+        row = tuple(values[at] if at < len(values) else exp.Null() for values in lists)
+        if row not in different:
+            different.append(row)
+    return different
+
+
+def _key_list(query: exp.Expr, arg: str) -> exp.Expr | None:
+    """What holds the keys of *query*'s ``order``, ``distinct`` or ``group``."""
+    clause = query.args.get(arg)
+    if arg == "distinct" and isinstance(clause, exp.Expr):
+        clause = clause.args.get("on")
+    return clause if isinstance(clause, exp.Expr) else None
+
+
+def _sorted_query(query: exp.Expr) -> exp.Expr:
+    """*query* out of its parentheses.
+
+    DuckDB reads ``(SELECT DISTINCT ...) ORDER BY x`` as one SELECT.
+    """
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    return query
+
+
+def _generators_of(query: exp.Expr, arg: str) -> list[exp.Expr]:
+    """The row generators in *query*'s ``order``, ``distinct`` or ``group`` keys."""
+    keys = _key_list(query, arg)
+    return [n for key in keys.expressions for n in _own_generators(key)] if keys else []
+
+
+def _take_generators(query: exp.Expr, dialect: str) -> bool | None:
+    """Take the row generators out of *query*'s keys, and say what they did.
+
+    True if they repeat its rows, None if they leave none. The generators of
+    a grouping run before those of the outputs, the sort keys and ``DISTINCT
+    ON``, and either in step (:func:`_in_step`). A grouping and a DISTINCT
+    merge the rows that are equal again. A generator of one value is that
+    value, so ``DISTINCT ON (UNNEST([order_id]))`` still keeps a row per
+    order; one of several leaves the keys. One that is an output too is told
+    apart by it, and is judged there.
+    """
+    inner = _sorted_query(query)
+    select = inner if isinstance(inner, exp.Select) else None
+    outputs = [p.unalias() for p in select.selects] if select is not None else []
+    distinct = select.args.get("distinct") if select is not None else None
+    grouping = _generators_of(query, "group")
+    shown = [node for output in outputs for node in _own_generators(output)]
+    # One the rows are grouped by is read, not run again.
+    ordering = [n for n in _generators_of(query, "order") if n not in grouping]
+    sorting = [
+        *(node for node in shown if node not in grouping),
+        *_generators_of(inner, "distinct"),
+        *ordering,
+    ]
+    grouped, sorted_ = _longest(grouping, dialect), _longest(sorting, dialect)
+    if 0 in (grouped, sorted_):
+        return None
+    # The one value of each generator that has one, by where it stands.
+    values: dict[int, exp.Expr] = {}
+
+    def one_row(generators: list[exp.Expr], rows: int | None) -> bool:
+        different = _in_step(generators, rows, dialect) if rows is not None else []
+        if len(different) != 1:
+            return False
+        values.update(zip(map(id, generators), different[0], strict=True))
+        return True
+
+    repeated = not one_row(grouping, grouped) and not all(
+        node in outputs for node in grouping
+    )
+    if distinct is not None:
+        # It merges what the grouping and the sort keys repeat.
+        on = distinct.args.get("on") is not None
+        apart = _generators_of(inner, "distinct") if on else shown
+        repeated = bool(apart) and not one_row(apart, sorted_)
+        if repeated and any(node in outputs for node in apart):
+            repeated = all(_longest([node], dialect) == 1 for node in apart)
+    elif sorted_ == 1:
+        one_row(sorting, 1)
+    else:
+        most, told = _longest(ordering, dialect), _longest(shown, dialect)
+        if most is None:
+            repeated |= not all(node in outputs for node in ordering)
+        else:
+            repeated |= bool(ordering) and told is not None and most > told
+    for node in shown:
+        if id(node) in values and node.parent is not select:
+            node.replace(values[id(node)].copy())
+    for arg in ("group", "distinct", "order"):
+        keys = _key_list(query, arg)
+        if keys is None or not _generators_of(query, arg):
+            continue
+        kept = []
+        for key in keys.expressions:
+            own = _own_generators(key)
+            if any(id(node) not in values for node in own):
+                if arg != "order" and any(node in outputs for node in own):
+                    kept.append(key)
+                continue
+            held = exp.Tuple(expressions=[key])
+            for node in own:
+                node.replace(values[id(node)].copy())
+            (key,) = held.expressions
+            if own and key.find(exp.Column) is None:
+                # A constant, but no output's position.
+                constant = key.this if isinstance(key, exp.Ordered) else key
+                constant.replace(exp.cast(constant.copy(), "text"))
+                (key,) = held.expressions
+            kept.append(key)
+        if kept:
+            keys.set("expressions", kept)
+        else:
+            query.set(arg, None)
+    return repeated
+
+
+#: Aggregates that return a value one of the rows has.
+_PICKING = (exp.Max, exp.Min, exp.AnyValue, exp.First, exp.Last)
+
+
+def _ungrouped(query: exp.Expr) -> exp.Expr:
+    """*query* with the rows it merges kept apart, for its repeats to be judged.
+
+    Each row it returns comes several times, whatever it merges: its
+    grouping only hid the relationship its rows are joined by. A value the
+    merged rows make together is NULL.
+    """
+    if isinstance(query, exp.Subquery):
+        query.set("this", _ungrouped(query.this))
+    elif isinstance(query, (exp.Except, exp.Intersect)):
+        return _ungrouped(query.this)
+    elif isinstance(query, exp.Union):
+        query.set("distinct", False)
+        for side in ("this", "expression"):
+            query.set(side, _ungrouped(query.args[side]))
+    elif isinstance(query, exp.Select):
+        for arg in ("group", "having", "distinct", "qualify"):
+            query.set(arg, None)
+        outputs = exp.Tuple(expressions=query.expressions)
+        for node in list(outputs.find_all(exp.AggFunc, exp.Window)):
+            if node.find_ancestor(exp.Query) is None:
+                picks = isinstance(node, _PICKING) and node.this is not None
+                node.replace(node.this.copy() if picks else exp.Null())
+        query.set("expressions", outputs.expressions)
+        for relation in _relation_holders_read(query):
+            if isinstance(relation, exp.Subquery):
+                relation.set("this", _ungrouped(relation.this))
+    return query
+
+
+def _one_at_most(query: exp.Expr) -> bool:
+    """Whether a LIMIT of *query*, or in its parentheses, leaves it one row."""
+    while True:
+        limit = query.args.get("limit")
+        count = limit.args.get("expression") if limit is not None else None
+        if isinstance(limit, exp.Fetch):
+            count = limit.args.get("count")
+        if isinstance(count, exp.Literal) and count.this in ("0", "1"):
+            return True
+        if not isinstance(query, exp.Subquery):
+            return False
+        query = query.this
+
+
 def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
     """Write each relation a sort key repeats the rows of as one beside repeats.
 
     ``SELECT order_id FROM order_items ORDER BY UNNEST([1, 2])`` returns
     every row twice, as with the UNNEST in an output, and so do one in
     ``DISTINCT ON`` and in ``GROUP BY``, and one that sorts a union or a
-    query in parentheses. Without such keys the relation is read beside an
-    UNNEST of two rows (:func:`_mark_repeats`). One that generates one row
-    (:func:`_spread`) is only left out. The statement's own keys repeat its
-    answer, and are judged as written.
+    query in parentheses. Without such keys (:func:`_take_generators`) and
+    what merges rows (:func:`_ungrouped`) the relation is read beside an
+    UNNEST of two rows (:func:`_mark_repeats`). One whose keys generate no
+    row returns none. The statement's own keys repeat its answer, and are
+    judged as written.
     """
     # Innermost first: what is put around a query then holds it as rewritten.
     for query in reversed(list(tree.find_all(exp.Query))):
         if not _is_relation(query):
             continue
-        repeated = False
-        # DISTINCT, by all outputs or ON some, comes after what sorts the rows;
-        # DuckDB reads (SELECT DISTINCT ...) ORDER BY x as one SELECT.
-        sorted_ = query
-        while isinstance(sorted_, exp.Subquery):
-            sorted_ = sorted_.this
-        once = isinstance(sorted_, exp.Select) and bool(sorted_.args.get("distinct"))
-        for arg in ("order", "distinct", "group"):
-            clause = query.args.get(arg)
-            if not isinstance(clause, exp.Expr):
-                continue
-            # The ON of a DISTINCT is a tuple of its keys.
-            keys = clause.args.get("on") if arg == "distinct" else clause
-            if keys is None:
-                continue
-            kept = []
-            for key in keys.expressions:
-                generators = _own_generators(key)
-                if generators:
-                    repeated |= not (once and arg == "order") and any(
-                        _one_row_outputs(node, dialect) is None for node in generators
-                    )
-                else:
-                    kept.append(key)
-            if len(kept) == len(keys.expressions):
-                continue
-            if kept:
-                keys.set("expressions", kept)
-            else:
-                query.set(arg, None)
-        if not repeated:
+        repeated = _take_generators(query, dialect)
+        if repeated is None:
+            query.set("limit", exp.Limit(expression=exp.Literal.number(0)))
+        if not repeated or _one_at_most(query):
             continue
         beside = exp.Select(
             expressions=[
@@ -910,7 +1124,7 @@ def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
         else:
             alias = None
         relation = exp.Subquery(
-            this=held, alias=exp.TableAlias(this=exp.to_identifier(SORTED))
+            this=_ungrouped(held), alias=exp.TableAlias(this=exp.to_identifier(SORTED))
         )
         beside.set(_key(beside, "from"), exp.From(this=relation))
         _mark_repeats(beside, True)
@@ -1107,10 +1321,11 @@ def _prepared(
     repeat a name named apart (:func:`_write_repeats_apart`) and grouping
     keys by position with them (:func:`_unplace_positions`).
     """
-    tree = _spread(parsed.copy(), dialect)
+    tree = parsed.copy()
     _name_generators(tree)
     _open_parentheses(tree)
     _repeats_beside(tree, dialect)
+    _spread(tree, dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)
     _align_by_name(tree)
