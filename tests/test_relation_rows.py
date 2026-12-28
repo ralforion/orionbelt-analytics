@@ -106,6 +106,8 @@ SEVERAL = [
     "SELECT order_id FROM lines "
     "QUALIFY ROW_NUMBER() OVER (PARTITION BY line_id ORDER BY qty) = 1",
     "SELECT order_id, SUM(qty) AS q, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id",
+    "SELECT MAX(order_id) AS order_id FROM lines GROUP BY order_id, product_id",
+    "SELECT order_id, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id, UNNEST([1, 2])",
     "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id "
     "ORDER BY UNNEST([1, 2])",
     "SELECT order_id FROM (SELECT order_id, ROW_NUMBER() OVER "
@@ -117,6 +119,7 @@ ONE = [
     "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY ALL",
     "SELECT order_id FROM lines ORDER BY qty LIMIT 1",
     "SELECT MAX(order_id) AS order_id FROM lines",
+    "SELECT MAX(order_id) AS order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
     "SELECT DISTINCT order_id FROM lines",
     "SELECT DISTINCT ON (order_id) order_id, qty FROM lines",
     # DISTINCT comes after what sorts the rows.

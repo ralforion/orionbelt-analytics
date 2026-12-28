@@ -298,6 +298,14 @@ def missing(
     return _missing(relation.this, columns, name, outside, keys_of)
 
 
+def _picked_key(value: exp.Expr, keys: list[exp.Expr]) -> exp.Expr:
+    """*value*, or the grouping key it is: ``MAX(k)`` of rows grouped by k."""
+    inner = value.this if isinstance(value, (exp.Max, exp.Min, exp.AnyValue)) else None
+    if isinstance(inner, exp.Expr) and _bare(inner) in [_bare(key) for key in keys]:
+        return inner
+    return value
+
+
 def _missing(
     query: exp.Expr,
     columns: set[str],
@@ -319,7 +327,9 @@ def _missing(
     if group is None and aggregates(query):
         return Missing()
     outputs = {p.alias_or_name.lower(): p.unalias() for p in query.expressions}
-    given = [outputs[c] for c in columns if c in outputs]
+    # A key by position or by an output's name: what it stands for.
+    keys = [_output(key, query, outputs) for key in group.expressions] if group else []
+    given = [_picked_key(outputs[c], keys) for c in columns if c in outputs]
     fixed = {ref for value in given if (ref := _ref(value))}
     known, whole = _known(query, fixed, keys_of)
 
@@ -342,8 +352,6 @@ def _missing(
     if group is not None:
         if any(v for k, v in group.args.items() if k not in ("all", "expressions")):
             return None
-        # A key by position or by an output's name: what it stands for.
-        keys = [_output(key, query, outputs) for key in group.expressions]
         if group.args.get("all") and not keys:
             keys = [
                 value
