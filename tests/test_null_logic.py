@@ -263,6 +263,14 @@ MAYBE_EMPTY = (
     f"(SELECT MAX(k) FROM {EMPTY} t(k) GROUP BY k)",
     f"(SELECT MAX(k) FROM {EMPTY} t(k) HAVING FALSE)",
     "(SELECT 8 EXCEPT SELECT 8)",
+    "((SELECT 8) LIMIT 0)",
+    "(((SELECT 8) LIMIT 0))",
+    "((SELECT 8) FETCH FIRST 0 ROWS ONLY)",
+    "((SELECT 8 UNION SELECT 9) LIMIT 0)",
+    f"((SELECT MAX(k) FROM {EMPTY} t(k)) LIMIT 0)",
+    "((VALUES (8)) LIMIT 0)",
+    "(VALUES (8) LIMIT 0)",
+    "(SELECT 8 LIMIT 1 OFFSET 1)",
 )
 HAS_VALUES = (
     "(SELECT 2)",
@@ -276,6 +284,9 @@ HAS_VALUES = (
     f"((SELECT COUNT(*) FROM {EMPTY} t(k)))",
     "(VALUES (8), (9))",
     "(SELECT 8 UNION ALL SELECT 1 WHERE FALSE)",
+    "((SELECT 8) LIMIT 1)",
+    "((SELECT 8) ORDER BY 1)",
+    "(SELECT 8 ORDER BY 1 LIMIT 10)",
 )
 QUANTIFIED = [
     f"c {operator} {quantifier} {values}"
@@ -337,6 +348,15 @@ def test_postgresql_flattens_arrays(values: str, holds: bool) -> None:
         ("SELECT MAX(x) FROM t", False),
         ("SELECT x FROM t", True),
         ("SELECT 2 WHERE FALSE", True),
+        ("(SELECT 8) LIMIT 0", True),
+        ("(SELECT 8) OFFSET 1", True),
+        ("(SELECT 8) LIMIT 1 OFFSET 1", True),
+        ("(SELECT 8) FETCH FIRST 0 ROWS ONLY", True),
+        ("((SELECT 8) LIMIT 0)", True),
+        ("(SELECT MAX(x) FROM t) LIMIT 0", True),
+        ("(VALUES (8)) LIMIT 0", True),
+        ("(SELECT 8) LIMIT 1", False),
+        ("(SELECT 8) LIMIT (SELECT 0)", True),
     ],
 )
 def test_null_is_not_in_a_query_with_no_rows_only(query: str, holds: bool) -> None:
