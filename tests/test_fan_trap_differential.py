@@ -1063,6 +1063,21 @@ def test_a_code_may_match_every_missing_one_in_a_comma_join(
             "(SELECT 1 FROM marks m WHERE m.code = o.code ORDER BY COUNT(*))",
             True,
         ),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT * EXCLUDE (mark_id) REPLACE (COUNT(*) AS code) FROM marks m WHERE m.code = o.code)",
+            True,
+        ),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT 1 FROM marks m WHERE m.code = o.code LIMIT 1)",
+            False,
+        ),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT DISTINCT m.code FROM marks m WHERE m.code = o.code)",
+            False,
+        ),
         # These keep an order without a code.
         ("orders o LEFT JOIN marks m USING (code) JOIN codes c ON {}", True),
         ("orders o ANTI JOIN marks m USING (code) JOIN codes c ON {}", True),
@@ -1235,6 +1250,9 @@ def test_the_catalog_a_connection_names(
     assert manager.current_catalog() == catalog
 
 
+NUM = "c.num IS NOT DISTINCT FROM o.num"
+
+
 @pytest.fixture(scope="module")
 def numbered() -> tuple[Any, OBQCValidator]:
     """Orders referencing a nullable unique number: a REAL, and an INTEGER."""
@@ -1286,6 +1304,10 @@ def numbered() -> tuple[Any, OBQCValidator]:
             "CAST(o.num AS BIGINT) IS NOT DISTINCT FROM c.num AND c.num IS NOT NULL",
             False,
         ),
+        (f"{NUM} AND COALESCE(o.num, '2') = '2.0'", True),
+        (f"{NUM} AND o.num IS NOT DISTINCT FROM 1", False),
+        ("COALESCE(o.num, 0) IS NOT DISTINCT FROM c.num", False),
+        ("o.num + 0 IS NOT DISTINCT FROM c.num AND o.num IS NOT NULL", False),
     ],
 )
 def test_a_number_is_compared_as_the_type_it_has(
