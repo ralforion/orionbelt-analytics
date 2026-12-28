@@ -42,9 +42,6 @@ _STRICT_TESTS = (
     exp.ILike,
     exp.SimilarTo,
 )
-#: A comparison with each of several values, of which there may be none.
-_QUANTIFIED = (exp.All, exp.Any)
-
 #: Values that are NULL where their first operand is, in every dialect. Not
 #: CONCAT, nor ``||``: some databases read a NULL in it as an empty text.
 _STRICT_VALUES = (
@@ -245,10 +242,11 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         return frozenset({value})
     if isinstance(node, exp.Literal):
         return frozenset({_OTHER})
-    if isinstance(node, (exp.CurrentDate, exp.CurrentTimestamp)):
+    if isinstance(node, (exp.CurrentDate, exp.CurrentDatetime, exp.CurrentTimestamp)):
         # In the time zone given, if any: NULL in one that is NULL.
-        given = any(value for value in node.args.values())
-        return _ANY if given else frozenset({_OTHER})
+        given = [value for value in node.args.values() if value]
+        named = all(isinstance(value, exp.Literal) for value in given)
+        return frozenset({_OTHER}) if named else _ANY
     if isinstance(node, exp.Exists):
         return _found(node.this, read)
     if isinstance(node, (exp.And, exp.Or)):
@@ -262,10 +260,18 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         if isinstance(node.expression, exp.Boolean):
             return _equal(_truth(read(node.this)), read(node.expression), True)
         return _ANY
-    if isinstance(node, exp.Binary) and any(
-        isinstance(end, _QUANTIFIED) for end in (node.this, node.expression)
+    if isinstance(node, exp.Binary) and (
+        quantifier := _quantifier(node.this) or _quantifier(node.expression)
     ):
-        return _ANY  # NULL > ALL (SELECT ...) is true where that returns no row
+        others = [end for end in (node.this, node.expression) if not _quantifier(end)]
+        if (
+            isinstance(node, (exp.NullSafeEQ, exp.NullSafeNEQ))
+            or row.dialect == "clickhouse"  # Reads = ANY as IN, see there.
+            or not any(read(end) == _NOTHING for end in others)
+        ):
+            return _ANY
+        # With each value NULL compares as NULL. Of none, ALL is true, ANY false.
+        return frozenset({_NULL, _TRUE if quantifier == "ALL" else _FALSE})
     if isinstance(node, (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)):
         if row.dialect == "postgres" and exp.Null in (
             type(node.this),
@@ -382,6 +388,21 @@ def _paired(left: exp.Expr, right: exp.Expr, row: _Row) -> _Values:
     return _equal(_values(left, row), _values(right, row), False)
 
 
+def _quantifier(node: exp.Expr | None) -> str | None:
+    """``ALL`` or ``ANY``, where *node* is ``ALL (...)``, ``ANY (...)`` or ``SOME``.
+
+    sqlglot reads ``ALL`` and ``SOME`` of anything but a bare SELECT as a
+    function it does not know, and ClickHouse's ``ANY`` as the aggregate.
+    """
+    if isinstance(node, exp.All):
+        return "ALL"
+    if isinstance(node, (exp.Any, exp.AnyValue)):
+        return "ANY"
+    if isinstance(node, exp.Anonymous):
+        return {"ALL": "ALL", "ANY": "ANY", "SOME": "ANY"}.get(node.name.upper())
+    return None
+
+
 def _states_only(node: exp.Expr, *others: str) -> bool:
     """Whether *node* is given nothing but its operand and *others*.
 
@@ -443,16 +464,30 @@ def _holds_literal(node: exp.Cast, row: _Row) -> bool:
     if row.dialect in _FAILING_CASTS and not tried:
         return kind in exp.DataType.NUMERIC_TYPES | exp.DataType.TEMPORAL_TYPES
     # Else only what every database reads: Python takes 20260131 and
-    # 2026-W05-6 for dates too, and one far off may be out of range.
+    # 2026-W05-6 for dates too.
     pattern = _WRITTEN.get(kind)
     text = node.this.this
     if pattern is None or not node.this.is_string or not pattern.fullmatch(text):
         return False
     try:
-        return 1970 <= datetime.fromisoformat(text).year <= 2100
+        year = datetime.fromisoformat(text).year
     except ValueError:
         return False
+    first, last = _YEARS.get(row.dialect, (1970, 2100))
+    if kind == exp.DataType.Type.TIMESTAMPTZ:
+        # In another time zone it may be in the year before or after.
+        first, last = first + 1, last - 1
+    return first <= year <= last
 
+
+#: The years a date may be in, where they are more than those any database has.
+_YEARS = {
+    "bigquery": (1, 9999),
+    "databricks": (1, 9999),
+    "duckdb": (1, 9999),
+    "mysql": (1000, 9999),
+    "snowflake": (1, 9999),
+}
 
 #: How every database reads a date and a time of day written out.
 _WRITTEN = {
@@ -462,6 +497,7 @@ _WRITTEN = {
             exp.DataType.Type.DATETIME,
             exp.DataType.Type.TIMESTAMP,
             exp.DataType.Type.TIMESTAMPNTZ,
+            exp.DataType.Type.TIMESTAMPTZ,
         ),
         re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", re.ASCII),
     ),
