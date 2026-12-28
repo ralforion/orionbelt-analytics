@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from src.database_manager import ColumnInfo, TableInfo
+from src.derived_inlining import _at_step
 from src.obqc_validator import OBQCValidator
 from src.ontology_generator import OntologyGenerator
 
@@ -1715,3 +1716,194 @@ def test_an_output_that_is_read_tells_generated_rows_apart(
     ):
         assert not _doubled(connection, sql), sql
         assert validator.validate(sql, "duckdb").is_valid, sql
+
+
+UNITS = "SELECT order_id, UNNEST([1, 2]) AS n FROM main.lines GROUP BY order_id"
+
+
+@pytest.mark.parametrize(
+    ("condition", "doubled"),
+    [
+        # Reading an output leaves the rows it does not fix.
+        ("i.n <= 2", True),
+        ("i.n > 0", True),
+        ("i.n IN (1, 2)", True),
+        ("i.n IS NOT NULL", True),
+        ("i.n = i.n", True),
+        ("o.total > 0", True),
+        ("i.n = 1", False),
+        ("1 = i.n", False),
+        ("i.n <= 1", False),
+        ("i.n <> 2", False),
+        ("i.n IN (1)", False),
+        ("i.n BETWEEN 1 AND 1", False),
+        ("i.n + 0 = 1", False),
+        ("i.n = o.order_id", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN ({r}) i "
+        "ON i.order_id = o.order_id AND {c}",
+        "WITH i AS ({r}) SELECT 1, SUM(o.total) FROM orders o JOIN i "
+        "ON i.order_id = o.order_id WHERE {c}",
+        "WITH i AS (SELECT * FROM ({r}) z) SELECT 1, SUM(o.total) FROM orders o "
+        "JOIN i ON i.order_id = o.order_id AND {c}",
+        # Named as the table it reads.
+        "WITH lines AS ({r}) SELECT 1, SUM(o.total) FROM orders o "
+        "LEFT JOIN lines i ON i.order_id = o.order_id AND {c}",
+    ],
+)
+def test_only_a_condition_that_fixes_a_generated_output_leaves_one_row(
+    typed: tuple[Any, OBQCValidator], query: str, condition: str, doubled: bool
+) -> None:
+    connection, validator = typed
+    sql = query.format(r=UNITS, c=condition)
+    assert _doubled(connection, sql) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "right"),
+    [
+        # An output of the name of another relation's column.
+        (
+            f"SELECT SUM(o.total) FROM orders o JOIN ({UNITS.replace(' n ', ' total ')})"
+            " i ON i.order_id = o.order_id AND o.total > 0",
+            False,
+        ),
+        # One joined through the relation fixes nothing.
+        (
+            f"SELECT SUM(o.total) FROM orders o JOIN ({UNITS}) i "
+            "ON i.order_id = o.order_id "
+            "JOIN (SELECT 1 AS v UNION ALL SELECT 2) z ON z.v = i.n",
+            False,
+        ),
+        # Each measure has its own condition.
+        (
+            "SELECT SUM(o.total) FILTER (WHERE i.n = 1) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id",
+            True,
+        ),
+        (
+            "SELECT SUM(CASE WHEN i.n = 1 THEN o.total END) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id",
+            True,
+        ),
+        (
+            "SELECT SUM(CASE WHEN i.n <= 2 THEN o.total END) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id",
+            False,
+        ),
+        (
+            "SELECT SUM(CASE WHEN i.n = 1 THEN o.total ELSE 1 END) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id",
+            False,
+        ),
+        # And so has each reading.
+        (
+            f"WITH i AS ({UNITS}) SELECT (SELECT SUM(o.total) FROM orders o "
+            "JOIN i ON i.order_id = o.order_id AND i.n = 1), "
+            "(SELECT SUM(o.total) FROM orders o JOIN i ON i.order_id = o.order_id)",
+            False,
+        ),
+        # The name of a CTE is the table's in itself and in those before it.
+        (
+            "WITH lines AS (SELECT order_id, UNNEST([1, 2]) AS n FROM lines "
+            "GROUP BY order_id) SELECT SUM(o.total) FROM orders o "
+            "JOIN lines i ON i.order_id = o.order_id AND i.n = 1",
+            True,
+        ),
+        (
+            "WITH y AS (SELECT order_id, UNNEST([1, 2]) AS n FROM lines "
+            "GROUP BY order_id), lines AS (SELECT * FROM y) "
+            "SELECT SUM(o.total) FROM orders o "
+            "JOIN lines i ON i.order_id = o.order_id AND i.n <= 2",
+            False,
+        ),
+        (
+            "SELECT i.n + 0, SUM(o.total) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id GROUP BY 1",
+            True,
+        ),
+        (
+            "SELECT i.n * 0, SUM(o.total) FROM orders o "
+            f"JOIN ({UNITS}) i ON i.order_id = o.order_id GROUP BY 1",
+            False,
+        ),
+    ],
+)
+def test_each_reading_of_generated_rows_is_judged(
+    typed: tuple[Any, OBQCValidator], sql: str, right: bool
+) -> None:
+    connection, validator = typed
+    totals = connection.execute(sql).fetchall()
+    assert all(row[-1] == 60 for row in totals) is right, totals
+    assert validator.validate(sql, "duckdb").is_valid is right, sql
+
+
+ITEMS = "SELECT order_id FROM main.lines GROUP BY order_id, item_id, UNNEST([1, 2])"
+
+
+@pytest.mark.parametrize(
+    ("relation", "doubled"),
+    [
+        # One row of each item is several of an order.
+        (f"{ITEMS} {FIRST.replace('BY order_id ORDER', 'BY item_id ORDER')}", True),
+        (f"{ITEMS} HAVING UNNEST([1, 2]) = 1", True),
+        (f"{ITEMS} {FIRST}", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) HAVING UNNEST([1, 2]) = 1", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]) HAVING 1 OR FALSE", True),
+        # Values that differ only as written, or are the same only so.
+        (f"{LINES} GROUP BY order_id, UNNEST([1, 2]::BOOLEAN[])", False),
+        (f"{LINES} GROUP BY order_id, UNNEST([0, 2]::BOOLEAN[])", True),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST([16777216::FLOAT, 16777217::FLOAT])",
+            False,
+        ),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST([TRY_CAST(128 AS TINYINT), 128])",
+            True,
+        ),
+        (
+            f"{LINES} GROUP BY order_id, UNNEST(["
+            "99999999999999999999999999999.0 + 1, "
+            "99999999999999999999999999999.0 + 2])",
+            True,
+        ),
+    ],
+)
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_one_row_is_left_per_joined_row_and_not_per_key(
+    typed: tuple[Any, OBQCValidator], relation: str, doubled: bool, wrapped: bool
+) -> None:
+    connection, validator = typed
+    if wrapped:
+        relation = f"SELECT * FROM ({relation}) z"
+    sql = (
+        f"SELECT 1, SUM(o.total) FROM orders o LEFT JOIN ({relation}) i "
+        "ON i.order_id = o.order_id"
+    )
+    assert _doubled(connection, sql) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize("rows", [30, 365, 1000])
+def test_a_long_range_is_not_followed_row_by_row(
+    typed: tuple[Any, OBQCValidator], rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = 0
+
+    def counted(*args: Any) -> Any:
+        nonlocal steps
+        steps += 1
+        return _at_step(*args)
+
+    monkeypatch.setattr("src.derived_inlining._at_step", counted)
+    sql = (
+        f"SELECT SUM(o.total) FROM orders o JOIN ({LINES} "
+        f"GROUP BY order_id, UNNEST(range({rows}))) i ON i.order_id = o.order_id"
+    )
+    assert not typed[1].validate(sql, "duckdb").is_valid
+    assert steps <= 500

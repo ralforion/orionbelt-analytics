@@ -165,6 +165,10 @@ def unplaced(key: exp.Expr) -> bool:
     return isinstance(key, exp.Anonymous) and key.name.lower() == UNPLACED
 
 
+#: On a row generator, that each reader of its relation is known to be left
+#: one of the rows it makes.
+ONE_READ = "one_read"
+
 #: Functions that turn one row into several where they are selected:
 #: DuckDB's UNNEST, ClickHouse's arrayJoin and Spark's explode (sqlglot's
 #: Explode and its kin), PostgreSQL's generate_series, Spark's inline.

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from sqlglot import exp
 
 from .constant_values import is_volatile, row_limit
-from .group_grain import ROW_GENERATORS
+from .group_grain import ONE_READ, ROW_GENERATORS
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
 Ref = tuple[str, str]
@@ -302,9 +302,12 @@ def _picked_key(value: exp.Expr, keys: list[exp.Expr]) -> exp.Expr:
 
 
 def _generates(node: exp.Expr) -> bool:
-    """Whether *node* holds a row generator, not in a query inside."""
+    """Whether *node* holds a row generator that may leave several rows.
+
+    Not one in a query inside.
+    """
     return any(
-        isinstance(part, ROW_GENERATORS)
+        isinstance(part, ROW_GENERATORS) and not part.meta.get(ONE_READ)
         for part in node.walk(prune=lambda n: isinstance(n, exp.Query))
     )
 
@@ -375,6 +378,8 @@ def _missing_before(
             key = _bare(key)
             refs = _refs(key)
             if key in given:
+                continue
+            if any(part.meta.get(ONE_READ) for part in key.walk()):
                 continue
             if _generates(key) or is_volatile(key):
                 # Several rows, or another value in each.
