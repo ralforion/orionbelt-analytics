@@ -42,6 +42,9 @@ _STRICT_TESTS = (
     exp.ILike,
     exp.SimilarTo,
 )
+#: A comparison with each of several values, of which there may be none.
+_QUANTIFIED = (exp.All, exp.Any)
+
 #: Values that are NULL where their first operand is, in every dialect. Not
 #: CONCAT, nor ``||``: some databases read a NULL in it as an empty text.
 _STRICT_VALUES = (
@@ -180,8 +183,12 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         return frozenset({_TRUE if node.this else _FALSE})
     if node is not None and (value := stated(node)):
         return frozenset({value})
-    if isinstance(node, (exp.Literal, exp.CurrentDate, exp.CurrentTimestamp)):
+    if isinstance(node, exp.Literal):
         return frozenset({_OTHER})
+    if isinstance(node, (exp.CurrentDate, exp.CurrentTimestamp)):
+        # In the time zone given, if any: NULL in one that is NULL.
+        given = any(value for value in node.args.values())
+        return _ANY if given else frozenset({_OTHER})
     if isinstance(node, exp.Exists):
         return _found(node.this, read)
     if isinstance(node, (exp.And, exp.Or)):
@@ -195,6 +202,10 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         if isinstance(node.expression, exp.Boolean):
             return _equal(_truth(read(node.this)), read(node.expression), True)
         return _ANY
+    if isinstance(node, exp.Binary) and any(
+        isinstance(end, _QUANTIFIED) for end in (node.this, node.expression)
+    ):
+        return _ANY  # NULL > ALL (SELECT ...) is true where that returns no row
     if isinstance(node, (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)):
         if row.dialect == "postgres" and exp.Null in (
             type(node.this),
@@ -264,11 +275,20 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         held = (
             not any(_NULL in end for end in ends)
             and not isinstance(node, exp.Div)
+            and _states_only(node, "expression")
             and row.dialect in _FAILING_CASTS | _WRAPPING_CASTS
             and row.typed(node)
         )
         return _ANY - _NOTHING if held else _ANY
     return _ANY
+
+
+def _states_only(node: exp.Expr, *others: str) -> bool:
+    """Whether *node* is given nothing but its operand and *others*.
+
+    What else it takes may be NULL, and make it NULL: ``CURRENT_DATE(zone)``.
+    """
+    return all(arg in ("this", *others) for arg, value in node.args.items() if value)
 
 
 def _keeps_value(node: exp.Expr, row: _Row) -> bool:
@@ -277,11 +297,22 @@ def _keeps_value(node: exp.Expr, row: _Row) -> bool:
     A cast of a type that holds the value: some databases return NULL for one
     that fails, or for a JSON null. A text in another case.
     """
-    if isinstance(node, (exp.Lower, exp.Upper, exp.Trim, exp.Length)):
-        return row.typed(node)
+    if isinstance(node, exp.Trim):
+        # TRIM(x, y) is NULL where y is.
+        trimmed = node.args.get("expression")
+        known = trimmed is None or stated(trimmed) is not None
+        return (
+            known and _states_only(node, "expression", "position") and row.typed(node)
+        )
+    if isinstance(node, (exp.Lower, exp.Upper, exp.Length)):
+        return _states_only(node) and row.typed(node)
     if isinstance(node, (exp.Neg, exp.Abs)):
-        return row.typed(node) and row.dialect in _FAILING_CASTS | _WRAPPING_CASTS
-    if not isinstance(node, exp.Cast):
+        return (
+            _states_only(node)
+            and row.typed(node)
+            and row.dialect in _FAILING_CASTS | _WRAPPING_CASTS
+        )
+    if not isinstance(node, exp.Cast) or not _states_only(node, "to", "safe"):
         return False
     if isinstance(node.this, exp.Literal):
         return _holds_literal(node, row)
@@ -289,7 +320,9 @@ def _keeps_value(node: exp.Expr, row: _Row) -> bool:
         return False
     to = node.to
     if to.this in (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR):
-        return row.kind in ("exact", "text", "uuid", "date")
+        # One too long for a VARCHAR(2) may fail, and TRY_CAST make it NULL.
+        fits = not (to.expressions and isinstance(node, exp.TryCast))
+        return fits and row.kind in ("exact", "text", "uuid", "date")
     if row.kind != "exact":
         return False
     if isinstance(node, exp.TryCast):
@@ -304,18 +337,36 @@ def _keeps_value(node: exp.Expr, row: _Row) -> bool:
 
 def _holds_literal(node: exp.Cast, row: _Row) -> bool:
     """Whether a cast of a literal, as ``DATE '2026-01-31'`` is one, has a value."""
+    kind = node.to.this
+    tried = isinstance(node, exp.TryCast)
+    if kind in exp.DataType.TEXT_TYPES:
+        return not (node.to.expressions and tried)
+    if row.dialect in _FAILING_CASTS and not tried:
+        return kind in exp.DataType.NUMERIC_TYPES | exp.DataType.TEMPORAL_TYPES
+    # Else only what every database reads: Python takes 20260131 and
+    # 2026-W05-6 for dates too, and one far off may be out of range.
+    pattern = _WRITTEN.get(kind)
     text = node.this.this
-    if node.to.this in exp.DataType.TEXT_TYPES:
-        return True
-    if row.dialect in _FAILING_CASTS and not isinstance(node, exp.TryCast):
-        return True
-    if node.to.this not in exp.DataType.TEMPORAL_TYPES:
+    if pattern is None or not node.this.is_string or not pattern.fullmatch(text):
         return False
     try:
-        datetime.fromisoformat(text)
+        return 1970 <= datetime.fromisoformat(text).year <= 2100
     except ValueError:
         return False
-    return True
+
+
+#: How every database reads a date and a time of day written out.
+_WRITTEN = {
+    exp.DataType.Type.DATE: re.compile(r"\d{4}-\d\d-\d\d", re.ASCII),
+    **dict.fromkeys(
+        (
+            exp.DataType.Type.DATETIME,
+            exp.DataType.Type.TIMESTAMP,
+            exp.DataType.Type.TIMESTAMPNTZ,
+        ),
+        re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", re.ASCII),
+    ),
+}
 
 
 #: What a SELECT may state for its WHERE to decide whether it returns a row.

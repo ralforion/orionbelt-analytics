@@ -1258,11 +1258,14 @@ def numbered() -> tuple[Any, OBQCValidator]:
     """Orders referencing a nullable unique number: a REAL, and an INTEGER."""
     connection = duckdb.connect()
     connection.execute("""
-        CREATE TABLE refs (id INTEGER PRIMARY KEY, near REAL UNIQUE, num INT UNIQUE);
-        INSERT INTO refs VALUES (1, 5, 1), (2, NULL, NULL), (3, NULL, NULL);
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, near REAL UNIQUE, num INT UNIQUE,
+                           day DATE UNIQUE);
+        INSERT INTO refs VALUES (1, 5, 1, '2026-01-01'), (2, NULL, NULL, NULL),
+                                (3, NULL, NULL, NULL);
         CREATE TABLE orders (order_id INTEGER PRIMARY KEY, near REAL, num INT,
-                             total INT);
-        INSERT INTO orders VALUES (1, 16777216, 1, 30), (2, NULL, NULL, 30)
+                             total INT, day DATE);
+        INSERT INTO orders VALUES (1, 16777216, 1, 30, '2026-01-01'),
+                                  (2, NULL, NULL, 30, NULL)
         """)
 
     def of(column: str) -> dict[str, str]:
@@ -1272,17 +1275,17 @@ def numbered() -> tuple[Any, OBQCValidator]:
             "referenced_column": column,
         }
 
-    types = {"near": "REAL"}
+    types = {"near": "REAL", "day": "DATE"}
     generator = OntologyGenerator(base_uri="http://example.com/ontology/")
     generator.generate_from_schema(
         [
-            _table("refs", ["id", "near", "num"], "id", types, []),
+            _table("refs", ["id", "near", "num", "day"], "id", types, []),
             _table(
                 "orders",
-                ["order_id", "near", "num", "total"],
+                ["order_id", "near", "num", "total", "day"],
                 "order_id",
                 types,
-                [of("near"), of("num")],
+                [of("near"), of("num"), of("day")],
             ),
         ]
     )
@@ -1305,6 +1308,23 @@ def numbered() -> tuple[Any, OBQCValidator]:
             False,
         ),
         (f"{NUM} AND COALESCE(o.num, '2') = '2.0'", True),
+        (
+            "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('20260131' AS DATE))",
+            True,
+        ),
+        (
+            "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('2026-W05-6' AS DATE))",
+            True,
+        ),
+        (
+            "c.day IS NOT DISTINCT FROM COALESCE(o.day, TRY_CAST('2026-01-31' AS DATE))",
+            False,
+        ),
+        (
+            "COALESCE(c.day, '2026-01-01') = '2026-1-1' AND c.day IS NOT DISTINCT FROM "
+            "o.day",
+            True,
+        ),
         (f"{NUM} AND o.num IS NOT DISTINCT FROM 1", False),
         ("COALESCE(o.num, 0) IS NOT DISTINCT FROM c.num", False),
         ("o.num + 0 IS NOT DISTINCT FROM c.num AND o.num IS NOT NULL", False),
@@ -1315,5 +1335,32 @@ def test_a_number_is_compared_as_the_type_it_has(
 ) -> None:
     connection, validator = numbered
     sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN refs c ON {condition}"
+    assert bool(_doubled(connection, sql)) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("condition", "doubled"),
+    [
+        (
+            "c.code IS NOT DISTINCT FROM TRIM(o.code, NULLIF(o.code, 'a')) AND o.code IS NOT NULL",
+            True,
+        ),
+        (
+            "c.code IS NOT DISTINCT FROM RTRIM(o.code, NULLIF(o.code, 'a')) AND o.code IS NOT NULL",
+            True,
+        ),
+        ("c.code IS NOT DISTINCT FROM TRIM(o.code, ' ') AND o.code <> ''", False),
+        (
+            f"{NULL_SAFE} AND o.code > ALL (SELECT m.code FROM marks m WHERE FALSE)",
+            True,
+        ),
+    ],
+)
+def test_a_value_made_null_meets_every_missing_code(
+    typed: tuple[Any, OBQCValidator], condition: str, doubled: bool
+) -> None:
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN codes c ON {condition}"
     assert bool(_doubled(connection, sql)) is doubled, sql
     assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
