@@ -351,11 +351,17 @@ def _leaves_row(limit: object) -> bool:
 
 
 def _stating(query: exp.Expr) -> set[str]:
-    """What *query* states, but for what leaves a row if there is one."""
+    """What *query* states, but for what leaves a row if there is one.
+
+    ORDER BY and DISTINCT ON do, if they call no function: UNNEST([]) there
+    returns none.
+    """
     given = {arg for arg, value in query.args.items() if value}
     if _leaves_row(query.args.get("limit")):
         given.discard("limit")
-    return given - {"order"}
+    return given - {
+        arg for arg in ("distinct", "order") if _is_plain(query.args.get(arg))
+    }
 
 
 def _opened(node: exp.Expr) -> exp.Expr:
@@ -366,7 +372,7 @@ def _opened(node: exp.Expr) -> exp.Expr:
     """
     while (
         (isinstance(node, (exp.Paren, exp.Subquery)) and _stating(node) == {"this"})
-        or isinstance(node, exp.Order)
+        or (isinstance(node, exp.Order) and _is_plain(node.expressions))
         or _leaves_row(node)
     ):
         node = node.this
@@ -380,7 +386,7 @@ def _has_rows(query: exp.Expr, row: _Row) -> bool:
     if isinstance(query, exp.Values):
         return given == {"expressions"}
     if isinstance(query, exp.Union):
-        return given <= {"this", "expression", "distinct"} and (
+        return given <= {"this", "expression"} and (
             _has_rows(query.this, row) or _has_rows(query.expression, row)
         )
     if not isinstance(query, exp.Select):
@@ -396,7 +402,7 @@ def _has_rows(query: exp.Expr, row: _Row) -> bool:
         for value, found in zip(values, aggregated, strict=True)
     ):
         return False
-    return given <= {"expressions", "distinct"} | (_ROWS if any(aggregated) else set())
+    return given <= {"expressions"} | (_ROWS if any(aggregated) else set())
 
 
 def _states_only(node: exp.Expr, *others: str) -> bool:
