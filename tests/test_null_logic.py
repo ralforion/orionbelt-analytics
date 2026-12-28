@@ -8,7 +8,7 @@ import duckdb
 import pytest
 import sqlglot
 
-from src.null_logic import may_hold
+from src.null_logic import may_hold, stated
 
 
 @pytest.mark.parametrize(
@@ -57,3 +57,45 @@ def test_a_condition_where_two_columns_are_null(condition: str, holds: bool) -> 
     assert (rows > 0) is holds
     tree = sqlglot.parse_one(condition, read="duckdb")
     assert may_hold(tree, lambda column: column.name in ("c", "o")) is holds
+
+
+@pytest.mark.parametrize(
+    ("condition", "dialect", "holds"),
+    [
+        ("c IN ('a', 'b')", "clickhouse", False),
+        ("c IN ('a', NULL)", "clickhouse", True),
+        ("c NOT IN ('a', 'b')", "clickhouse", True),
+        ("CASE c WHEN NULL THEN 1 ELSE 0 END = 1", "clickhouse", True),
+        ("c NOT IN ('a', 'b')", "postgres", False),
+        ("c = NULL", "postgres", True),
+        ("c = NULL", "duckdb", False),
+    ],
+)
+def test_a_setting_may_let_null_match(
+    condition: str, dialect: str, holds: bool
+) -> None:
+    """ClickHouse's transform_null_in, PostgreSQL's transform_null_equals."""
+    tree = sqlglot.parse_one(condition, read=dialect)
+    assert may_hold(tree, lambda _: True, dialect) is holds
+
+
+@pytest.mark.parametrize(
+    ("value", "against", "holds"),
+    [
+        ("'a'", "'b'", False),
+        ("'a'", "'A'", True),  # under a collation that ignores case
+        ("'a'", "'a '", True),
+        ("'1'", "1.0", True),
+        ("1", "-1", False),
+        ("'2024-01-01'", "'2024-1-1'", True),
+        ("'e'", "'\u00e9'", True),
+    ],
+)
+def test_two_values_differ_only_where_that_is_certain(
+    value: str, against: str, holds: bool
+) -> None:
+    only = stated(sqlglot.parse_one(value))
+    tree = sqlglot.parse_one(f"COALESCE(c, {against}) = o")
+    assert (
+        may_hold(tree, lambda column: True if column.name == "c" else {only}) is holds
+    )

@@ -810,6 +810,8 @@ def typed() -> tuple[Any, OBQCValidator]:
         INSERT INTO lines VALUES (1.01, 1, 1), (1.02, 1, 1), (5, 2, 2);
         CREATE TABLE wide (item_id DECIMAL(38,0) PRIMARY KEY, n INT);
         INSERT INTO wide VALUES (1, 1), (5, 2);
+        CREATE TABLE marks (mark_id INTEGER PRIMARY KEY, code VARCHAR);
+        INSERT INTO marks VALUES (1, 'a'), (2, NULL);
         CREATE TABLE labels (k VARCHAR COLLATE NOCASE PRIMARY KEY, order_id INT);
         INSERT INTO labels VALUES ('a', 1), ('A', 1), ('b', 2);
         CREATE TABLE notes (note_id INTEGER PRIMARY KEY, k VARCHAR, order_id INT);
@@ -848,6 +850,7 @@ def typed() -> tuple[Any, OBQCValidator]:
             _table(
                 "wide", ["item_id", "n"], "item_id", {"item_id": "DECIMAL(38,0)"}, []
             ),
+            _table("marks", ["mark_id", "code"], "mark_id", text, []),
             _table("labels", ["k", "order_id"], "k", {"k": "VARCHAR"}, of_order),
             _table(
                 "notes",
@@ -982,6 +985,101 @@ def test_a_range_beside_a_primary_key_join_repeats_nothing(
     sql = f"SELECT 1, SUM(o.total) FROM {source} i.qty <= o.total"
     assert not _doubled(connection, sql)
     assert validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    ("condition", "doubled"),
+    [
+        ("COALESCE(c.code, o.code) = o.code", True),
+        ("c.code = o.code OR c.code IS NULL", True),
+        ("COALESCE(c.code, 'a') = o.code", True),
+        ("COALESCE(c.code, o.code) = o.code AND c.code IS NOT NULL", False),
+        # No NULL stands for 'a' here.
+        ("COALESCE(c.code, '~') = COALESCE(o.code, '~') AND o.code = 'a'", False),
+        ("COALESCE(c.code, '~') = COALESCE(o.code, '~') AND o.code IN ('a')", False),
+    ],
+)
+def test_a_code_may_match_every_missing_one(
+    typed: tuple[Any, OBQCValidator], condition: str, doubled: bool
+) -> None:
+    """An order that has a code is paired with each customer without one."""
+    connection, validator = typed
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN codes c ON {condition}"
+    assert bool(_doubled(connection, sql)) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+def test_a_code_may_match_every_missing_one_in_a_comma_join(
+    typed: tuple[Any, OBQCValidator],
+) -> None:
+    connection, validator = typed
+    sql = (
+        "SELECT 1, SUM(o.total) FROM orders o, codes c "
+        "WHERE (c.code = o.code OR c.code IS NULL)"
+    )
+    assert _doubled(connection, sql)
+    result = validator.validate(sql, "duckdb")
+    assert not result.is_valid and result.fan_trap_findings
+    assert validator.validate(sql + " AND c.code IS NOT NULL", "duckdb").is_valid
+
+
+@pytest.mark.parametrize(
+    ("query", "doubled"),
+    [
+        ("orders o JOIN marks m USING (code) JOIN codes c ON {}", False),
+        ("orders o NATURAL JOIN marks m JOIN codes c ON {}", False),
+        ("orders o SEMI JOIN marks m USING (code) JOIN codes c ON {}", False),
+        ("orders o SEMI JOIN marks m ON m.code = o.code JOIN codes c ON {}", False),
+        ("orders o JOIN codes c ON {} SEMI JOIN marks m ON m.code = c.code", False),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT 1 FROM marks m WHERE m.code = o.code)",
+            False,
+        ),
+        # These keep an order without a code.
+        ("orders o LEFT JOIN marks m USING (code) JOIN codes c ON {}", True),
+        ("orders o ANTI JOIN marks m USING (code) JOIN codes c ON {}", True),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT COUNT(*) FROM marks m WHERE m.code = o.code)",
+            True,
+        ),
+        (
+            "orders o JOIN codes c ON {} WHERE EXISTS "
+            "(SELECT 1 FROM marks o WHERE o.code = 'a')",
+            True,
+        ),
+    ],
+)
+def test_a_join_by_code_keeps_no_row_without_one(
+    typed: tuple[Any, OBQCValidator], query: str, doubled: bool
+) -> None:
+    connection, validator = typed
+    sql = "SELECT 1, SUM(o.total) FROM " + query.format(NULL_SAFE)
+    assert bool(_doubled(connection, sql)) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("beside", "passes"),
+    [
+        # Under transform_null_in, NULL is in a list that has it and not in
+        # one that has none.
+        ("c.code IN ('a', NULL)", False),
+        ("c.code NOT IN ('x', 'y')", False),
+        ("c.code IN ('a', 'b')", True),
+        ("c.code IS NOT NULL", True),
+    ],
+)
+def test_clickhouse_may_take_null_for_a_value(
+    typed: tuple[Any, OBQCValidator], beside: str, passes: bool
+) -> None:
+    _, validator = typed
+    sql = (
+        f"SELECT SUM(o.total) FROM orders o JOIN codes c ON {NULL_SAFE} WHERE {beside}"
+    )
+    assert validator.validate(sql, "clickhouse").is_valid is passes
+    assert validator.validate(sql, "duckdb").is_valid
 
 
 def test_a_sketch_keeps_a_null_safe_equality(typed: tuple[Any, OBQCValidator]) -> None:

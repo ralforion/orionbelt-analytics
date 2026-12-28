@@ -69,7 +69,7 @@ from .name_suggestions import (
     listing,
     sql_name,
 )
-from .null_logic import may_hold
+from .null_logic import may_hold, stated
 from .personal_data import enabled as personal_data_enabled
 from .relationship_validation import (
     STATUS_CONFIRMED,
@@ -414,6 +414,9 @@ _TEXT_KEYS_MERGE = frozenset({"duckdb"})
 #: them. A SEMI or ANTI join keeps a row or drops it, and ClickHouse's ANY
 #: pairs it with one match at most; ClickHouse's ALL is the ordinary join.
 _PAIRING_KINDS = frozenset({"", "INNER", "OUTER", "CROSS", "STRAIGHT_JOIN", "ALL"})
+
+#: Join kinds that keep no row their condition refuses, where no side is kept.
+_MATCHING_KINDS = _PAIRING_KINDS - {"OUTER"} | {"SEMI", "ANY", "ASOF"}
 
 #: Join methods, as sqlglot records them, that pair a row with one row at
 #: most: ASOF with the nearest match, POSITIONAL with the row in the same
@@ -817,6 +820,17 @@ _Comparisons = frozenset[frozenset[tuple[str, str]]]
 # Beside a pair whose join also matches two NULLs, the pair once more with
 # this: a unique column may hold several. See OBQCValidator._nulls_met().
 _NULLS_MATCH = ("", "")
+
+
+def _null_target(table: str) -> tuple[str, str]:
+    """As :data:`_NULLS_MATCH`, where only *table*'s column, the key, is NULL."""
+    return "", table.lower()
+
+
+def _referenced(rel: "RelationshipInfo") -> str:
+    """The table on the "one" side of *rel*, whose key it uses."""
+    return rel.from_table if rel.relationship_type == "one_to_many" else rel.to_table
+
 
 # Whether the query being judged changes what * returns for itself -- a
 # ClickHouse SETTINGS asterisk_include_materialized_columns = 1 -- so that no
@@ -2841,12 +2855,14 @@ class OBQCValidator:
         dialect: str,
         folds: Folds,
     ) -> _Comparisons:
-        """The key columns by which a join pairs rows holding NULL in both.
+        """The key columns by which a join pairs a row with NULL keys.
 
         Per relationship between the joined table and one before it whose two
-        columns the join's condition, or WHERE, reads: those of its columns
-        that may both be NULL in a row the SELECT keeps, whatever compares
-        them (:func:`src.null_logic.may_hold`).
+        columns the join's condition, or WHERE, reads: those of which the
+        referenced one may be NULL in a row the SELECT keeps, whatever
+        compares them (:func:`src.null_logic.may_hold`) -- where the other is
+        NULL too, and where it is not: ``ON COALESCE(c.code, o.code) =
+        o.code`` pairs an order's code with every customer without one.
 
         Args:
             select: The SELECT owning the join.
@@ -2857,7 +2873,8 @@ class OBQCValidator:
             folds: What its USING and NATURAL joins compare.
 
         Returns:
-            Each as its pair of (table, column) with :data:`_NULLS_MATCH`.
+            Each as its pair of (table, column) with :data:`_NULLS_MATCH`,
+            or for the latter with :func:`_null_target` of the referenced.
         """
         joins = select.args["joins"]
         join = joins[position]
@@ -2867,21 +2884,49 @@ class OBQCValidator:
         within = self._names_through(select, position) - {alias}
         visible = self._visible_references(select, None, cte_refs, dialect)
         where = select.args.get("where")
-        # Every row kept passed the join's own condition and WHERE, and that
-        # of each other inner join where no join keeps rows it did not match.
-        widened = any((j.side or "").upper() in ("RIGHT", "FULL") for j in joins)
+
+        def passed(at: int) -> bool:
+            """Whether each pair of rows this join makes and the SELECT keeps
+            passed the condition of the join at *at*.
+
+            Its own; an inner, SEMI, ANY or ASOF join's, which keep no other
+            rows. Not one before a RIGHT or FULL join before this one, which
+            adds rows that never met it.
+            """
+            if at == position:
+                return True
+            other = joins[at]
+            side, kind = (other.side or "").upper(), (other.kind or "").upper()
+            return (
+                (
+                    side in ("", "INNER", "ANY", "ALL")
+                    or (side == "LEFT" and kind == "SEMI")
+                )
+                and kind in _MATCHING_KINDS
+                and (other.args.get("method") or "").upper() != "POSITIONAL"
+                and not any(
+                    (j.side or "").upper() in ("RIGHT", "FULL")
+                    for j in joins[at + 1 : position]
+                )
+            )
+
         conditions: list[tuple[exp.Expr, int | None]] = [
             (j.args["on"], at)
             for at, j in enumerate(joins)
-            if j.args.get("on") is not None
-            and (
-                j is join
-                or (
-                    not (widened or j.side or j.args.get("method"))
-                    and (j.kind or "").upper() in ("", "INNER")
-                )
-            )
+            if j.args.get("on") is not None and passed(at)
         ]
+        # USING and NATURAL keep no row without the columns they compare: the
+        # joined relation's, and that of the one relation it is compared with.
+        never = {
+            (name, column)
+            for at, compared in folds.compared.items()
+            if passed(at)
+            for column, readers in compared.items()
+            for name in (
+                joins[at].this.alias_or_name.lower(),
+                *(readers if len(readers) == 1 else ()),
+            )
+        }
         if where is not None:
             conditions.append((where.this, None))
         owners = {
@@ -2898,10 +2943,56 @@ class OBQCValidator:
             name = column.name.lower()
             return (column.table or owners[at](name) or "").lower(), name
 
-        def holds(
-            condition: exp.Expr, at: int | None, null: set[tuple[str, str]]
-        ) -> bool:
-            return may_hold(condition, lambda column: ref(column, at) in null)
+        def outer(column: exp.Column) -> bool:
+            """Whether *column* is read from *select*: a subquery's only by the
+            name of a relation of *select* that it has none of."""
+            scope = column.find_ancestor(exp.Select)
+            while scope is not None and scope is not select:
+                if not column.table or column.table.lower() in self._names_through(
+                    scope, len(scope.args.get("joins") or ())
+                ):
+                    return False
+                scope = scope.find_ancestor(exp.Select)
+            return scope is select
+
+        # The values a condition leaves a column: o.code = 'a', or IN a list.
+        pinned: dict[tuple[str, str], set[str]] = {}
+        for condition, at in conditions:
+            for test in conjuncts(condition):
+                if isinstance(test, exp.EQ):
+                    sides = (test.this.unnest(), test.expression.unnest())
+                    options = [(a, [b]) for a, b in (sides, sides[::-1])]
+                elif isinstance(test, exp.In):
+                    options = [(test.this.unnest(), test.expressions)]
+                else:
+                    continue
+                for column, items in options:
+                    values = {value for item in items if (value := stated(item))}
+                    # Each item has to be a literal.
+                    if (
+                        isinstance(column, exp.Column)
+                        and values
+                        and all(stated(item) for item in items)
+                    ):
+                        pinned.setdefault(ref(column, at), values)
+
+        def kept(null: dict[tuple[str, str], bool]) -> bool:
+            """Whether a row may be kept in which *null* columns are NULL, or
+            where false, are not."""
+
+            def value(column: exp.Column, at: int | None) -> Any:
+                if not outer(column):
+                    return None
+                held = ref(column, at)
+                is_null = null.get(held)
+                return pinned.get(held, False) if is_null is False else is_null
+
+            def met(condition: exp.Expr, at: int | None) -> bool:
+                return may_hold(condition, lambda c: value(c, at), dialect)
+
+            return not any(null.get(column) for column in never) and all(
+                met(condition, at) for condition, at in conditions
+            )
 
         # What the join itself compares, not another join.
         read = {
@@ -2931,10 +3022,12 @@ class OBQCValidator:
                     its = (other, ends[(table or "").lower()])
                     if not {own, its} <= read or own[1] == its[1] in equal:
                         continue
-                    if all(
-                        holds(condition, at, {own, its}) for condition, at in conditions
-                    ):
+                    if kept({own: True, its: True}):
                         met.add(frozenset({*ends.items(), _NULLS_MATCH}))
+                    one = _referenced(rel).lower()
+                    target, source = (own, its) if one == joined.lower() else (its, own)
+                    if kept({target: True, source: False}):
+                        met.add(frozenset({*ends.items(), _null_target(one)}))
         return frozenset(met)
 
     def _tie_in_where(
@@ -3048,7 +3141,9 @@ class OBQCValidator:
         """The names of *select*'s relations up to the join at *position*, its own too."""
         from_ = select.args.get("from_") or select.args.get("from")
         relations = [from_.this] if from_ is not None else []
-        relations += [join.this for join in select.args["joins"][: position + 1]]
+        relations += [
+            join.this for join in (select.args.get("joins") or [])[: position + 1]
+        ]
         return {(relation.alias_or_name or "").lower() for relation in relations}
 
     def _where_ties(
@@ -6197,9 +6292,9 @@ class OBQCValidator:
     ) -> bool:
         """Whether a row may match several rows of the table *rel* references.
 
-        Where the data showed its key to repeat, or the join takes two NULLs
-        as equal and both columns may hold them: a ``UNIQUE`` column may hold
-        several, which ``c.code IS NOT DISTINCT FROM o.code`` all matches.
+        Where the data showed its key to repeat, or the join pairs a row with
+        NULL keys (:meth:`_nulls_met`) and its columns may hold NULL: a
+        ``UNIQUE`` one may hold several.
         """
         if rel.target_not_unique:
             return True
@@ -6220,19 +6315,25 @@ class OBQCValidator:
                 )
             )
 
-        return any(
-            frozenset(
+        one = _referenced(rel)
+        for child, parent in rel.pairs:
+            pair = frozenset(
                 {
                     (rel.from_table.lower(), child.lower()),
                     (rel.to_table.lower(), parent.lower()),
-                    _NULLS_MATCH,
                 }
             )
-            in on_comparisons
-            and nullable(rel.from_table, child)
-            and nullable(rel.to_table, parent)
-            for child, parent in rel.pairs
-        )
+            here, there = (child, rel.from_table), (parent, rel.to_table)
+            source, target = (there, here) if one == rel.from_table else (here, there)
+            if not nullable(target[1], target[0]):
+                continue
+            if pair | {_null_target(one)} in on_comparisons:
+                return True
+            if pair | {_NULLS_MATCH} in on_comparisons and nullable(
+                source[1], source[0]
+            ):
+                return True
+        return False
 
     def _fan_out_relationship(
         self,
@@ -6487,7 +6588,7 @@ class OBQCValidator:
             and {
                 pair
                 for pair in join_info.get("on_comparisons", frozenset())
-                if _NULLS_MATCH not in pair
+                if len(pair) <= 2
             }
             == key
         )
