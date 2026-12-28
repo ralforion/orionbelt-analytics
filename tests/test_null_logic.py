@@ -202,3 +202,53 @@ def test_a_text_beside_another_type_is_read_as_that(kind: str) -> None:
 def test_a_constant_is_not_null(value: str, dialect: str, holds: bool) -> None:
     tree = sqlglot.parse_one(f"c IS NOT DISTINCT FROM {value}", read=dialect or None)
     assert may_hold(tree, lambda x: x.name == "c", dialect, "exact") is holds
+
+
+@pytest.mark.parametrize(
+    ("value", "dialect", "holds"),
+    [
+        ("TRIM(o)", "duckdb", False),
+        ("RTRIM(o, ' ')", "duckdb", False),
+        ("TRIM(o, p)", "duckdb", True),
+        ("RTRIM(o, p)", "duckdb", True),
+        ("LTRIM(o, p)", "duckdb", True),
+        ("TRIM(BOTH p FROM o)", "mysql", True),
+        ("CURRENT_DATE", "bigquery", False),
+        ("CURRENT_DATE(p)", "bigquery", True),
+        ("CURRENT_TIMESTAMP", "duckdb", False),
+        ("SAFE_CAST(o AS STRING)", "bigquery", False),
+        ("CAST(o AS STRING FORMAT 'x')", "bigquery", True),
+        ("TRY_CAST(o AS VARCHAR(2))", "snowflake", True),
+        ("TRY_CAST('2026-01-31' AS DATE)", "duckdb", False),
+        ("TRY_CAST('2026-01-31 10:00:00' AS TIMESTAMP)", "duckdb", False),
+        ("TRY_CAST('20260131' AS DATE)", "duckdb", True),
+        ("TRY_CAST('2026-W05-6' AS DATE)", "duckdb", True),
+        ("TRY_CAST('2026-02-30' AS DATE)", "duckdb", True),
+        ("TRY_CAST('1500-01-01 00:00:00' AS TIMESTAMP_NS)", "duckdb", True),
+    ],
+)
+def test_every_argument_may_make_a_value_null(
+    value: str, dialect: str, holds: bool
+) -> None:
+    tree = sqlglot.parse_one(f"c IS NOT DISTINCT FROM {value}", read=dialect)
+    known = {"c": True, "o": False}
+    assert may_hold(tree, lambda x: known.get(x.name), dialect, "text") is holds
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "c > ALL (SELECT 1 WHERE FALSE)",
+        "c = ALL (SELECT 1 WHERE FALSE)",
+        "c <> ALL (SELECT 1 WHERE FALSE)",
+        "NOT (c = ANY (SELECT 1 WHERE FALSE))",
+    ],
+)
+def test_null_compares_with_each_of_no_values(condition: str) -> None:
+    ((rows,),) = (
+        duckdb.connect()
+        .execute(f"SELECT COUNT(*) FROM (SELECT NULL::INT AS c) WHERE {condition}")
+        .fetchall()
+    )
+    assert rows == 1
+    assert may_hold(sqlglot.parse_one(condition, read="duckdb"), lambda _: True)
