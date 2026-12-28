@@ -142,6 +142,21 @@ def test_a_cast_that_holds_the_value_is_not_null(
         ("SELECT 1 FROM t WHERE t.x = c", False),
         ("SELECT * FROM t WHERE t.x = c", False),
         ("SELECT t.x AS y FROM t JOIN u ON u.x = t.x WHERE t.x = c", False),
+        ("SELECT 1 FROM t WHERE t.x = c LIMIT 1", False),
+        ("SELECT DISTINCT t.x FROM t WHERE t.x = c", False),
+        ("SELECT DISTINCT ON (t.x) t.x FROM t WHERE t.x = c", False),
+        ("SELECT t.x FROM t WHERE t.x = c ORDER BY t.x DESC LIMIT 1 OFFSET 0", False),
+        ("SELECT * EXCLUDE (x) FROM t WHERE t.x = c", False),
+        ("SELECT t.x FROM t WHERE t.x = c GROUP BY t.x HAVING COUNT(*) > 0", False),
+        ("SELECT * REPLACE (COUNT(*) AS x) FROM t WHERE t.x = c", True),
+        ("SELECT t.* REPLACE (COUNT(*) AS x) FROM t WHERE t.x = c", True),
+        ("SELECT COUNT(*) FROM t WHERE t.x = c LIMIT 1", True),
+        ("SELECT DISTINCT COUNT(*) FROM t WHERE t.x = c", True),
+        ("SELECT COUNT(*) FROM t WHERE t.x = c GROUP BY ROLLUP (t.x)", True),
+        (
+            "SELECT COUNT(*) FROM t WHERE t.x = c GROUP BY GROUPING SETS ((t.x), ())",
+            True,
+        ),
         ("SELECT 1 FROM t WHERE t.x IS NOT DISTINCT FROM c", True),
         ("SELECT COUNT(*) FROM t WHERE t.x = c", True),
         ("SELECT HISTOGRAM(t.x) FROM t WHERE t.x = c", True),
@@ -156,3 +171,34 @@ def test_exists_is_false_only_where_no_row_can_come(query: str, holds: bool) -> 
     tree = sqlglot.parse_one(f"EXISTS ({query})", read="duckdb")
     known = {"c": True}
     assert may_hold(tree, lambda x: known.get(x.name), "duckdb") is holds
+
+
+@pytest.mark.parametrize("kind", ["exact", "date", "", "approx"])
+def test_a_text_beside_another_type_is_read_as_that(kind: str) -> None:
+    """COALESCE(n, '2') = '2.0' holds for an INTEGER n that is NULL."""
+    for one, two in (("'2'", "'2.0'"), ("'2026-01-01'", "'2026-1-1'")):
+        tree = sqlglot.parse_one(f"COALESCE(c, {one}) = {two}")
+        assert may_hold(tree, lambda _: True, "duckdb", kind)
+
+
+@pytest.mark.parametrize(
+    ("value", "dialect", "holds"),
+    [
+        ("2", "", False),
+        ("-1", "duckdb", False),
+        ("1.5", "", False),
+        ("COALESCE(o, 0)", "", False),
+        ("o + 0", "duckdb", False),
+        ("DATE '2026-01-31'", "duckdb", False),
+        ("CAST('2026-01-31' AS DATE)", "databricks", False),
+        ("CURRENT_DATE", "duckdb", False),
+        ("LENGTH(o)", "duckdb", False),
+        ("CAST('none' AS DATE)", "databricks", True),
+        ("TRY_CAST('none' AS INT)", "duckdb", True),
+        ("o / 0", "duckdb", True),
+        ("o + 0", "databricks", True),
+    ],
+)
+def test_a_constant_is_not_null(value: str, dialect: str, holds: bool) -> None:
+    tree = sqlglot.parse_one(f"c IS NOT DISTINCT FROM {value}", read=dialect or None)
+    assert may_hold(tree, lambda x: x.name == "c", dialect, "exact") is holds

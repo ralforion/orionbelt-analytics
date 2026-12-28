@@ -15,6 +15,7 @@ with a row that holds a code. SQL's three-valued logic answers for every spellin
 import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import product
 
 from sqlglot import exp
@@ -125,6 +126,11 @@ class _Row:
         node = node.unnest() if isinstance(node, exp.Paren) else node
         return isinstance(node, exp.Column) and self.is_null(node) not in (None, True)
 
+    def typed(self, node: exp.Expr) -> bool:
+        """Whether the type of every column *node* reads is known: a JSON one
+        may hold a null of its own."""
+        return bool(self.kind) or node.find(exp.Column) is None
+
 
 def stated(node: exp.Expr) -> str | None:
     """The text a literal states, distinct from true, false and NULL.
@@ -234,6 +240,8 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         return frozenset({_TRUE if node.this else _FALSE})
     if node is not None and (value := stated(node) or _constant(node)):
         return frozenset({value})
+    if isinstance(node, (exp.Literal, exp.CurrentDate, exp.CurrentTimestamp)):
+        return frozenset({_OTHER})
     if isinstance(node, exp.Exists):
         return _found(node.this, read)
     if isinstance(node, (exp.And, exp.Or)):
@@ -307,7 +315,7 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         # Text only among texts: beside a number or a date '01' is read as one.
         text = all(
             (
-                row.is_null(part) is not None
+                row.kind == "text" and row.is_null(part) is not None
                 if isinstance(part, exp.Column)
                 else stated(part) is not None
             )
@@ -332,10 +340,20 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
             return _truth(operand) | _NOTHING
         if operand == _NOTHING:
             return _NOTHING
-        return _ANY - _NOTHING if _keeps_value(node, row) else _ANY
+        held = _NULL not in operand and _keeps_value(node, row)
+        return _ANY - _NOTHING if held else _ANY
     if isinstance(node, _STRICT_PAIRS):
-        either = _NOTHING in (read(node.this), read(node.expression))
-        return _NOTHING if either else _ANY
+        ends = (read(node.this), read(node.expression))
+        if _NOTHING in ends:
+            return _NOTHING
+        # Not a division, by zero, nor where too large a number is NULL.
+        held = (
+            not any(_NULL in end for end in ends)
+            and not isinstance(node, exp.Div)
+            and row.dialect in _FAILING_CASTS | _WRAPPING_CASTS
+            and row.typed(node)
+        )
+        return _ANY - _NOTHING if held else _ANY
     return _ANY
 
 
@@ -353,16 +371,20 @@ def _paired(left: exp.Expr, right: exp.Expr, row: _Row) -> _Values:
 
 
 def _keeps_value(node: exp.Expr, row: _Row) -> bool:
-    """Whether *node*, of a column that is not NULL, is not NULL either.
+    """Whether *node*, of a value that is not NULL, is not NULL either.
 
     A cast of a type that holds the value: some databases return NULL for one
     that fails, or for a JSON null. A text in another case.
     """
-    if not row.holds_value(node.this):
-        return False
-    if isinstance(node, (exp.Lower, exp.Upper)):
-        return row.kind == "text"
+    if isinstance(node, (exp.Lower, exp.Upper, exp.Trim, exp.Length)):
+        return row.typed(node)
+    if isinstance(node, (exp.Neg, exp.Abs)):
+        return row.typed(node) and row.dialect in _FAILING_CASTS | _WRAPPING_CASTS
     if not isinstance(node, exp.Cast):
+        return False
+    if isinstance(node.this, exp.Literal):
+        return _holds_literal(node, row)
+    if not row.holds_value(node.this):
         return False
     to = node.to
     if to.this in (exp.DataType.Type.TEXT, exp.DataType.Type.VARCHAR):
@@ -379,10 +401,63 @@ def _keeps_value(node: exp.Expr, row: _Row) -> bool:
     )
 
 
-#: What a SELECT may state for its WHERE to decide whether it returns a row,
-#: and what it may return then: no function, any of which may aggregate.
-_PLAIN_QUERY = frozenset({"expressions", "from", "from_", "joins", "where"})
-_PLAIN_OUTPUTS = (exp.Column, exp.Star, exp.Literal, exp.Null, exp.Boolean)
+def _holds_literal(node: exp.Cast, row: _Row) -> bool:
+    """Whether a cast of a literal, as ``DATE '2026-01-31'`` is one, has a value."""
+    text = node.this.this
+    if node.to.this in exp.DataType.TEXT_TYPES:
+        return True
+    if row.dialect in _FAILING_CASTS and not isinstance(node, exp.TryCast):
+        return True
+    if node.to.this not in exp.DataType.TEMPORAL_TYPES:
+        return False
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+#: What a SELECT may state for its WHERE to decide whether it returns a row.
+#: Those after it keep an empty result empty, if they call no function: any
+#: may be an aggregate, which returns a row for none.
+_ROWS = frozenset({"from", "from_", "joins", "where"})
+_KEPT_EMPTY = frozenset({"expressions", "distinct", "order", "limit", "offset"})
+_PLAIN = (
+    exp.Alias,
+    exp.Boolean,
+    exp.Column,
+    exp.Distinct,
+    exp.Fetch,
+    exp.Identifier,
+    exp.Limit,
+    exp.Literal,
+    exp.Null,
+    exp.Offset,
+    exp.Order,
+    exp.Ordered,
+    exp.Star,
+    exp.Tuple,
+)
+
+
+def _is_plain(value: object) -> bool:
+    """Whether *value*, a part of a SELECT, names columns and constants only."""
+    if isinstance(value, list):
+        return all(_is_plain(item) for item in value)
+    return not isinstance(value, exp.Expr) or all(
+        isinstance(node, _PLAIN) for node in value.walk()
+    )
+
+
+def _groups_rows(group: object) -> bool:
+    """Whether a GROUP BY makes a group only of rows there are, by a column:
+    ``GROUP BY ()``, ROLLUP, CUBE and GROUPING SETS make one of none too."""
+    return (
+        isinstance(group, exp.Group)
+        and bool(group.expressions)
+        and all(isinstance(key, exp.Column) for key in group.expressions)
+        and not any(v for arg, v in group.args.items() if arg != "expressions")
+    )
 
 
 def _found(query: exp.Expr, read: Callable[[exp.Expr | None], _Values]) -> _Values:
@@ -391,15 +466,16 @@ def _found(query: exp.Expr, read: Callable[[exp.Expr | None], _Values]) -> _Valu
     An aggregate without GROUP BY returns a row even then, wherever it stands.
     """
     where = query.args.get("where")
-    if (
-        where is None
-        or not isinstance(query, exp.Select)
-        or any(value and arg not in _PLAIN_QUERY for arg, value in query.args.items())
-        or not all(
-            isinstance(output.unalias(), _PLAIN_OUTPUTS) for output in query.expressions
+    if where is None or not isinstance(query, exp.Select):
+        return _BOOLEAN
+    given = {arg: value for arg, value in query.args.items() if value}
+    if _groups_rows(given.get("group")):
+        plain = given.keys() <= _ROWS | _KEPT_EMPTY | {"group", "having"}
+    else:
+        plain = given.keys() <= _ROWS | _KEPT_EMPTY and all(
+            _is_plain(value) for arg, value in given.items() if arg in _KEPT_EMPTY
         )
-        or _TRUE in _truth(read(where.this))
-    ):
+    if not plain or _TRUE in _truth(read(where.this)):
         return _BOOLEAN
     return frozenset({_FALSE})
 
