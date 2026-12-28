@@ -59,6 +59,10 @@ _STRICT_VALUES = (
 _STRICT_PAIRS = (exp.Add, exp.Sub, exp.Mul, exp.Div)
 
 
+#: The sides of a key a column may be on: the referenced column, the one that
+#: holds its value, and any other the row beside it already has.
+KEY, VALUE, BESIDE = "key", "value", "beside"
+
 #: Databases in which a number too large for a type fails its cast.
 _FAILING_CASTS = frozenset({"duckdb", "postgres", "snowflake", "bigquery"})
 
@@ -71,8 +75,50 @@ class _Row:
     """What is taken of the row a condition is read for (:func:`may_hold`)."""
 
     is_null: _IsNull
-    dialect: str
-    kind: str
+    dialect: str = ""
+    kind: str = ""
+    #: Which side of a key a column is, where the two hold different values
+    #: (:func:`may_hold_apart`); and whether the referenced one is less.
+    side: Callable[[exp.Column], str | None] | None = None
+    less: bool = False
+
+    def sides(self, node: exp.Expr) -> set[str | None]:
+        """The sides *node* reads, None among them where that is not known."""
+        if self.side is None or node.find(exp.Query):
+            return {None}
+        return {self.side(column) for column in node.find_all(exp.Column)}
+
+    def held(self, node: exp.Expr) -> exp.Expr:
+        """*node*, or the column a COALESCE of it returns: neither is NULL."""
+        node = node.unnest()
+        while isinstance(node, exp.Coalesce):
+            first = node.this.unnest()
+            if not isinstance(first, (exp.Column, exp.Coalesce)):
+                break
+            if isinstance(first, exp.Column) and not self.sides(first) & {KEY, VALUE}:
+                break
+            node = first
+        return node
+
+    def by_key(self, left: exp.Expr, right: exp.Expr) -> bool:
+        """Whether ``left = right`` compares the key with the row's value of it."""
+        left, right = self.held(left), self.held(right)
+        return any(
+            self.sides(key) == {KEY}
+            and VALUE in (read := self.sides(value))
+            and read <= {VALUE, BESIDE}
+            for key, value in ((left, right), (right, left))
+        )
+
+    def order(self, left: exp.Expr, right: exp.Expr) -> bool | None:
+        """Whether *left* is less than *right*, the key and the row's value."""
+        ends = [self.held(node) for node in (left, right)]
+        if self.side is None or not all(isinstance(e, exp.Column) for e in ends):
+            return None
+        sides = [self.sides(end) for end in ends]
+        if sides == [{KEY}, {VALUE}]:
+            return self.less
+        return not self.less if sides == [{VALUE}, {KEY}] else None
 
     def holds_value(self, node: exp.Expr | None) -> bool:
         """Whether *node* is a column taken not to be NULL."""
@@ -89,12 +135,26 @@ def stated(node: exp.Expr) -> str | None:
     return f"={node.this}" if isinstance(node, exp.Literal) and node.is_string else None
 
 
+def _constant(node: exp.Expr | None) -> str | None:
+    """A small integer *node* states, as ``CASE WHEN ... THEN 1`` returns.
+
+    Beside another such one only: compared with a column, two may be one.
+    """
+    if isinstance(node, exp.Literal) and re.fullmatch(r"\d{1,4}", node.this):
+        return None if node.is_string else f"#{int(node.this)}"
+    return None
+
+
 def _differ(left: str, right: str) -> bool:
     """Whether two texts are certain to be unequal under any collation.
 
     One may ignore case, spaces and punctuation, and read digits as numbers.
     """
-    if _OTHER in (left, right) or not (left.isascii() and right.isascii()):
+    if left[0] == right[0] == "#":
+        return left != right
+    if _OTHER in (left, right) or "#" in (left[0], right[0]):
+        return False
+    if not (left.isascii() and right.isascii()):
         return False
     one, two = (
         re.sub(r"0+(?=\d)", "", re.sub(r"[^a-z0-9]", "", text.casefold()))
@@ -172,7 +232,7 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         return _NOTHING
     if isinstance(node, exp.Boolean):
         return frozenset({_TRUE if node.this else _FALSE})
-    if node is not None and (value := stated(node)):
+    if node is not None and (value := stated(node) or _constant(node)):
         return frozenset({value})
     if isinstance(node, exp.Exists):
         return _found(node.this, read)
@@ -194,13 +254,36 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         ):
             return _ANY  # IS NULL, under transform_null_equals
         null_safe = isinstance(node, (exp.NullSafeEQ, exp.NullSafeNEQ))
-        same = _equal(read(node.this), read(node.expression), null_safe)
+        if row.side is not None:
+            same = _paired(node.this, node.expression, row)
+        else:
+            same = _equal(read(node.this), read(node.expression), null_safe)
         negative = isinstance(node, (exp.NEQ, exp.NullSafeNEQ))
         return _negated(same) if negative else same
+    if isinstance(node, (exp.GT, exp.GTE, exp.LT, exp.LTE)):
+        less = row.order(node.this, node.expression)
+        if less is not None:
+            return frozenset(
+                {_TRUE if less == isinstance(node, (exp.LT, exp.LTE)) else _FALSE}
+            )
     if isinstance(node, _STRICT_TESTS):
         if _NOTHING in (read(node.this), read(node.expression)):
             return _NOTHING
         return _BOOLEAN | _NOTHING
+    if isinstance(node, exp.Between) and row.side is not None:
+        if node.args.get("symmetric"):
+            return _ANY
+        above = row.order(node.this, node.args["low"])
+        below = row.order(node.this, node.args["high"])
+        if above is True or below is False:  # less than low, or more than high
+            return frozenset({_FALSE, _NULL})
+        return _BOOLEAN | _NOTHING
+    if isinstance(node, exp.In) and row.side is not None:
+        if not node.expressions or node.args.get("query"):
+            return _ANY
+        return _connected(
+            [_paired(node.this, item, row) for item in node.expressions], _TRUE
+        )
     if isinstance(node, exp.Between):
         if read(node.this) == _NOTHING:
             return _NOTHING
@@ -239,7 +322,10 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
     if isinstance(node, (exp.Case, exp.If)):
         if row.dialect == "clickhouse" and isinstance(node, exp.Case) and node.this:
             return _ANY  # CASE x WHEN NULL holds for a NULL there
-        return _unstated(_chosen(node, read))
+        returned = _chosen(node, read)
+        # Constants alone stay what they are; beside a column, its type rules.
+        constant = all(value == _NULL or value[0] == "#" for value in returned)
+        return returned if constant else _unstated(returned)
     if isinstance(node, _STRICT_VALUES):
         operand = read(node.this)
         if isinstance(node, exp.Cast) and node.is_type(exp.DataType.Type.BOOLEAN):
@@ -251,6 +337,19 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
         either = _NOTHING in (read(node.this), read(node.expression))
         return _NOTHING if either else _ANY
     return _ANY
+
+
+def _paired(left: exp.Expr, right: exp.Expr, row: _Row) -> _Values:
+    """What ``left = right`` may be where a key and the row's value differ."""
+    left, right = left.unnest(), right.unnest()
+    if isinstance(left, exp.Tuple) and isinstance(right, exp.Tuple):
+        if len(left.expressions) != len(right.expressions):
+            return _ANY
+        pairs = zip(left.expressions, right.expressions, strict=True)
+        return _connected([_paired(a, b, row) for a, b in pairs], _FALSE)
+    if row.by_key(left, right):
+        return frozenset({_FALSE})
+    return _equal(_values(left, row), _values(right, row), False)
 
 
 def _keeps_value(node: exp.Expr, row: _Row) -> bool:
@@ -342,3 +441,33 @@ def may_hold(
             :data:`src.group_grain.Keyed` names them; "" where not known.
     """
     return _TRUE in _truth(_values(condition, _Row(is_null, dialect, kind)))
+
+
+def may_hold_apart(
+    conditions: Collection[exp.Expr], side: Callable[[exp.Column], str | None]
+) -> bool:
+    """Whether *conditions* may all be true where a key and a row's value differ.
+
+    ``c.id = o.customer_id`` pairs an order with one customer; ``c.id =
+    o.customer_id OR c.vip`` with every VIP too, and ``c.id <=
+    o.customer_id`` with every earlier one. An equality of what a query makes
+    of the two, such as a cast of each, is taken to tell them apart as ``=``
+    does.
+
+    Args:
+        conditions: What every pair of rows kept has passed.
+        side: Whether a column is the referenced :data:`KEY`, the
+            :data:`VALUE` a row has for it, or :data:`BESIDE` that in the
+            same row; None for any other, one of a subquery too.
+    """
+
+    def is_null(column: exp.Column) -> bool | None:
+        return False if side(column) in (KEY, VALUE) else None
+
+    return any(
+        all(
+            _TRUE in _truth(_values(condition, _Row(is_null, side=side, less=less)))
+            for condition in conditions
+        )
+        for less in (True, False)
+    )
