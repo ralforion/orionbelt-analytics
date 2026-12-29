@@ -1754,6 +1754,142 @@ def test_one_row_is_left_per_joined_row_and_not_per_key(
     assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
 
 
+PADDED = "UNNEST(range(1)) AS n, UNNEST(range({m})) AS extra"
+UNITS_OF = f"({UNITS}) z"
+FLOATS = "UNNEST([16777216::FLOAT, 16777217])"
+MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
+
+
+@pytest.mark.parametrize(
+    ("relation", "condition", "doubled"),
+    [
+        # Past its end a list is NULL, in as many rows as a longer one has more.
+        *(
+            (
+                f"SELECT order_id, {PADDED.format(m=m)} FROM main.lines "
+                "GROUP BY order_id",
+                condition,
+                doubled,
+            )
+            for m in (3, 33)
+            for condition, doubled in (
+                ("i.n IS NOT DISTINCT FROM NULL", True),
+                ("i.n IS NOT DISTINCT FROM 0", False),
+                ("i.n = 0", False),
+            )
+        ),
+        (f"SELECT * FROM ({UNITS} LIMIT 1) z", "TRUE", False),
+        # What a wrapper computes is that, or not known; it is not NULL.
+        (f"SELECT z.order_id, z.n, 2 AS cap FROM {UNITS_OF}", "i.n <= i.cap", True),
+        (f"SELECT z.order_id, z.n, 1 AS cap FROM {UNITS_OF}", "i.n <= i.cap", False),
+        (f"SELECT z.order_id, z.n + 1 AS n FROM {UNITS_OF}", "i.n = 2", False),
+        (f"SELECT z.order_id, z.n * 0 AS n FROM {UNITS_OF}", "i.n = 0", True),
+        (
+            f"SELECT z.order_id, z.n, c.id AS cap FROM {UNITS_OF} "
+            "JOIN codes c ON c.id = 2",
+            "i.n <= i.cap",
+            True,
+        ),
+        (
+            f"SELECT z.order_id, z.n, random() + 5 AS cap FROM {UNITS_OF}",
+            "i.n <= i.cap",
+            True,
+        ),
+        (
+            f"SELECT z.order_id, z.n, MAX(z.n) OVER () AS cap FROM {UNITS_OF}",
+            "i.n <= i.cap",
+            True,
+        ),
+        # One that merges them leaves one; one that keeps them apart does not.
+        (f"SELECT z.order_id, MAX(z.n) AS n FROM {UNITS_OF} GROUP BY 1", "TRUE", False),
+        (f"SELECT DISTINCT z.order_id FROM {UNITS_OF}", "TRUE", False),
+        (f"SELECT DISTINCT z.order_id, z.n FROM {UNITS_OF}", "TRUE", True),
+        (f"SELECT z.order_id, z.n FROM {UNITS_OF} GROUP BY 1, 2", "TRUE", True),
+        (
+            f"SELECT z.order_id, z.n FROM {UNITS_OF} WHERE z.n = 1 GROUP BY 1, 2",
+            "TRUE",
+            False,
+        ),
+        *(
+            (
+                "SELECT z.order_id, ROW_NUMBER() OVER "
+                f"(PARTITION BY {keys} ORDER BY z.n) AS rn FROM {UNITS_OF}",
+                "i.rn = 1",
+                doubled,
+            )
+            for keys, doubled in (("z.order_id", False), ("z.order_id, z.n", True))
+        ),
+        # Numbered apart below, each generated row is the first of its number.
+        (
+            "SELECT z.order_id, ROW_NUMBER() OVER (PARTITION BY z.t ORDER BY 1) AS n "
+            "FROM (SELECT order_id, ROW_NUMBER() OVER (PARTITION BY item_id "
+            "ORDER BY order_id) AS t FROM main.lines WHERE item_id = 5 "
+            "GROUP BY order_id, item_id, UNNEST([1, 2])) z",
+            "i.n = 1",
+            True,
+        ),
+        # A window by its name is the one that is stated.
+        *(
+            (
+                "SELECT order_id FROM main.lines "
+                "GROUP BY order_id, item_id, UNNEST([1, 2]) "
+                f"WINDOW w AS (PARTITION BY {key} ORDER BY order_id) "
+                f"QUALIFY ROW_NUMBER() OVER {name} = 1",
+                "TRUE",
+                key == "item_id",
+            )
+            for key in ("item_id", "order_id")
+            for name in ("w", "W", "(w)")
+        ),
+        # One FLOAT makes the others beside it one.
+        (
+            f"SELECT order_id, {FLOATS} AS n FROM main.lines GROUP BY order_id",
+            "i.n = 16777217",
+            True,
+        ),
+        (f"SELECT order_id FROM main.lines GROUP BY order_id, {FLOATS}", "TRUE", False),
+    ],
+)
+def test_what_a_reader_leaves_of_generated_rows(
+    typed: tuple[Any, OBQCValidator], relation: str, condition: str, doubled: bool
+) -> None:
+    connection, validator = typed
+    sql = (
+        f"SELECT 1, SUM(o.total) FROM orders o LEFT JOIN ({relation}) i "
+        f"ON i.order_id = o.order_id AND {condition}"
+    )
+    assert _doubled(connection, sql) is doubled, sql
+    assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+@pytest.mark.parametrize(
+    ("values", "source", "right"),
+    [
+        ("[order_id, order_id + 1]", "main.lines", True),
+        # Both are NULL, and one group.
+        ("[MAX(q), MAX(q) + 1]", MISSING, False),
+        ("[MAX(qty), MAX(qty) + 1]", "main.lines", None),
+        ("[16777216, 16777217, 1::FLOAT]", "main.lines", False),
+        ("[20261228, 20261229]", "main.lines", True),
+    ],
+)
+def test_a_group_of_a_generated_value_holds_one_row(
+    typed: tuple[Any, OBQCValidator], values: str, source: str, right: bool | None
+) -> None:
+    connection, validator = typed
+    relation = f"SELECT order_id, UNNEST({values}) AS n FROM {source} GROUP BY order_id"
+    joined = (
+        f"FROM orders o JOIN ({relation}) i ON i.order_id = o.order_id GROUP BY i.n"
+    )
+    counts = connection.execute(
+        f"SELECT COUNT(*), COUNT(DISTINCT o.order_id) {joined}"
+    ).fetchall()
+    # None: right here, but not where the quantity is NULL.
+    assert all(rows == orders for rows, orders in counts) is (right is not False)
+    sql = f"SELECT i.n, SUM(o.total) {joined}"
+    assert validator.validate(sql, "duckdb").is_valid is (right is True), sql
+
+
 @pytest.mark.parametrize("rows", [30, 365, 1000])
 def test_a_long_range_is_not_followed_row_by_row(
     typed: tuple[Any, OBQCValidator], rows: int, monkeypatch: pytest.MonkeyPatch
