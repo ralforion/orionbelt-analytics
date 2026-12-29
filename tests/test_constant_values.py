@@ -14,6 +14,7 @@ from sqlglot import exp
 from src.constant_values import (
     UNKNOWN,
     elements,
+    may_round,
     other_value,
     row_limit,
     same_value,
@@ -74,6 +75,17 @@ def _parsed(sql: str) -> exp.Expr:
         "TRUE AND NULL",
         "TRUE OR NULL",
         "1 = 1 OR random() > 2",
+        # Of the type of what is beside them, not of what is cast inside.
+        "COALESCE(16777217, NULL::FLOAT)",
+        "16777217 = 16777216::FLOAT::INT",
+        "CASE WHEN 1::FLOAT = 1 THEN 16777217 ELSE 3 END",
+        "CASE WHEN TRUE THEN 16777217 ELSE 3::FLOAT END",
+        "CASE 2 WHEN 1 THEN 'x' WHEN 2 THEN 'y' END",
+        "CASE WHEN NULL THEN 1 END",
+        "IF(1 > 2, 'a', 'b')",
+        "'a' || 'b'",
+        "'a' || NULL",
+        "CONCAT('a', NULL, 'b')",
     ],
 )
 def test_a_constant_has_the_value_duckdb_gives_it(sql: str) -> None:
@@ -115,7 +127,11 @@ def test_a_constant_has_the_value_duckdb_gives_it(sql: str) -> None:
         "16777217 = 16777216::FLOAT",
         "16777217 IN (16777216, 1::FLOAT)",
         "16777217 BETWEEN 16777216::FLOAT AND 16777216",
-        "COALESCE(16777217, NULL::FLOAT)",
+        "COALESCE(1, qty)",
+        "CASE WHEN x THEN 1 ELSE 1 END",
+        "CASE WHEN TRUE THEN 16777217 ELSE x END",
+        "[16777216, 16777217][1]",
+        "16777217 BETWEEN x AND 16777216",
         "1::FLOAT + 16777216",
         # 0.30000000000000004 where they are DOUBLEs.
         "0.1 + 0.2",
@@ -173,6 +189,28 @@ def test_two_numbers_may_be_one_to_a_float() -> None:
     left, right = _parsed("16777216"), _parsed("16777217")
     assert other_value(left, right, set(), False)
     assert not other_value(left, right, set(), True)
+    assert not other_value(_parsed("x"), _parsed("x + 1"), {"x"}, True)
+
+
+@pytest.mark.parametrize(
+    ("sql", "rounded"),
+    [
+        ("x", False),
+        ("x + 1", False),
+        ("ABS(x)::INT", False),
+        ("x::FLOAT::INT", False),
+        ("LENGTH(x)", False),
+        ("DATE '2026-01-01'", False),
+        ("y", True),
+        ("y + 1", True),
+        ("x::FLOAT", True),
+        ("x + 1::DOUBLE", True),
+        ("GREATEST(x, 1::FLOAT)", True),
+        ("f(x)", True),
+    ],
+)
+def test_what_is_compared_with_a_float_may_be_rounded(sql: str, rounded: bool) -> None:
+    assert may_round(_parsed(sql), {"x"}) is rounded
 
 
 @pytest.mark.parametrize(
@@ -187,6 +225,11 @@ def test_two_numbers_may_be_one_to_a_float() -> None:
         ("[x, x + 1]", True),
         ("[x, x + 1, y]", False),
         ("[x, x + 1, 1::FLOAT]", False),
+        ("[16777216::FLOAT::INT, 16777217]", True),
+        ("[(1::FLOAT = 1)::INT * 16777216, 16777217]", True),
+        ("[COALESCE(16777216, 1::FLOAT), 16777217]", False),
+        ("[0, y::INT]", False),
+        ("[0, y::INT, 1]", False),
     ],
 )
 def test_the_elements_of_a_list_are_of_one_type(sql: str, apart: bool) -> None:
