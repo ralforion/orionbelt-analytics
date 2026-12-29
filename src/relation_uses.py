@@ -17,6 +17,9 @@ from dataclasses import dataclass, field
 
 from sqlglot import exp
 
+from .constant_values import UNKNOWN, value_of
+from .group_grain import ROW_GENERATORS
+
 #: The outputs of a relation by the name a reader knows them by, and what each
 #: is in the relation itself.
 Outputs = list[tuple[str, exp.Expr]]
@@ -36,8 +39,15 @@ class Use:
     tests: list[exp.Expr] = field(default_factory=list)
     #: The outputs a test equates with a value from elsewhere.
     equated: list[exp.Expr] = field(default_factory=list)
+    #: Those of them that are not NULL then: all but by IS NOT DISTINCT FROM.
+    present: list[exp.Expr] = field(default_factory=list)
     #: The outputs the reader groups by.
     grouped: list[exp.Expr] = field(default_factory=list)
+    #: The keys of each grouping or DISTINCT on the way: rows that are equal in
+    #: all of one are one again.
+    merged: list[list[exp.Expr]] = field(default_factory=list)
+    #: The relations that read it and pass its rows on.
+    through: list[exp.Select] = field(default_factory=list)
 
 
 def is_relation(query: exp.Expr) -> bool:
@@ -148,8 +158,9 @@ class _Met:
     """The conditions of a reader that a row of the relation passes."""
 
     tests: list[exp.Expr] = field(default_factory=list)
-    #: An output and the relations the value it equals is read from.
-    equated: list[tuple[exp.Expr, set[str]]] = field(default_factory=list)
+    #: An output, the relations the value it equals is read from, and whether
+    #: it is not NULL then.
+    equated: list[tuple[exp.Expr, set[str], bool]] = field(default_factory=list)
 
 
 class _Reader:
@@ -221,7 +232,11 @@ class _Reader:
             for side, other in equalities(test):
                 output = self._output(side)
                 if output is not None and not self._reads(other):
-                    met.equated.append((output, self._sources(other)))
+                    # Nor is it NULL where it is not distinct from a value.
+                    present = not isinstance(test, exp.NullSafeEQ) or (
+                        value_of(other) not in (None, UNKNOWN)
+                    )
+                    met.equated.append((output, self._sources(other), present))
             met.tests.append(self._written(test))
 
     def _met(self, owners: set[str]) -> _Met:
@@ -246,7 +261,7 @@ class _Reader:
                     output = self.outputs.get(name.name.lower())
                     if output is not None:
                         source = self.before if ours else {join.alias_or_name.lower()}
-                        met.equated.append((output, set(source)))
+                        met.equated.append((output, set(source), True))
         return met
 
     def _use(self, met: _Met, owners: set[str]) -> Use:
@@ -256,20 +271,51 @@ class _Reader:
         the one relation that is aggregated: ``i.n = z.v`` of a *z* joined by
         it leaves as many rows as *z* has values.
         """
-        later = [sources - self.before for _, sources in met.equated]
+        later = [sources - self.before for _, sources, _ in met.equated]
         named = set().union(*later)
         one = owners if len(owners) == 1 else named if len(named) == 1 else set()
+        fixed = [
+            (output, present)
+            for (output, _, present), sources in zip(met.equated, later, strict=True)
+            if sources <= one
+        ]
         return Use(
             list(met.tests),
-            [
-                output
-                for (output, _), sources in zip(met.equated, later, strict=True)
-                if sources <= one
-            ],
-            self._grouped(),
+            [output for output, _ in fixed],
+            [output for output, present in fixed if present],
+            [key for key in map(self._own, self._keys()) if key is not None],
         )
 
-    def _grouped(self) -> list[exp.Expr]:
+    def _own(self, node: exp.Expr) -> exp.Expr | None:
+        """*node* in terms of the relation, None if it reads nothing of it."""
+        output = self._output(node)
+        if output is not None:
+            return output
+        return self._computed(node) if self._reads(node) else None
+
+    def _computed(self, node: exp.Expr) -> exp.Expr:
+        """*node* in terms of the relation; a call of nothing known if it is not.
+
+        As it is where it reads other relations, or other rows: but for a row
+        number, which can pick one.
+        """
+        alone = all(
+            self._output(column) is not None for column in node.find_all(exp.Column)
+        )
+        rows = list(node.find_all(exp.Window))
+        number = isinstance(node, exp.Window) and isinstance(node.this, exp.RowNumber)
+        if (
+            not alone
+            or node.is_star
+            or node.find(exp.Query, *ROW_GENERATORS) is not None
+            or (rows and not (number and len(rows) == 1))
+            or (not rows and node.find(exp.AggFunc) is not None)
+        ):
+            return exp.Anonymous(this="_oba_unknown")
+        return self._written(node)
+
+    def _keys(self) -> list[exp.Expr]:
+        """What the reader groups by, a position or an alias as its output."""
         group = self.select.args.get("group")
         if group is None:
             return []
@@ -283,22 +329,52 @@ class _Reader:
             if isinstance(key, exp.Literal) and key.is_int:
                 at = int(key.this) - 1
                 key = projections[at].unalias() if 0 <= at < len(projections) else key
-            output = self._output(key)
-            if output is None and isinstance(key, exp.Column) and not key.table:
-                output = self._output(named.get(key.name.lower(), key))
-            if output is not None:
-                found.append(output)
-            elif self._reads(key):
-                found.append(self._written(key))
+            if isinstance(key, exp.Column) and not key.table and not self._output(key):
+                key = named.get(key.name.lower(), key)
+            found.append(key)
         return found
 
+    def _merged(self) -> list[list[exp.Expr]]:
+        """The keys the reader has one row for each of, if it merges any.
+
+        But for those of a relation joined before: they are the same in each
+        row that is repeated.
+        """
+        distinct = self.select.args.get("distinct")
+        merged = []
+        if self._merges():
+            merged.append(self._keys())
+        if distinct is not None:
+            on = distinct.args.get("on")
+            merged.append(
+                list(on.expressions)
+                if on
+                else [output.unalias() for output in self.select.selects]
+            )
+        return [
+            [
+                self._output(key) or self._computed(key)
+                for key in keys
+                if self._reads(key) or not self._sources(key) <= self.before
+            ]
+            for keys in merged
+            if not any(key.is_star or isinstance(key, exp.Literal) for key in keys)
+        ]
+
     def _aggregates(self) -> list[exp.AggFunc]:
-        """The aggregates of this SELECT, not of a query inside it."""
+        """The aggregates of this SELECT, windows too, not of a query inside it."""
         return [
             node
             for node in self.select.find_all(exp.AggFunc)
             if node.find_ancestor(exp.Select) is self.select
         ]
+
+    def _merges(self) -> bool:
+        """Whether this SELECT returns a row per group of what it reads."""
+        return self.select.args.get("group") is not None or any(
+            node.find_ancestor(exp.Window, exp.Select) is self.select
+            for node in self._aggregates()
+        )
 
     def _measures(self) -> list[exp.AggFunc]:
         return [
@@ -319,9 +395,18 @@ class _Reader:
         return set() if "" in owners else owners
 
     def uses(self) -> list[Use]:
-        if self.select.args.get("group") is None and not self._aggregates():
-            base = self._use(self._met(set()), set())
-            return self._passed_on(base) if is_relation(self.select) else [base]
+        passed: list[Use] = []
+        merges = self._merges()
+        if is_relation(self.select) or not merges:
+            met = self._met(set())
+            if not merges:
+                self._pick(met)
+            base = self._use(met, set())
+            base.grouped = []
+            if is_relation(self.select):
+                passed = self._passed_on(base)
+            elif not self._measures():
+                return [base]
         found = []
         for measure in self._measures():
             tests: list[exp.Expr] = []
@@ -344,7 +429,23 @@ class _Reader:
             for test in tests:
                 self._add(met, test)
             found.append(self._use(met, owners))
-        return found or [self._use(self._met(set()), set())]
+        if not found and (not passed or self.select.find(exp.Anonymous) is not None):
+            # A function that is not known may add up what it reads.
+            found.append(self._use(self._met(set()), set()))
+        return found + passed
+
+    def _pick(self, met: _Met) -> None:
+        """Add what QUALIFY requires, where it reads this relation alone."""
+        named = {p.alias.lower(): p.unalias() for p in self.select.selects if p.alias}
+        for test in required(self.select.args.get("qualify")):
+            held = exp.Tuple(expressions=[test.copy()])
+            for column in list(held.find_all(exp.Column)):
+                output = named.get(column.name.lower())
+                if not column.table and not self._output(column) and output is not None:
+                    column.replace(exp.paren(output.copy()))
+            test = held.expressions[0]
+            if all(self._output(c) is not None for c in test.find_all(exp.Column)):
+                met.tests.append(self._written(test))
 
     def _passed_on(self, base: Use) -> list[Use]:
         """The uses of the rows this reader, a relation itself, passes on."""
@@ -359,18 +460,21 @@ class _Reader:
                 outputs += self.outputs.items()
                 continue
             output = self._output(value)
-            # One it computes itself is nothing the relation returns.
             outputs.append(
                 (
                     projection.alias_or_name.lower(),
-                    output if output is not None else exp.Null(),
+                    output if output is not None else self._computed(value),
                 )
             )
+        merged = self._merged()
         return [
             Use(
                 base.tests + use.tests,
                 base.equated + use.equated,
+                base.present + use.present,
                 use.grouped,
+                merged + use.merged,
+                [self.select, *use.through],
             )
             for use in uses(self.select, outputs)
         ]
