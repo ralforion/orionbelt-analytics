@@ -1848,6 +1848,101 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
             True,
         ),
         (f"SELECT order_id FROM main.lines GROUP BY order_id, {FLOATS}", "TRUE", False),
+        # But not one that is cast on.
+        (
+            "SELECT order_id FROM main.lines "
+            "GROUP BY order_id, UNNEST([16777216::FLOAT::INT, 16777217])",
+            "TRUE",
+            True,
+        ),
+        (
+            "SELECT order_id FROM main.lines "
+            "GROUP BY order_id, UNNEST([0, item_id::INT])",
+            "TRUE",
+            True,
+        ),
+        # Several numbers of a range, however long it is, are equal to one.
+        *(
+            (
+                f"SELECT order_id, UNNEST(range(16777216, {end})) AS n "
+                "FROM main.lines GROUP BY order_id",
+                condition,
+                doubled,
+            )
+            for end in (16777248, 16777249)
+            for condition, doubled in (
+                ("i.n = 16777216::FLOAT", True),
+                ("i.n = (o.order_id * 0 + 16777216)::FLOAT", True),
+                ("i.n IN (16777216, 1::FLOAT)", True),
+                ("i.n BETWEEN 16777216::FLOAT AND 16777216", True),
+                ("i.n = 16777216", False),
+                ("i.n = 16777216::FLOAT::INT", False),
+                ("i.n = o.order_id * 0 + 16777216", False),
+            )
+        ),
+        (
+            "SELECT order_id FROM main.lines "
+            "GROUP BY order_id, UNNEST(range(16777216, 16777249)) "
+            "HAVING UNNEST(range(16777216, 16777249)) = 16777216::FLOAT",
+            "TRUE",
+            True,
+        ),
+        *(
+            (
+                "SELECT order_id, UNNEST(range(1, 41)) AS n "
+                "FROM main.lines GROUP BY order_id",
+                condition,
+                doubled,
+            )
+            for condition, doubled in (
+                ("i.n < 2", False),
+                ("i.n < 3", True),
+                ("40 <= i.n", False),
+                ("i.n >= 39", True),
+                ("i.n - 1 < 1", False),
+                ("i.n BETWEEN 3 AND 3.5", False),
+                ("i.n IN (3, 4)", True),
+                ("i.n > 3 AND i.n < 5", False),
+                ("i.n <> 1", True),
+                ("i.n = o.order_id::FLOAT", False),
+            )
+        ),
+        # A row number keeps apart what a DISTINCT would merge; a label does not.
+        *(
+            (f"SELECT DISTINCT z.order_id, {value} AS n FROM {UNITS_OF}", test, doubled)
+            for value, test, doubled in (
+                ("ROW_NUMBER() OVER ()", "TRUE", True),
+                ("ROW_NUMBER() OVER () + 1", "TRUE", True),
+                ("ROW_NUMBER() OVER (PARTITION BY z.order_id)", "i.n = 1", False),
+                ("ROW_NUMBER() OVER (PARTITION BY z.order_id)", "i.n <= 1", False),
+                ("NTILE(2) OVER (PARTITION BY z.order_id)", "TRUE", True),
+                ("random()", "TRUE", True),
+                ("COUNT(*) OVER ()", "TRUE", False),
+                ("RANK() OVER (ORDER BY z.order_id)", "TRUE", False),
+                ("RANK() OVER (ORDER BY z.n)", "TRUE", True),
+                ("'web'", "TRUE", False),
+                ("1", "TRUE", False),
+                ("'a' || 'b'", "TRUE", False),
+                ("CASE WHEN z.n > 0 THEN 'x' END", "TRUE", False),
+                ("CASE WHEN z.n > 1 THEN 'x' END", "TRUE", True),
+            )
+        ),
+        *(
+            (
+                f"SELECT DISTINCT{on} order_id, ROW_NUMBER() OVER ({keys}) AS rn "
+                "FROM main.lines GROUP BY order_id, item_id, UNNEST([1, 2])",
+                test,
+                doubled,
+            )
+            for on, keys, test, doubled in (
+                ("", "", "TRUE", True),
+                ("", "PARTITION BY order_id", "i.rn <= 1", False),
+                ("", "PARTITION BY item_id", "i.rn = 1", False),
+                (" ON (1, 2)", "", "TRUE", True),
+                (" ON (1)", "", "TRUE", False),
+            )
+        ),
+        (f"SELECT z.order_id, 'web' AS n FROM {UNITS_OF} GROUP BY 1, 2", "TRUE", False),
     ],
 )
 def test_what_a_reader_leaves_of_generated_rows(
@@ -1888,6 +1983,22 @@ def test_a_group_of_a_generated_value_holds_one_row(
     assert all(rows == orders for rows, orders in counts) is (right is not False)
     sql = f"SELECT i.n, SUM(o.total) {joined}"
     assert validator.validate(sql, "duckdb").is_valid is (right is True), sql
+
+
+def test_what_cannot_be_followed_counts_as_repeated(
+    typed: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN (SELECT order_id FROM main.lines "
+        "GROUP BY order_id, UNNEST([1])) i ON i.order_id = o.order_id"
+    )
+    assert typed[1].validate(sql, "duckdb").is_valid
+
+    def fails(*_: Any) -> Any:
+        raise TypeError("a value that was not reckoned with")
+
+    monkeypatch.setattr("src.derived_inlining._steps_left", fails)
+    assert not typed[1].validate(sql, "duckdb").is_valid
 
 
 @pytest.mark.parametrize("rows", [30, 365, 1000])

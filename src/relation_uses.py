@@ -12,12 +12,13 @@ differ in, or by grouping by it. That an output is only read says nothing:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from sqlglot import exp
 
-from .constant_values import UNKNOWN, value_of
+from .constant_values import UNKNOWN, is_volatile_call, may_round, value_of
 from .group_grain import ROW_GENERATORS
 
 #: The outputs of a relation by the name a reader knows them by, and what each
@@ -26,6 +27,20 @@ Outputs = list[tuple[str, exp.Expr]]
 
 #: Aggregates a repeated row does not change.
 _REPEATABLE = (exp.Max, exp.Min, exp.AnyValue)
+
+
+#: Aggregates that are one value for all rows of a window equal in its keys.
+_SETTLED = (
+    exp.Sum,
+    exp.Count,
+    exp.Avg,
+    exp.Min,
+    exp.Max,
+    exp.Rank,
+    exp.DenseRank,
+    exp.PercentRank,
+    exp.CumeDist,
+)
 
 
 @dataclass
@@ -41,6 +56,8 @@ class Use:
     equated: list[exp.Expr] = field(default_factory=list)
     #: Those of them that are not NULL then: all but by IS NOT DISTINCT FROM.
     present: list[exp.Expr] = field(default_factory=list)
+    #: Those equated with what may be a FLOAT: two numbers may be equal to it.
+    rounded: list[exp.Expr] = field(default_factory=list)
     #: The outputs the reader groups by.
     grouped: list[exp.Expr] = field(default_factory=list)
     #: The keys of each grouping or DISTINCT on the way: rows that are equal in
@@ -87,6 +104,26 @@ def equalities(test: exp.Expr) -> Iterator[tuple[exp.Expr, exp.Expr]]:
     yield right.unnest(), left.unnest()
 
 
+def settling(keys: Iterable[exp.Expr]) -> Iterator[exp.Expr]:
+    """*keys*, for each window that is one value per key of its own, those.
+
+    ``COUNT(*) OVER (PARTITION BY k)`` is the same in each row of one *k*;
+    ``ROW_NUMBER()`` is not.
+    """
+    for key in keys:
+        window = key.unnest()
+        if (
+            isinstance(window, exp.Window)
+            and isinstance(window.this, _SETTLED)
+            and not window.args.get("spec")
+        ):
+            yield from window.args.get("partition_by") or []
+            order = window.args.get("order")
+            yield from [o.this for o in order.expressions] if order else []
+        else:
+            yield key
+
+
 def _renamed(outputs: Outputs, alias: exp.Expr | None) -> Outputs:
     """*outputs* under the column names of *alias*: ``AS i(a, b)``."""
     columns = alias.args.get("columns") if isinstance(alias, exp.TableAlias) else None
@@ -97,8 +134,11 @@ def _renamed(outputs: Outputs, alias: exp.Expr | None) -> Outputs:
     return [(name, value) for name, (_, value) in zip(names, outputs, strict=False)]
 
 
-def uses(query: exp.Expr, outputs: Outputs) -> list[Use]:
-    """Each use the statement *query* stands in makes of its rows."""
+def uses(query: exp.Expr, outputs: Outputs, exact: Collection[str]) -> list[Use]:
+    """Each use the statement *query* stands in makes of its rows.
+
+    *exact* are the names of the columns that hold no FLOAT nor DOUBLE.
+    """
     root = _root(query)
     first = root
     while isinstance(first, (exp.SetOperation, exp.Subquery)):
@@ -114,9 +154,9 @@ def uses(query: exp.Expr, outputs: Outputs) -> list[Use]:
         outputs = _renamed(outputs, holder.args.get("alias"))
         found = []
         for table in _readings(holder):
-            found += _used_as(table, outputs)
+            found += _used_as(table, outputs, exact)
         return found
-    return _used_as(root, outputs)
+    return _used_as(root, outputs, exact)
 
 
 def _readings(cte: exp.CTE) -> Iterator[exp.Table]:
@@ -145,12 +185,32 @@ def _by_name(query: exp.Expr) -> bool:
     return False
 
 
-def _used_as(relation: exp.Expr, outputs: Outputs) -> list[Use]:
+def _used_as(relation: exp.Expr, outputs: Outputs, exact: Collection[str]) -> list[Use]:
     """The uses the SELECT that reads *relation* makes of it."""
     reader = relation.find_ancestor(exp.Select)
     if reader is None or not isinstance(relation.parent, (exp.From, exp.Join)):
         return [Use()]
-    return _Reader(reader, relation, outputs).uses()
+    return _Reader(reader, relation, outputs, exact).uses()
+
+
+class _Equality(NamedTuple):
+    """An output, and the value from elsewhere a test requires it to equal."""
+
+    output: exp.Expr
+    #: The relations the value is read from.
+    sources: set[str]
+    #: Whether it is not NULL then.
+    present: bool
+    #: Whether it may be rounded to it.
+    rounded: bool
+
+
+def _differs(key: exp.Expr) -> bool:
+    """Whether *key* may be another value in rows that are otherwise equal."""
+    return any(
+        isinstance(part, (exp.Window, exp.Anonymous)) or is_volatile_call(part)
+        for part in key.walk()
+    )
 
 
 @dataclass
@@ -158,17 +218,20 @@ class _Met:
     """The conditions of a reader that a row of the relation passes."""
 
     tests: list[exp.Expr] = field(default_factory=list)
-    #: An output, the relations the value it equals is read from, and whether
-    #: it is not NULL then.
-    equated: list[tuple[exp.Expr, set[str], bool]] = field(default_factory=list)
+    equated: list[_Equality] = field(default_factory=list)
 
 
 class _Reader:
     """A SELECT that reads a relation, and what it asks of its outputs."""
 
     def __init__(
-        self, select: exp.Select, relation: exp.Expr, outputs: Outputs
+        self,
+        select: exp.Select,
+        relation: exp.Expr,
+        outputs: Outputs,
+        exact: Collection[str],
     ) -> None:
+        self.exact = exact
         self.select = select
         self.relation = relation
         self.name = relation.alias_or_name.lower()
@@ -236,7 +299,10 @@ class _Reader:
                     present = not isinstance(test, exp.NullSafeEQ) or (
                         value_of(other) not in (None, UNKNOWN)
                     )
-                    met.equated.append((output, self._sources(other), present))
+                    rounded = may_round(other, self.exact)
+                    met.equated.append(
+                        _Equality(output, self._sources(other), present, rounded)
+                    )
             met.tests.append(self._written(test))
 
     def _met(self, owners: set[str]) -> _Met:
@@ -261,7 +327,10 @@ class _Reader:
                     output = self.outputs.get(name.name.lower())
                     if output is not None:
                         source = self.before if ours else {join.alias_or_name.lower()}
-                        met.equated.append((output, set(source), True))
+                        rounded = may_round(exp.column(name.name), self.exact)
+                        met.equated.append(
+                            _Equality(output, set(source), True, rounded)
+                        )
         return met
 
     def _use(self, met: _Met, owners: set[str]) -> Use:
@@ -271,19 +340,20 @@ class _Reader:
         the one relation that is aggregated: ``i.n = z.v`` of a *z* joined by
         it leaves as many rows as *z* has values.
         """
-        later = [sources - self.before for _, sources, _ in met.equated]
+        later = [equality.sources - self.before for equality in met.equated]
         named = set().union(*later)
         one = owners if len(owners) == 1 else named if len(named) == 1 else set()
         fixed = [
-            (output, present)
-            for (output, _, present), sources in zip(met.equated, later, strict=True)
+            equality
+            for equality, sources in zip(met.equated, later, strict=True)
             if sources <= one
         ]
         return Use(
-            list(met.tests),
-            [output for output, _ in fixed],
-            [output for output, present in fixed if present],
-            [key for key in map(self._own, self._keys()) if key is not None],
+            tests=list(met.tests),
+            equated=[equality.output for equality in fixed],
+            present=[equality.output for equality in fixed if equality.present],
+            rounded=[equality.output for equality in fixed if equality.rounded],
+            grouped=[key for key in map(self._own, self._keys()) if key is not None],
         )
 
     def _own(self, node: exp.Expr) -> exp.Expr | None:
@@ -319,11 +389,16 @@ class _Reader:
         group = self.select.args.get("group")
         if group is None:
             return []
-        projections = self.select.selects
-        named = {p.alias.lower(): p.unalias() for p in projections if p.alias}
         keys = list(group.expressions)
         if group.args.get("all"):
+            projections = self.select.selects
             keys += [p.unalias() for p in projections if p.find(exp.AggFunc) is None]
+        return self._placed(keys)
+
+    def _placed(self, keys: list[exp.Expr]) -> list[exp.Expr]:
+        """*keys*, each that is a position or an alias as the output it names."""
+        projections = self.select.selects
+        named = {p.alias.lower(): p.unalias() for p in projections if p.alias}
         found = []
         for key in keys:
             if isinstance(key, exp.Literal) and key.is_int:
@@ -347,18 +422,20 @@ class _Reader:
         if distinct is not None:
             on = distinct.args.get("on")
             merged.append(
-                list(on.expressions)
+                self._placed(list(on.expressions))
                 if on
                 else [output.unalias() for output in self.select.selects]
             )
         return [
             [
                 self._output(key) or self._computed(key)
-                for key in keys
-                if self._reads(key) or not self._sources(key) <= self.before
+                for key in settling(keys)
+                if self._reads(key)
+                or not self._sources(key) <= self.before
+                or _differs(key)
             ]
             for keys in merged
-            if not any(key.is_star or isinstance(key, exp.Literal) for key in keys)
+            if not any(key.is_star for key in keys)
         ]
 
     def _aggregates(self) -> list[exp.AggFunc]:
@@ -469,12 +546,13 @@ class _Reader:
         merged = self._merged()
         return [
             Use(
-                base.tests + use.tests,
-                base.equated + use.equated,
-                base.present + use.present,
-                use.grouped,
-                merged + use.merged,
-                [self.select, *use.through],
+                tests=base.tests + use.tests,
+                equated=base.equated + use.equated,
+                present=base.present + use.present,
+                rounded=base.rounded + use.rounded,
+                grouped=use.grouped,
+                merged=merged + use.merged,
+                through=[self.select, *use.through],
             )
-            for use in uses(self.select, outputs)
+            for use in uses(self.select, outputs, self.exact)
         ]

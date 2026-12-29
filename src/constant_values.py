@@ -11,7 +11,7 @@ two. What is not worked out here is :data:`UNKNOWN`.
 """
 
 import struct
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any
 
@@ -74,6 +74,32 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 _UNKNOWN_VALUE = "unknown_value"
 
 
+_CONDITIONS: tuple[type[exp.Expr], ...] = (
+    exp.Boolean,
+    exp.Not,
+    exp.And,
+    exp.Or,
+    exp.Between,
+    exp.In,
+    exp.Is,
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+    *_COMPARISONS,
+)
+
+#: The types of numbers, each after those that are cast to it beside it.
+_NUMBERS = ("int", "decimal", "float", "double")
+_KINDS: tuple[tuple[Collection[Any], str], ...] = (
+    (exp.DataType.INTEGER_TYPES, "int"),
+    ((exp.DataType.Type.DECIMAL,), "decimal"),
+    ((exp.DataType.Type.FLOAT,), "float"),
+    ((exp.DataType.Type.DOUBLE,), "double"),
+    ((exp.DataType.Type.BOOLEAN,), "bool"),
+    (exp.DataType.TEXT_TYPES, "text"),
+    (exp.DataType.TEMPORAL_TYPES, "time"),
+)
+
+
 class _Single(Decimal):
     """A FLOAT: what it is compared or computed with is rounded as it is."""
 
@@ -83,16 +109,130 @@ def _single(value: Decimal) -> _Single:
     return _Single(struct.unpack("f", struct.pack("f", float(value)))[0])
 
 
-def _is_float(node: exp.Expr) -> bool:
-    """Whether *node* casts anything to FLOAT: a NULL is one of a type too."""
+def kind_of(node: exp.Expr) -> str | None:
+    """The type *node* is of whatever it holds, None where it does not say.
+
+    "int", "decimal", "float" (of 24 bits), "double", "bool", "text", "time" or,
+    for a bare NULL, "null". A column, or a call that is not known, has none.
+    """
+    if node.meta.get(_UNKNOWN_VALUE):
+        return None
+    if isinstance(node, (exp.Paren, exp.Alias, exp.Ordered)):
+        return kind_of(node.this)
+    # What a bare NULL is computed to is of a type of its own.
+    if isinstance(node, (exp.Neg, exp.Abs)):
+        kind = kind_of(node.this)
+        return kind if kind in _NUMBERS else None
+    if isinstance(node, exp.Null):
+        return "null"
+    if isinstance(node, exp.Literal):
+        if node.is_string:
+            return "text"
+        if node.is_int:
+            return "int"
+        return "double" if "e" in node.this.lower() else "decimal"
+    if isinstance(node, exp.Cast):
+        to = node.to.this
+        return next((kind for kinds, kind in _KINDS if to in kinds), None)
+    if isinstance(node, exp.Sign):
+        return "int"
+    if isinstance(node, _CONDITIONS):
+        return "bool"
+    if isinstance(node, (exp.Lower, exp.Upper, exp.Concat)):
+        return "text"
+    if isinstance(node, exp.DPipe):
+        kinds = {kind_of(node.this), kind_of(node.expression)}
+        return "text" if "text" in kinds and not kinds & {"null", None} else None
+    if type(node) in _ARITHMETIC:
+        sides = [node.this, node.expression]
+        if "null" in map(kind_of, sides):
+            return None
+        kind = common_kind(sides)
+        return kind if kind in _NUMBERS else None
+    if isinstance(node, exp.Coalesce):
+        return common_kind([node.this, *node.expressions])
+    if isinstance(node, (exp.Case, exp.If)):
+        return common_kind([value for _, value in _branches(node)])
+    return None
+
+
+def common_kind(nodes: Iterable[exp.Expr]) -> str | None:
+    """The type *nodes* are cast to beside each other, None if not known."""
+    kinds = {kind_of(node) for node in nodes} - {"null"}
+    if not kinds:
+        return "null"
+    if len(kinds) == 1:
+        return kinds.pop()
+    if kinds == {"bool", "int"}:
+        return "int"
+    if not kinds <= set(_NUMBERS):
+        # Text beside a number is read as one, where it is written out.
+        return None
+    return max((kind for kind in kinds if kind is not None), key=_NUMBERS.index)
+
+
+def rounds(*nodes: exp.Expr) -> bool:
+    """Whether *nodes* may be compared as FLOATs, two of them then as one."""
+    return common_kind(nodes) in ("float", None)
+
+
+def may_round(node: exp.Expr, exact: Collection[str]) -> bool:
+    """Whether what is compared with *node* may be rounded for it.
+
+    *exact* are the columns that hold no FLOAT nor DOUBLE, lower-cased.
+    """
+    kind = kind_of(node)
+    if kind is not None:
+        return kind in ("float", "double")
     return any(
-        cast.to.find(exp.DataType) is not None
-        and any(
-            kind.this == exp.DataType.Type.FLOAT
-            for kind in cast.to.find_all(exp.DataType)
-        )
-        for cast in node.find_all(exp.Cast)
+        (isinstance(part, exp.Column) and part.name.lower() not in exact)
+        or isinstance(part, exp.Anonymous)
+        or (isinstance(part, exp.Cast) and kind_of(part) in ("float", "double", None))
+        for part in node.walk()
     )
+
+
+def _branches(node: exp.Expr) -> list[tuple[exp.Expr | None, exp.Expr]]:
+    """What a CASE or IF returns, each with its condition, None for the rest."""
+    if isinstance(node, exp.Case):
+        found = [(when.this, when.args["true"]) for when in node.args.get("ifs") or []]
+        default = node.args.get("default")
+    else:
+        found, default = [(node.this, node.args["true"])], node.args.get("false")
+    return [*found, (None, default if default is not None else exp.Null())]
+
+
+def _chosen(node: exp.Expr) -> Any:
+    """The value of a CASE or IF, as the type its branches are cast to."""
+    of = node.this if isinstance(node, exp.Case) else None
+    for condition, value in _branches(node):
+        passes: Any = True
+        if condition is None:
+            pass
+        elif of is None:
+            passes = _truth(value_of(condition))
+        else:
+            by = rounds(of, condition)
+            passes = _compared(exp.EQ, value_of(of), value_of(condition), by)
+        if passes is UNKNOWN:
+            return UNKNOWN
+        if passes:
+            return _as_kind(value, kind_of(node))
+    return None
+
+
+def _as_kind(node: exp.Expr, kind: str | None) -> Any:
+    """The value of *node* where what is beside it makes it one of *kind*."""
+    value = value_of(node)
+    if value is None or value is UNKNOWN or kind_of(node) == kind:
+        return UNKNOWN if kind is None else value
+    if kind == "float":
+        return _cast(value, exp.DataType.build("float"), False, False)
+    if kind == "double":
+        return _cast(value, exp.DataType.build("double"), False, False)
+    if kind in ("int", "decimal"):
+        return Decimal(value)
+    return UNKNOWN
 
 
 def _is_whole(value: Decimal) -> bool:
@@ -155,15 +295,6 @@ def _cast(value: Any, to: exp.DataType, tries: bool, whole_text: bool) -> Any:
     return UNKNOWN
 
 
-def _is_integer(node: exp.Expr) -> bool:
-    """Whether *node* is written as an integer, or cast to one."""
-    if isinstance(node, (exp.Paren, exp.Neg)):
-        return _is_integer(node.this)
-    if isinstance(node, exp.Cast):
-        return node.to.this in _BITS
-    return isinstance(node, exp.Literal) and node.is_int
-
-
 def value_of(node: exp.Expr) -> Any:
     """The value of *node*: a Decimal, text, a bool, None for NULL, or UNKNOWN."""
     if node.meta.get(_UNKNOWN_VALUE):
@@ -183,7 +314,7 @@ def value_of(node: exp.Expr) -> Any:
             return UNKNOWN
     if isinstance(node, exp.Cast):
         tries = isinstance(node, exp.TryCast)
-        return _cast(value_of(node.this), node.to, tries, _is_integer(node.this))
+        return _cast(value_of(node.this), node.to, tries, kind_of(node.this) == "int")
     if isinstance(node, (exp.And, exp.Or)):
         sides = [_truth(value_of(side)) for side in (node.this, node.expression)]
         decides = isinstance(node, exp.Or)
@@ -193,20 +324,21 @@ def value_of(node: exp.Expr) -> Any:
             return UNKNOWN
         return None if None in sides else not decides
     if isinstance(node, exp.Coalesce):
-        values = [value_of(part) for part in (node.this, *node.expressions)]
-        held = [value for value in values if value is not None]
-        if len({type(value) for value in held}) > 1 or (
-            _is_float(node) and not any(isinstance(v, _Single) for v in held)
-        ):
-            # Cast to one type.
-            return UNKNOWN
-        return held[0] if held else None
+        for part in (node.this, *node.expressions):
+            if value_of(part) is not None:
+                return _as_kind(part, kind_of(node))
+        return None
+    if isinstance(node, (exp.Case, exp.If)):
+        return _chosen(node)
+    if isinstance(node, (exp.DPipe, exp.Concat)):
+        return _joined(node)
     if isinstance(node, exp.Between):
-        value, low, high = (value_of(node.args[arg]) for arg in ("this", "low", "high"))
-        rounds = _is_float(node)
+        parts = [node.args[arg] for arg in ("this", "low", "high")]
+        value, low, high = map(value_of, parts)
+        by = rounds(*parts)
         sides = [
-            _compared(exp.GTE, value, low, rounds),
-            _compared(exp.LTE, value, high, rounds),
+            _compared(exp.GTE, value, low, by),
+            _compared(exp.LTE, value, high, by),
         ]
         if False in sides:
             return False
@@ -224,7 +356,8 @@ def value_of(node: exp.Expr) -> Any:
             return UNKNOWN
         equal: Any = left is right
         if left is not None and right is not None:
-            equal = _compared(exp.EQ, left, right, _is_float(node))
+            by = rounds(node.this, node.expression)
+            equal = _compared(exp.EQ, left, right, by)
         if equal is UNKNOWN or isinstance(node, exp.NullSafeEQ):
             return equal
         return not equal
@@ -235,13 +368,25 @@ def value_of(node: exp.Expr) -> Any:
 
 def _any_equal(node: exp.In) -> Any:
     """The value of ``x IN (a, b)``, all cast to one type."""
-    value, rounds = value_of(node.this), _is_float(node)
-    found = [_compared(exp.EQ, value, value_of(o), rounds) for o in node.expressions]
+    value, by = value_of(node.this), rounds(node.this, *node.expressions)
+    found = [_compared(exp.EQ, value, value_of(o), by) for o in node.expressions]
     if True in found:
         return True
     if UNKNOWN in found:
         return UNKNOWN
     return None if None in found else False
+
+
+def _joined(node: exp.Expr) -> Any:
+    """The value of ``a || b`` or ``CONCAT(a, b)``."""
+    joins = isinstance(node, exp.Concat)
+    parts = node.expressions if joins else [node.this, node.expression]
+    values = [value_of(part) for part in parts]
+    if joins and node.args.get("coalesce"):
+        values = ["" if value is None else value for value in values]
+    if not all(value is None or isinstance(value, str) for value in values):
+        return UNKNOWN
+    return None if None in values else "".join(values)
 
 
 def _unary(node: exp.Expr, value: Any) -> Any:
@@ -269,15 +414,16 @@ def _binary(node: exp.Expr, left: Any, right: Any) -> Any:
     if left is None or right is None:
         return None
     if type(node) in _COMPARISONS:
-        return _compared(type(node), left, right, _is_float(node))
+        by = rounds(node.this, node.expression)
+        return _compared(type(node), left, right, by)
     # A fraction may be a DOUBLE, and 0.1 + 0.2 then not 0.3.
     if all(type(value) is Decimal and _is_whole(value) for value in (left, right)):
         return _number(_ARITHMETIC[type(node)](left, right))
     return UNKNOWN
 
 
-def _compared(kind: type[exp.Expr], left: Any, right: Any, rounds: bool) -> Any:
-    """How two values compare; where one *rounds*, only if it does not matter."""
+def _compared(kind: type[exp.Expr], left: Any, right: Any, by_float: bool) -> Any:
+    """How two values compare; as FLOATs, only if the rounding does not matter."""
     if left is UNKNOWN or right is UNKNOWN:
         return UNKNOWN
     if left is None or right is None:
@@ -287,7 +433,7 @@ def _compared(kind: type[exp.Expr], left: Any, right: Any, rounds: bool) -> Any:
         # TRUE is 1.
         left, right = (Decimal(v) if isinstance(v, bool) else v for v in (left, right))
         found = compare(left, right)
-        if rounds and compare(_single(left), _single(right)) != found:
+        if by_float and compare(_single(left), _single(right)) != found:
             return UNKNOWN
         return found
     if left == right and kind in (exp.EQ, exp.NEQ):
@@ -328,7 +474,7 @@ def same_value(left: exp.Expr, right: exp.Expr) -> bool:
 
 
 def other_value(
-    left: exp.Expr, right: exp.Expr, exact: Collection[str], rounds: bool
+    left: exp.Expr, right: exp.Expr, exact: Collection[str], rounded: bool
 ) -> bool:
     """Whether two expressions over one row are known to be two values.
 
@@ -339,27 +485,28 @@ def other_value(
         right: The other.
         exact: The columns that hold an exact number in this row, lower-cased.
             In another ``x`` and ``x + 1`` may be one: both NULL, or a FLOAT.
-        rounds: Whether they may be compared with a FLOAT, and be one value to it.
+        rounded: Whether they may be compared with a FLOAT, and be one value to it.
     """
     a, b = value_of(left), value_of(right)
     if a is not UNKNOWN and b is not UNKNOWN:
         if a is None or b is None:
             # A value of its own to a grouping, and no match to a join.
             return a is not b
-        return _compared(exp.EQ, a, b, rounds) is False
-    (base, more), (other, by) = _offset(left), _offset(right)
+        return _compared(exp.EQ, a, b, rounded) is False
+    (base, more), (other, by) = offset(left), offset(right)
     return (
-        more != by
+        not rounded
+        and more != by
         and isinstance(base, exp.Column)
         and base.name.lower() in exact
         and same_value(base, other)
     )
 
 
-def _offset(node: exp.Expr) -> tuple[exp.Expr, Decimal]:
+def offset(node: exp.Expr) -> tuple[exp.Expr, Decimal]:
     """*node* as an expression and the whole number added to it."""
     node = node.unnest()
-    if isinstance(node, (exp.Add, exp.Sub)) and _is_integer(node.expression):
+    if isinstance(node, (exp.Add, exp.Sub)) and kind_of(node.expression) == "int":
         by = value_of(node.expression)
         if isinstance(by, Decimal) and not node.meta.get(_UNKNOWN_VALUE):
             return node.this.unnest(), -by if isinstance(node, exp.Sub) else by
@@ -372,37 +519,60 @@ def _of_one_type(held: list[exp.Expr]) -> list[exp.Expr]:
     ``[16777216::FLOAT, 16777217]`` holds one number twice. Where the type is
     not known, only that they are one expression, or small integers, is.
     """
-    values = [value_of(element) for element in held]
-    if len(held) < 2 or all(isinstance(value, (str, type(None))) for value in values):
+    kind = common_kind(held)
+    if len(held) < 2 or kind not in ("float", None):
         return held
+    if kind == "float":
+        held = [
+            element if kind_of(element) == kind else exp.cast(element, "float")
+            for element in held
+        ]
+    values = [value_of(element) for element in held]
     open_ = [e for e, value in zip(held, values, strict=True) if value is UNKNOWN]
-    if not open_:
-        if not any(map(_is_float, held)):
-            return held
-        double = any(
-            cast.to.is_type(exp.DataType.Type.DOUBLE)
-            for element in held
-            for cast in element.find_all(exp.Cast)
-        ) or any(
-            "e" in number.this.lower()
-            for element in held
-            for number in element.find_all(exp.Literal)
-            if not number.is_string
-        )
-        return held if double else [exp.cast(element, "float") for element in held]
-    bases = [_offset(element)[0] for element in open_]
-    alone = all(base == bases[0] for base in bases)
+    if kind is None and not open_ and all(isinstance(value, str) for value in values):
+        return held
+    bases = [offset(element)[0] for element in open_]
+    alone = kind is None and all(base == bases[0] for base in bases)
     for element, value in zip(held, values, strict=True):
-        small = _is_integer(element) and abs(value) <= _MOST_IN_SINGLE
-        alone = alone and (value is None or value is UNKNOWN or small)
-        if value is not None and value is not UNKNOWN and not small:
+        if value is None or value is UNKNOWN or kind == "float":
+            continue
+        small = kind_of(element) == "int" and abs(value) <= _MOST_IN_SINGLE
+        alone = alone and small
+        if not small:
             element.meta[_UNKNOWN_VALUE] = True
-    if not alone or any(map(_is_float, held)):
+    if not alone:
         # x and x + 1 are one FLOAT.
         for element in open_:
-            if _offset(element)[1]:
+            if offset(element)[1]:
                 element.meta[_UNKNOWN_VALUE] = True
     return held
+
+
+def span(argument: exp.Expr) -> tuple[int, int] | None:
+    """The first and last integer of a written range, however long it is."""
+    while isinstance(argument, exp.Paren):
+        argument = argument.this
+    if not isinstance(argument, exp.GenerateSeries) or argument.args.get("step"):
+        return None
+    start, end = argument.args.get("start"), argument.args.get("end")
+    first = value_of(start) if start is not None else UNKNOWN
+    last = value_of(end) if end is not None else UNKNOWN
+    if not isinstance(first, Decimal) or not isinstance(last, Decimal):
+        return None
+    if not _is_whole(first) or not _is_whole(last):
+        return None
+    return int(first), int(last) - bool(argument.args.get("is_end_exclusive"))
+
+
+def is_told_apart(series: exp.Expr) -> bool:
+    """Whether a FLOAT holds each value of a range, or they are no numbers."""
+    held = span(series)
+    if held is not None:
+        return max(map(abs, held)) <= _MOST_IN_SINGLE
+    bounds = [series.args.get(arg) for arg in ("start", "end")]
+    return isinstance(series.args.get("step"), exp.Interval) or any(
+        bound is not None and kind_of(bound) == "time" for bound in bounds
+    )
 
 
 def elements(argument: exp.Expr) -> list[exp.Expr] | None:
@@ -434,19 +604,14 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
             return None
         kind = type(argument)
         return [kind(this=e, to=to.expressions[0].copy()) for e in held]
-    if isinstance(argument, exp.GenerateSeries) and not argument.args.get("step"):
-        start, end = argument.args.get("start"), argument.args.get("end")
-        first = value_of(start) if start is not None else UNKNOWN
-        last = value_of(end) if end is not None else UNKNOWN
-        if not isinstance(first, Decimal) or not isinstance(last, Decimal):
-            return None
-        last -= bool(argument.args.get("is_end_exclusive"))
-        if first == int(first) and last == int(last) and last - first < _LONGEST_RANGE:
-            return [_literal(n) for n in range(int(first), int(last) + 1)]
+    held_in = span(argument)
+    if held_in is not None and held_in[1] - held_in[0] < _LONGEST_RANGE:
+        return [literal(n) for n in range(held_in[0], held_in[1] + 1)]
     return None
 
 
-def _literal(value: int) -> exp.Expr:
+def literal(value: int) -> exp.Expr:
+    """*value* as it is written."""
     return exp.Literal.number(value)
 
 
