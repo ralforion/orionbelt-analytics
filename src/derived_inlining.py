@@ -862,11 +862,15 @@ def _write_placed_keys(select: exp.Select) -> None:
                 key.replace(output.copy())
 
 
-def _picked_by(tests: Iterable[exp.Expr]) -> list[exp.Expr] | None:
+def _picked_by(
+    tests: Iterable[exp.Expr], own: list[exp.Window], by_reader: bool = False
+) -> list[exp.Expr] | None:
     """What *tests* leave one row per value of: ``ROW_NUMBER() OVER (...) = 1``.
 
     The keys of its PARTITION BY. None where no row number is compared so, and
-    of one whose keys have a generator: each repeat is a row of its own then.
+    of one whose keys have a generator or a window: each repeat may be a row
+    of its own then. *own* are the windows of the relation itself; its rows
+    are numbered by one of them or, *by_reader*, by one that is not.
     """
     for test in tests:
         for number, bound in _bounds(test):
@@ -874,9 +878,12 @@ def _picked_by(tests: Iterable[exp.Expr]) -> list[exp.Expr] | None:
                 isinstance(number, exp.Window)
                 and isinstance(number.this, exp.RowNumber)
                 and bound <= 1
+                and (number not in own) is by_reader
             ):
                 keys = list(number.args.get("partition_by") or [])
-                if not _generators_in(keys):
+                if not _generators_in(keys) and not any(
+                    key.find(exp.Window) for key in keys
+                ):
                     return keys
     return None
 
@@ -924,36 +931,54 @@ def _leaves_one(
     among: list[exp.Expr],
     use: Use,
     having: list[exp.Expr],
+    exact: Collection[str],
     dialect: str,
 ) -> bool:
     """Whether *use* reads one at most of the rows the generators *among* make.
 
     Or one per group it makes. *keys* are what tells those rows apart, None if
-    each is a row whatever it holds. *having* are the tests they pass first.
+    each is a row whatever it holds. *having* are the tests they pass first,
+    *exact* the columns that hold an exact number or NULL.
     """
 
     def ours(nodes: Iterable[exp.Expr]) -> list[exp.Expr]:
         return [n for n in nodes if any(g in among for g in _own_generators(n))]
 
     # Equated with a value of the row it is joined to, one of them is met.
+    matched = ours(use.present)
     grouped = ours([*use.grouped, *use.equated])
     tests = ours([*use.tests, *having])
+    merged = [*([keys] if keys is not None else []), *use.merged]
     rows = _longest(among, dialect)
     if rows is not None:
         steps = _steps_left(tests, rows, dialect)
-        read = [
-            (
-                [_at_step(key, step, dialect) for key in keys or []],
-                [_at_step(output, step, dialect) for output in grouped],
+        present = {
+            column.name.lower() for column in use.present if type(column) is exp.Column
+        }
+
+        def at(nodes: list[exp.Expr]) -> list[list[exp.Expr]]:
+            return [[_at_step(node, step, dialect) for node in nodes] for step in steps]
+
+        merging = [at(row) for row in merged]
+        matching, grouping = at(matched), at(grouped)
+
+        def one(first: int, second: int) -> bool:
+            """Whether two of them are one row, in two groups, or not both read."""
+            return (
+                any(
+                    other_value(a, b, exact, True)
+                    for a, b in zip(matching[first], matching[second], strict=True)
+                )
+                or any(
+                    other_value(a, b, present & set(exact), n >= len(ours(use.grouped)))
+                    for n, (a, b) in enumerate(
+                        zip(grouping[first], grouping[second], strict=True)
+                    )
+                )
+                or any(all(map(same_value, r[first], r[second])) for r in merging)
             )
-            for step in steps
-        ]
-        # Any two of them are one row, or in two groups.
-        return all(
-            any(map(other_value, group, other_group))
-            or (keys is not None and all(map(same_value, row, other)))
-            for (row, group), (other, other_group) in combinations(read, 2)
-        )
+
+        return all(one(*pair) for pair in combinations(range(len(steps)), 2))
     fixed = [
         *(output for output in use.equated if _own_generators(output)),
         *(
@@ -964,10 +989,21 @@ def _leaves_one(
         ),
         *grouped,
     ]
-    if keys is not None:
-        return all(_is_one_of(key, fixed) for key in keys)
-    # Rows nothing merged differ in it only where each value comes once.
-    return any(_is_series(output.unnest()) for output in fixed)
+    if any(
+        all(
+            _is_one_of(key, fixed) or (not ours([key]) and same_value(key, key))
+            for key in row
+        )
+        for row in merged
+    ):
+        return True
+    # Rows nothing merged differ in it only where each value comes once: but
+    # for the NULLs past its end, where another list is longer.
+    return keys is None and any(
+        _is_series(output.unnest())
+        and (output in matched or all(node == output.unnest() for node in among))
+        for output in fixed
+    )
 
 
 def _is_series(node: exp.Expr) -> bool:
@@ -1034,7 +1070,31 @@ class _Rows(Enum):
     REPEATED = "repeated"
 
 
-def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
+def _exact_columns(select: exp.Select, kinds: Kinds | None) -> set[str]:
+    """The columns that hold an exact number in each table with one of the name.
+
+    None where *select* reads anything but tables.
+    """
+    ctes = {cte.alias_or_name.lower() for cte in select.root().find_all(exp.CTE)}
+    read = [holder.this for holder in _relation_holders(select)]
+    if any(
+        not isinstance(table, exp.Table)
+        or (not table.db and table.name.lower() in ctes)
+        for table in read
+    ):
+        return set()
+    exact: dict[str, bool] = {}
+    for tables in (kinds or {}).values():
+        for columns in tables.values():
+            for name, kind in columns.items():
+                name = name.lower()
+                exact[name] = exact.get(name, True) and kind.startswith("exact")
+    return {name for name, known in exact.items() if known}
+
+
+def _take_generators(
+    query: exp.Expr, dialect: str, kinds: Kinds | None = None
+) -> tuple[_Rows | None, list[exp.Select]]:
     """Take the row generators out of *query*'s keys, and say what they leave.
 
     The generators of a grouping run before HAVING, QUALIFY and those of the
@@ -1043,7 +1103,7 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
     that are equal again. Rows still several are so for each use of the
     relation (:func:`uses`) that does not leave one of them; and where one is
     left per grouping key, the use has to fix those keys. None without any
-    generator.
+    generator. And the relations that pass on several of them.
     """
     inner = _sorted_query(query)
     select = inner if isinstance(inner, exp.Select) else None
@@ -1052,7 +1112,7 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
     ordering = _keys_generating(query, "order")
     if select is None:
         if not ordering:
-            return None
+            return None, []
         rows = _longest(_generators_in(ordering), dialect)
         _set_keys(
             query,
@@ -1060,15 +1120,14 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
             _in_step(ordering, [0], dialect) if rows == 1 else None,
             False,
         )
-        return {0: _Rows.NONE, 1: _Rows.ONE}.get(
-            2 if rows is None else rows, _Rows.REPEATED
-        )
+        several = 2 if rows is None else rows
+        return {0: _Rows.NONE, 1: _Rows.ONE}.get(several, _Rows.REPEATED), []
     outputs = [output.unalias() for output in select.selects]
     grouping = _keys_generating(query, "group")
     distinct = select.args.get("distinct")
     on = _keys_generating(inner, "distinct")
     if not (grouping or on or ordering or _generators_in(outputs)):
-        return None
+        return None, []
     named = {o.alias_or_name.lower(): o.unalias() for o in select.selects}
 
     def written(clause: str) -> list[exp.Expr]:
@@ -1085,12 +1144,12 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
 
     having = written("having")
     if any(value_of(test) in (False, None) for test in having):
-        return _Rows.NONE
+        return _Rows.NONE, []
     grouped = _generators_in(grouping)
     rows = _longest(grouped, dialect)
     steps = None if rows is None else _steps_left(having, rows, dialect)
     if steps == []:
-        return _Rows.NONE
+        return _Rows.NONE, []
     groups = _in_step(grouping, steps, dialect)
 
     def runs_after(node: exp.Expr) -> bool:
@@ -1104,7 +1163,7 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
     ]
     longest = _longest(sorting, dialect)
     if longest == 0:
-        return _Rows.NONE
+        return _Rows.NONE, []
     apart: list[list[exp.Expr]] | None = None
     after: list[exp.Expr] | None = None
     before = grouping
@@ -1124,40 +1183,55 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
         apart = _in_step(ordering, [0], dialect)
     # What only generates rows in its outputs is judged as it is.
     merges = bool(ordering) or not keeps_rows(select, generating=True)
-    picked = _picked_by(written("qualify"))
+    windows = [
+        window
+        for clause in (*outputs, *written("qualify"))
+        for window in clause.find_all(exp.Window)
+    ]
+    picked = _picked_by(written("qualify"), windows)
+    exact = _exact_columns(select, kinds)
     left = _Rows.ONE
+    through: list[exp.Select] = []
     for use in uses(
         query, [(o.alias_or_name.lower(), o.unalias()) for o in select.selects]
     ):
-        numbered = picked if picked is not None else _picked_by(use.tests)
-        if numbered is None:
-            # One number of each partition, or a group for each.
-            same = [
+        # One number of each partition, or a group for each.
+        numbers = [
+            *use.tests,
+            *(
                 exp.EQ(this=output.copy(), expression=exp.Literal.number(1))
                 for output in (*use.equated, *use.grouped)
-            ]
-            numbered = _picked_by(same)
-        if (
+            ),
+        ]
+        numbered = picked if picked is not None else _picked_by(numbers, windows)
+        # Numbered by a reader, the rows were repeated before.
+        last = _picked_by(numbers, windows, by_reader=True)
+        if last is not None:
+            numbered = last
+        elif (
             before
             and (distinct is not None or numbered is None)
-            and not _leaves_one(before, grouped, use, having, dialect)
+            and not _leaves_one(before, grouped, use, having, exact, dialect)
         ) or (
             merges
             and sorting
             and after != []
-            and not _leaves_one(after, sorting, use, [], dialect)
+            and not _leaves_one(after, sorting, use, [], exact, dialect)
         ):
             left = _Rows.REPEATED
-            break
-        identity = _identity(select, numbered)
+            through += use.through
+            continue
+        identity = last if last is not None else _identity(select, numbered)
         fixed = [*use.equated, *use.grouped]
-        if identity is not None and not all(
-            _own_generators(key)
-            or key.find(exp.Column) is None
-            or _is_one_of(key, fixed)
-            for key in identity
-        ):
-            left = _Rows.UNMERGED
+
+        def is_fixed(key: exp.Expr, fixed: list[exp.Expr] = fixed) -> bool:
+            constant = key.find(exp.Column) is None
+            return bool(_own_generators(key)) or constant or _is_one_of(key, fixed)
+
+        if identity is not None and not all(map(is_fixed, identity)):
+            left = max(left, _Rows.UNMERGED, key=list(_Rows).index)
+            if not any(all(map(is_fixed, keys)) for keys in use.merged):
+                through += use.through
     if longest == 1:
         for node in _generators_in(select.selects):
             if node.parent is not select and not _is_grouped(node, grouping):
@@ -1176,7 +1250,7 @@ def _take_generators(query: exp.Expr, dialect: str) -> _Rows | None:
     if any(map(_own_generators, having)):
         tests = [test for test in having if not _own_generators(test)]
         select.set("having", exp.Having(this=exp.and_(*tests)) if tests else None)
-    return left
+    return left, through
 
 
 def _identity(
@@ -1284,7 +1358,35 @@ def _merges_nothing(query: exp.Expr) -> bool:
     return any(is_volatile(key) for key in merged)
 
 
-def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
+def _write_named_windows(tree: exp.Expr) -> None:
+    """Write each window of a ``WINDOW`` clause where it is named: ``OVER w``."""
+    for select in tree.find_all(exp.Select):
+        named: dict[str, exp.Window] = {}
+        for window in select.args.get("windows") or []:
+            _write_window(window, named)
+            named[window.name.lower()] = window
+        if not named:
+            continue
+        for window in list(select.find_all(exp.Window)):
+            if window.find_ancestor(exp.Select) is select:
+                _write_window(window, named)
+        select.set("windows", None)
+
+
+def _write_window(window: exp.Window, named: Mapping[str, exp.Window]) -> None:
+    """Write in *window* what the one it names states."""
+    source = named.get(window.alias.lower()) if window.args.get("alias") else None
+    if source is None:
+        return
+    for arg in ("partition_by", "order", "spec"):
+        value = source.args.get(arg)
+        if value and not window.args.get(arg):
+            copied = [v.copy() for v in value] if isinstance(value, list) else None
+            window.set(arg, copied if copied is not None else value.copy())
+    window.set("alias", None)
+
+
+def _repeats_beside(tree: exp.Expr, dialect: str, kinds: Kinds | None = None) -> None:
     """Write each relation a sort key repeats the rows of as one beside repeats.
 
     ``SELECT order_id FROM order_items ORDER BY UNNEST([1, 2])`` returns
@@ -1298,18 +1400,22 @@ def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
     """
     if tree.find(*ROW_GENERATORS) is None:
         return
+    readers: list[exp.Select] = []
     # Innermost first: what is put around a query then holds it as rewritten.
     for query in reversed(list(tree.find_all(exp.Query))):
         if not is_relation(query):
             continue
-        left = _take_generators(query, dialect)
+        left, through = _take_generators(query, dialect, kinds)
         if left is _Rows.NONE:
             query.set("limit", exp.Limit(expression=exp.Literal.number(0)))
         if _one_at_most(query):
             continue
+        readers += through
         if left is not _Rows.REPEATED:
             if left is _Rows.UNMERGED or _merges_nothing(query):
-                _ungrouped(query)
+                merged = _ungrouped(query)
+                if left is _Rows.UNMERGED and isinstance(merged, exp.Select):
+                    _write_made_of(merged)
             continue
         beside = exp.Select(
             expressions=[
@@ -1323,13 +1429,25 @@ def _repeats_beside(tree: exp.Expr, dialect: str) -> None:
             held.set("alias", None)
         else:
             alias = None
+        merged = _ungrouped(held)
+        if isinstance(merged, exp.Select):
+            _write_made_of(merged)
         relation = exp.Subquery(
-            this=_ungrouped(held), alias=exp.TableAlias(this=exp.to_identifier(SORTED))
+            this=merged, alias=exp.TableAlias(this=exp.to_identifier(SORTED))
         )
         beside.set(_key(beside, "from"), exp.From(this=relation))
         _mark_repeats(beside, True)
         in_place = isinstance(query.parent, (exp.CTE, exp.Subquery))
         query.replace(beside if in_place else exp.Subquery(this=beside, alias=alias))
+    for reader in readers:
+        # One that keeps the repeats apart, by grouping by them too, hides them.
+        if not any(
+            node.find_ancestor(exp.Select) is reader
+            and not isinstance(node, (*_PICKING, exp.RowNumber))
+            and not isinstance(node.parent, exp.Window)
+            for node in reader.find_all(exp.AggFunc)
+        ):
+            _ungrouped(reader)
 
 
 def _qualified(
@@ -1356,7 +1474,13 @@ def _qualified(
             try:
                 qualified = _qualified_apart(
                     partial_call(
-                        _prepared, parsed, dialect, attempt, visible, columns_first
+                        _prepared,
+                        parsed,
+                        dialect,
+                        attempt,
+                        visible,
+                        columns_first,
+                        kinds,
                     ),
                     dialect,
                     _sqlglot_schema(attempt, visible, dialect) if attempt else None,
@@ -1510,6 +1634,7 @@ def _prepared(
     schema: Schema | None,
     visible: Visible | None,
     columns_first: bool = False,
+    kinds: Kinds | None = None,
 ) -> exp.Expr:
     """A copy of *parsed*, written as sqlglot is to qualify it.
 
@@ -1524,7 +1649,8 @@ def _prepared(
     tree = parsed.copy()
     _name_generators(tree)
     _open_parentheses(tree)
-    _repeats_beside(tree, dialect)
+    _write_named_windows(tree)
+    _repeats_beside(tree, dialect, kinds)
     _spread(tree, dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)
@@ -3891,19 +4017,24 @@ def _generators_joined(tree: exp.Expr, dialect: str = "") -> None:
             or _filtered_table(query, dialect) is not None
         ):
             continue
-        for projection in query.expressions:
-            for node in list(projection.find_all(*ROW_GENERATORS)):
-                if node.find_ancestor(exp.Select) is not query:
-                    continue
-                made_of = exp.Array(
-                    expressions=[c.copy() for c in _own_columns(node, query)]
-                )
-                if node is projection:
-                    # Unnamed, it is read under no name a rewrite knows.
-                    node.replace(exp.alias_(made_of, GENERATED))
-                else:
-                    node.replace(made_of)
+        _write_made_of(query)
         _mark_repeats(query, True)
+
+
+def _write_made_of(query: exp.Select) -> None:
+    """Write each generator in an output as an array of the columns it reads."""
+    for projection in query.expressions:
+        for node in list(projection.find_all(*ROW_GENERATORS)):
+            if node.find_ancestor(exp.Select) is not query:
+                continue
+            made_of = exp.Array(
+                expressions=[c.copy() for c in _own_columns(node, query)]
+            )
+            if node is projection:
+                # Unnamed, it is read under no name a rewrite knows.
+                node.replace(exp.alias_(made_of, GENERATED))
+            else:
+                node.replace(made_of)
 
 
 def _constants_ungrouped(tree: exp.Expr) -> None:

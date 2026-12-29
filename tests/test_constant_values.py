@@ -63,7 +63,12 @@ def _parsed(sql: str) -> exp.Expr:
         "3 IN (1, 2)",
         "3 IN (1, NULL)",
         "NULL IS NULL",
-        "0.1 + 0.2 = 0.3",
+        "TRUE = 2",
+        "NULL IS NOT DISTINCT FROM NULL",
+        "1 IS DISTINCT FROM NULL",
+        "1 IS NOT DISTINCT FROM 1.0",
+        "5 IN (1, 2::FLOAT)",
+        "1 BETWEEN 0::FLOAT AND 2",
         "NOT (1 > 2)",
         "FALSE AND NULL",
         "TRUE AND NULL",
@@ -106,6 +111,14 @@ def test_a_constant_has_the_value_duckdb_gives_it(sql: str) -> None:
         "'\uff11'::INT",
         "'yes'::BOOLEAN",
         "COALESCE('1', 2)",
+        # Rounded by the FLOAT beside it.
+        "16777217 = 16777216::FLOAT",
+        "16777217 IN (16777216, 1::FLOAT)",
+        "16777217 BETWEEN 16777216::FLOAT AND 16777216",
+        "COALESCE(16777217, NULL::FLOAT)",
+        "1::FLOAT + 16777216",
+        # 0.30000000000000004 where they are DOUBLEs.
+        "0.1 + 0.2",
         "x IN (1, 2)",
     ],
 )
@@ -150,7 +163,35 @@ def test_equal_text_is_an_equal_value_only_of_what_returns_one(
 def test_two_values_are_told_apart_only_where_they_are_known_to_differ(
     left: str, right: str, other: bool
 ) -> None:
-    assert other_value(_parsed(left), _parsed(right)) is other
+    assert other_value(_parsed(left), _parsed(right), {"x"}, False) is other
+    if "x" in left:
+        # NULL, or a FLOAT, for all that is known.
+        assert not other_value(_parsed(left), _parsed(right), set(), False)
+
+
+def test_two_numbers_may_be_one_to_a_float() -> None:
+    left, right = _parsed("16777216"), _parsed("16777217")
+    assert other_value(left, right, set(), False)
+    assert not other_value(left, right, set(), True)
+
+
+@pytest.mark.parametrize(
+    ("sql", "apart"),
+    [
+        ("[16777216, 16777217]", True),
+        ("[16777216::FLOAT, 16777217]", False),
+        ("[16777216, 16777217, NULL::FLOAT]", False),
+        ("[16777216::FLOAT, 16777217::DOUBLE]", True),
+        # What y holds decides what all of them are.
+        ("[16777216, 16777217, y]", False),
+        ("[x, x + 1]", True),
+        ("[x, x + 1, y]", False),
+        ("[x, x + 1, 1::FLOAT]", False),
+    ],
+)
+def test_the_elements_of_a_list_are_of_one_type(sql: str, apart: bool) -> None:
+    first, second, *_ = elements(_parsed(sql)) or []
+    assert other_value(first, second, {"x"}, False) is apart
 
 
 @pytest.mark.parametrize(
