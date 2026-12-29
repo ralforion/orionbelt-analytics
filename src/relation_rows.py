@@ -35,6 +35,7 @@ from sqlglot import exp
 
 from .constant_values import is_volatile, row_limit
 from .group_grain import ONE_READ, ROW_GENERATORS
+from .relation_uses import settling
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
 Ref = tuple[str, str]
@@ -381,7 +382,7 @@ def _missing_before(
                 continue
             if any(part.meta.get(ONE_READ) for part in key.walk()):
                 continue
-            if _generates(key) or is_volatile(key):
+            if _generates(key) or is_volatile(key) or key.find(exp.Window):
                 # Several rows, or another value in each.
                 found.certain = True
                 continue
@@ -392,6 +393,17 @@ def _missing_before(
                 found.certain |= _names_thing(ref, query, keys_of)
         return found
 
+    distinct = query.args.get("distinct")
+    unmerged = Missing()
+    if distinct is not None:
+        # Whatever it groups or numbers before, it returns equal rows once.
+        on = distinct.args.get("on")
+        merged = list(on.expressions) if on is not None else list(outputs.values())
+        if on is not None:
+            merged = [_output(key, query, outputs) for key in merged]
+        unmerged = open_(list(settling(merged)))
+        if not unmerged:
+            return unmerged
     numbered = _missing_of_numbered(query, outputs, name, outside, open_)
     if numbered is None or numbered is not _NOT_NUMBERED:
         return numbered
@@ -407,10 +419,8 @@ def _missing_before(
             if not keys:
                 return Missing()
         return open_(keys) if keys else None
-    distinct = query.args.get("distinct")
     if distinct is not None:
-        on = distinct.args.get("on")
-        return open_(list(on.expressions) if on is not None else list(outputs.values()))
+        return unmerged
     if None in whole.values() and not any(w is False for w in whole.values()):
         # A table with no key: its relationships tell, once it is written in.
         if all(isinstance(r, exp.Table) for r in relations(query)):
