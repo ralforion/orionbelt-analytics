@@ -11,8 +11,9 @@ two. What is not worked out here is :data:`UNKNOWN`.
 """
 
 import struct
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
+from enum import Enum
 from typing import Any
 
 from sqlglot import exp
@@ -204,20 +205,187 @@ def rounds(*nodes: exp.Expr) -> bool:
     return common_kind(nodes) in ("float", None)
 
 
+class Held(Enum):
+    """What a value may be, by how several of them can be equal to one other."""
+
+    #: An integer of 32 bits at most, each of which a DOUBLE holds.
+    SMALL = "small"
+    #: No FLOAT, DOUBLE nor text.
+    EXACT = "exact"
+    DOUBLE = "double"
+    #: A FLOAT of 32 bits, or of a size not known.
+    FLOAT = "float"
+    TEXT = "text"
+    #: Text cast from numbers of one type: no two texts are one number.
+    LABEL = "label"
+    #: Not known.
+    OPEN = "open"
+
+
+#: What each column may hold, by its name, lower-cased. Not known without one.
+Holding = Mapping[str, frozenset[Held]]
+
+_OPEN = frozenset({Held.OPEN})
+_ROUNDED = frozenset({Held.FLOAT, Held.DOUBLE, Held.OPEN})
+
+#: Calls that return one of the values they are given.
+_PASSING = (
+    exp.Alias,
+    exp.AnyValue,
+    exp.Filter,
+    exp.First,
+    exp.FirstValue,
+    exp.IgnoreNulls,
+    exp.Lag,
+    exp.LastValue,
+    exp.Last,
+    exp.Lead,
+    exp.Max,
+    exp.Min,
+    exp.Nullif,
+    exp.Ordered,
+    exp.Paren,
+    exp.RespectNulls,
+    exp.Window,
+)
+#: Calls and operators that return a whole number, or a time.
+_WHOLE_NUMBERS: tuple[type[exp.Expr], ...] = (
+    exp.Count,
+    exp.CountIf,
+    exp.CurrentDate,
+    exp.CurrentTimestamp,
+    exp.DateAdd,
+    exp.DateDiff,
+    exp.DateSub,
+    exp.DateTrunc,
+    exp.Day,
+    exp.DenseRank,
+    exp.GenerateSeries,
+    exp.Length,
+    exp.Month,
+    exp.Ntile,
+    exp.Rank,
+    exp.RowNumber,
+    exp.Sign,
+    exp.TimestampTrunc,
+    exp.Year,
+    *_CONDITIONS,
+)
+_TEXTS = (
+    exp.Concat,
+    exp.DPipe,
+    exp.Lower,
+    exp.Replace,
+    exp.Substring,
+    exp.Trim,
+    exp.Upper,
+)
+#: What computes a number of the type of those it is given.
+_OF_THEIR_TYPE: tuple[type[exp.Expr], ...] = (
+    *_ARITHMETIC,
+    exp.IntDiv,
+    exp.Neg,
+    exp.Abs,
+    exp.Sum,
+)
+
+
+def any_of(held: Iterable[frozenset[Held]]) -> frozenset[Held]:
+    """What one of several values may be, cast to the type they have in common."""
+    each = list(held)
+    of = frozenset[Held]().union(*each)
+    if len(each) > 1 and Held.LABEL in of:
+        # '1' and '1.0' may come of two types.
+        of = of - {Held.LABEL} | {Held.TEXT}
+    return of
+
+
+def held_by(node: exp.Expr, columns: Holding) -> frozenset[Held]:
+    """What *node* may be; empty for NULL. What is not known here is open."""
+
+    def each(parts: Iterable[exp.Expr]) -> frozenset[Held]:
+        return any_of(held_by(part, columns) for part in parts)
+
+    if node.meta.get(_UNKNOWN_VALUE):
+        return _OPEN
+    if isinstance(node, exp.Column):
+        return columns.get(node.name.lower(), _OPEN)
+    if isinstance(node, exp.Null):
+        return frozenset()
+    if isinstance(node, exp.Literal):
+        if node.is_int:
+            small = abs(int(node.this)) < 2**31
+            return frozenset({Held.SMALL if small else Held.EXACT})
+        kind = kind_of(node)
+        of = {"text": Held.TEXT, "double": Held.DOUBLE}
+        return frozenset({of.get(kind or "", Held.EXACT)})
+    if isinstance(node, exp.Cast):
+        return _cast_holds(kind_of(node), held_by(node.this, columns))
+    if isinstance(node, _WHOLE_NUMBERS):
+        return frozenset({Held.EXACT})
+    if isinstance(node, _TEXTS):
+        return frozenset({Held.TEXT})
+    if isinstance(node, _PASSING):
+        return held_by(node.this, columns)
+    if isinstance(node, (*_OF_THEIR_TYPE, exp.Div)):
+        sides = each(part for part in (node.this, node.args.get("expression")) if part)
+        if not sides <= {Held.SMALL, Held.EXACT, Held.DOUBLE}:
+            return frozenset({Held.FLOAT})
+        # PostgreSQL divides integers as such; DuckDB makes a DOUBLE of them.
+        halved = isinstance(node, exp.Div) and not node.args.get("typed")
+        double = halved or Held.DOUBLE in sides
+        return frozenset({Held.DOUBLE if double else Held.EXACT})
+    if isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
+        return each([node.this, *node.expressions])
+    if isinstance(node, (exp.Case, exp.If)):
+        return each(value for _, value in _branches(node))
+    if isinstance(node, exp.Array):
+        return each(node.expressions)
+    if isinstance(node, exp.Unnest) and len(node.expressions) == 1:
+        return held_by(node.expressions[0], columns)
+    if type(node) is exp.Explode and not node.expressions:
+        return held_by(node.this, columns)
+    if isinstance(node, exp.ExplodingGenerateSeries):
+        return frozenset({Held.EXACT})
+    if isinstance(node, exp.Subquery):
+        return held_by(node.this, columns)
+    if isinstance(node, exp.Select) and len(node.selects) == 1:
+        return held_by(node.selects[0], columns)
+    return _OPEN
+
+
+def _cast_holds(kind: str | None, of: frozenset[Held]) -> frozenset[Held]:
+    """What a cast to *kind* may be, of a value that may be *of*."""
+    if kind is None:
+        return _OPEN
+    if kind in ("float", "double"):
+        return frozenset({Held.DOUBLE if kind == "double" else Held.FLOAT})
+    if kind == "text":
+        label = of <= {Held.SMALL, Held.EXACT, Held.LABEL}
+        return frozenset({Held.LABEL if label else Held.TEXT})
+    return frozenset({Held.EXACT})
+
+
 def may_round(node: exp.Expr, exact: Collection[str]) -> bool:
     """Whether what is compared with *node* may be rounded for it.
 
     *exact* are the columns that hold no FLOAT nor DOUBLE, lower-cased.
     """
-    kind = kind_of(node)
-    if kind is not None:
-        return kind in ("float", "double")
-    return any(
-        (isinstance(part, exp.Column) and part.name.lower() not in exact)
-        or isinstance(part, exp.Anonymous)
-        or (isinstance(part, exp.Cast) and kind_of(part) in ("float", "double", None))
-        for part in node.walk()
-    )
+    columns = dict.fromkeys(exact, frozenset({Held.EXACT}))
+    return bool(held_by(node, columns) & _ROUNDED)
+
+
+def are_one_to(node: exp.Expr, other: exp.Expr, columns: Holding) -> bool:
+    """Whether two values of *node* may both be equal to one of *other*.
+
+    To a FLOAT, and text to a number: both ``'1'`` and ``'01'`` are 1.
+    """
+    of, to = held_by(node, columns), held_by(other, columns)
+    if to <= {Held.DOUBLE, Held.SMALL, Held.EXACT} and of <= {Held.SMALL}:
+        return False
+    if to & _ROUNDED:
+        return True
+    return not to <= {Held.TEXT, Held.LABEL} and bool(of & {Held.TEXT, Held.OPEN})
 
 
 def _branches(node: exp.Expr) -> list[tuple[exp.Expr | None, exp.Expr]]:
@@ -482,19 +650,20 @@ def is_volatile(node: exp.Expr) -> bool:
     return any(is_volatile_call(call) for call in node.walk())
 
 
-def same_value(left: exp.Expr, right: exp.Expr) -> bool:
+def same_value(left: exp.Expr, right: exp.Expr, windowed: bool = False) -> bool:
     """Whether two expressions over one row are known to be one value.
 
     Constants by their value; anything else where it is written the same and
-    calls no function that may return another value.
+    calls no function that may return another value. A window's value is another
+    one in each row it is computed for: *windowed* says both read one of them.
     """
     a, b = value_of(left), value_of(right)
     if a is not UNKNOWN and b is not UNKNOWN:
         return type(a) is type(b) and bool(a == b)
     return left == right and not any(
         is_volatile_call(part)
-        # A window's value is another one in each row it is computed for.
-        or isinstance(part, (exp.Anonymous, exp.Window))
+        or isinstance(part, exp.Anonymous)
+        or (isinstance(part, exp.Window) and not windowed)
         or part.meta.get(_UNKNOWN_VALUE)
         for side in (left, right)
         for part in side.walk()

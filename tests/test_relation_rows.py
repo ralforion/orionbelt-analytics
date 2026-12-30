@@ -1,0 +1,249 @@
+# SPDX-FileCopyrightText: RALFORION d.o.o.
+#
+# SPDX-License-Identifier: BUSL-1.1
+
+"""A relation that groups, limits or de-duplicates, joined to an order.
+
+Each verdict is checked against DuckDB: a relation with several rows per order
+repeats its total, one with a single row does not.
+"""
+
+from typing import Any
+
+import duckdb
+import pytest
+
+from src.database_manager import ColumnInfo, TableInfo
+from src.obqc_validator import OBQCSeverity, OBQCValidator
+from src.ontology_generator import OntologyGenerator
+
+COLUMNS = {
+    "customers": ["customer_id", "name", "region"],
+    "products": ["product_id", "label"],
+    "orders": ["order_id", "customer_id", "status", "total"],
+    "lines": ["line_id", "order_id", "product_id", "qty"],
+}
+FOREIGN = {
+    "orders": {"customer_id": "customers"},
+    "lines": {"order_id": "orders", "product_id": "products"},
+}
+TEXT = {"name", "region", "label", "status"}
+
+
+@pytest.fixture(scope="module")
+def shop() -> tuple[Any, OBQCValidator]:
+    """Two orders, the first with three lines of two products."""
+    connection = duckdb.connect()
+    connection.execute("""
+        CREATE TABLE customers (customer_id INT PRIMARY KEY, name TEXT, region TEXT);
+        INSERT INTO customers VALUES (1, 'a', 'x'), (2, 'b', 'x');
+        CREATE TABLE products (product_id INT PRIMARY KEY, label TEXT);
+        INSERT INTO products VALUES (1, 'p'), (2, 'q');
+        CREATE TABLE orders (order_id INT PRIMARY KEY, customer_id INT, status TEXT,
+                             total INT);
+        INSERT INTO orders VALUES (1, 1, 's', 10), (2, 2, 's', 20);
+        CREATE TABLE lines (line_id INT PRIMARY KEY, order_id INT, product_id INT,
+                            qty INT);
+        INSERT INTO lines VALUES (1, 1, 1, 1), (2, 1, 2, 1), (3, 1, 2, 2), (4, 2, 1, 1)
+        """)
+    tables = []
+    for table, columns in COLUMNS.items():
+        key = columns[0]
+        infos = [
+            ColumnInfo(
+                c,
+                "VARCHAR" if c in TEXT else "INTEGER",
+                True,
+                c == key,
+                c in FOREIGN.get(table, {}),
+            )
+            for c in columns
+        ]
+        foreign = [
+            {"column": c, "referenced_table": t, "referenced_column": c}
+            for c, t in FOREIGN.get(table, {}).items()
+        ]
+        tables.append(TableInfo(table, "main", infos, [key], foreign))
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    generator.generate_from_schema(tables)
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    return connection, validator
+
+
+def _queries(relation: str, condition: str = "", key: str = "") -> list[str]:
+    outputs = f"{key or 1}, SUM(o.total), COUNT(o.order_id), COUNT(DISTINCT o.order_id)"
+    on = f"ON i.order_id = o.order_id{condition}"
+    group = f" GROUP BY {key}" if key else ""
+    return [
+        f"WITH i AS ({relation}) SELECT {outputs} FROM orders o JOIN i {on}{group}",
+        f"SELECT {outputs} FROM orders o LEFT JOIN ({relation}) i {on}{group}",
+        f"WITH lines AS ({relation.replace('FROM lines', 'FROM main.lines')}) "
+        f"SELECT {outputs} FROM orders o JOIN lines i {on}{group}",
+    ]
+
+
+def _repeats(connection: Any, sql: str) -> bool:
+    return any(row[2] > row[3] for row in connection.execute(sql).fetchall())
+
+
+SEVERAL = [
+    "SELECT order_id FROM lines LIMIT 100",
+    "SELECT order_id FROM lines ORDER BY qty LIMIT 3",
+    "SELECT order_id FROM (SELECT order_id FROM lines LIMIT 100) z",
+    "SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS q FROM lines",
+    "SELECT order_id, product_id, SUM(qty) AS q FROM lines GROUP BY 1, 2",
+    "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id, product_id",
+    "SELECT order_id, product_id, SUM(qty) AS q FROM lines GROUP BY ALL",
+    "SELECT order_id, line_id FROM lines GROUP BY 1, 2 HAVING COUNT(*) > 0",
+    "SELECT DISTINCT order_id, product_id FROM lines",
+    "SELECT DISTINCT ON (line_id) order_id FROM lines",
+    "SELECT order_id FROM lines GROUP BY order_id, uuid()",
+    "SELECT order_id FROM lines ORDER BY qty LIMIT 90%",
+    "SELECT order_id, product_id FROM lines UNION SELECT order_id, 9 FROM lines",
+    "SELECT order_id, line_id FROM lines EXCEPT SELECT 9, 9",
+    "SELECT order_id FROM lines EXCEPT ALL SELECT 9",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) <= 2",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY line_id ORDER BY qty) = 1",
+    "SELECT order_id, SUM(qty) AS q, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id",
+    "SELECT MAX(order_id) AS order_id FROM lines GROUP BY order_id, product_id",
+    "SELECT order_id, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id, UNNEST([1, 2])",
+    "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id "
+    "ORDER BY UNNEST([1, 2])",
+    "SELECT order_id FROM (SELECT order_id, ROW_NUMBER() OVER "
+    "(PARTITION BY line_id ORDER BY qty) AS n FROM lines) z WHERE z.n = 1",
+]
+
+ONE = [
+    "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
+    "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY ALL",
+    "SELECT order_id FROM lines ORDER BY qty LIMIT 1",
+    "SELECT order_id FROM lines LIMIT (1)",
+    "SELECT DISTINCT order_id, UNNEST([7, 7]) AS n FROM lines",
+    "SELECT MAX(order_id) AS order_id FROM lines",
+    "SELECT MAX(order_id) AS order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
+    "SELECT DISTINCT order_id FROM lines",
+    "SELECT DISTINCT ON (order_id) order_id, qty FROM lines",
+    # DISTINCT comes after what sorts the rows.
+    "SELECT DISTINCT order_id FROM lines ORDER BY UNNEST([1, 2])",
+    "(SELECT DISTINCT order_id FROM lines) ORDER BY UNNEST([1, 2])",
+    "SELECT order_id FROM lines UNION SELECT order_id FROM lines",
+    "SELECT order_id FROM lines EXCEPT SELECT 9",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) = 1",
+    "SELECT z.order_id FROM (SELECT order_id, ROW_NUMBER() OVER "
+    "(PARTITION BY order_id ORDER BY qty) AS n FROM lines) z WHERE z.n = 1",
+    # What the order fixes, by keys: its customer, and the customer's name.
+    "SELECT b.order_id, b.status, k.name, SUM(l.qty) AS q FROM lines l "
+    "JOIN orders b ON b.order_id = l.order_id "
+    "JOIN customers k ON k.customer_id = b.customer_id GROUP BY 1, 2, 3",
+    "SELECT DISTINCT l.order_id, b.total FROM lines l "
+    "JOIN orders b ON b.order_id = l.order_id",
+    "SELECT order_id FROM orders LIMIT 100",
+]
+
+
+@pytest.mark.parametrize("relation", SEVERAL)
+def test_several_rows_per_order_are_blocked(
+    shop: tuple[Any, OBQCValidator], relation: str
+) -> None:
+    connection, validator = shop
+    for sql in _queries(relation):
+        assert _repeats(connection, sql), sql
+        result = validator.validate(sql, "duckdb")
+        assert not result.is_valid and result.fan_trap_findings, sql
+
+
+@pytest.mark.parametrize("relation", ONE)
+def test_one_row_per_order_passes(
+    shop: tuple[Any, OBQCValidator], relation: str
+) -> None:
+    connection, validator = shop
+    for sql in _queries(relation):
+        assert not _repeats(connection, sql), sql
+        result = validator.validate(sql, "duckdb")
+        assert result.is_valid and not result.fan_trap_findings, sql
+
+
+@pytest.mark.parametrize(
+    ("relation", "condition", "key"),
+    [
+        # Pinned, or grouped by, what the relation has a row for.
+        (SEVERAL[4], " AND i.product_id = 2", ""),
+        (SEVERAL[4], "", "i.product_id"),
+        (SEVERAL[8], "", "i.product_id"),
+        (
+            "SELECT order_id, UNNEST([1, 2]) AS n FROM lines GROUP BY order_id",
+            " AND i.n = 1",
+            "",
+        ),
+        ("SELECT DISTINCT order_id, UNNEST([1, 2]) AS n FROM lines", "", "i.n"),
+        (
+            "SELECT order_id, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) "
+            "AS n FROM lines",
+            " AND i.n = 1",
+            "",
+        ),
+    ],
+)
+def test_a_join_or_a_group_that_fixes_the_row_passes(
+    shop: tuple[Any, OBQCValidator], relation: str, condition: str, key: str
+) -> None:
+    connection, validator = shop
+    for sql in _queries(relation, condition, key):
+        assert not _repeats(connection, sql), sql
+        assert not validator.validate(sql, "duckdb").fan_trap_findings, sql
+
+
+def test_a_column_of_no_key_left_open_warns(shop: tuple[Any, OBQCValidator]) -> None:
+    """One quantity per order, or several: no key says."""
+    _, validator = shop
+    for sql in _queries("SELECT DISTINCT order_id, qty FROM lines"):
+        result = validator.validate(sql, "duckdb")
+        assert result.is_valid and result.fan_trap_findings, sql
+        (issue,) = [i for i in result.issues if "an-trap" in i.message]
+        assert issue.severity == OBQCSeverity.WARNING
+        assert "whether qty can have more than one value" in issue.message
+
+
+def test_a_measure_of_the_relation_itself_is_not_judged_by_its_joins(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    """Each order's total once: the relation undid the join inside it."""
+    _, validator = shop
+    joined = "FROM orders o JOIN lines l ON l.order_id = o.order_id"
+    for relation in (
+        f"SELECT DISTINCT o.order_id, o.total {joined}",
+        f"SELECT o.order_id, MAX(o.total) AS total {joined} GROUP BY o.order_id",
+        f"SELECT o.total {joined} QUALIFY "
+        "ROW_NUMBER() OVER (PARTITION BY o.order_id ORDER BY l.qty) = 1",
+    ):
+        sql = f"SELECT SUM(total) FROM ({relation}) x"
+        assert validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    ("condition", "repeats"),
+    [
+        ("i.order_id BETWEEN o.order_id AND o.order_id", False),
+        ("i.order_id IN (o.order_id)", False),
+        ("i.order_id >= o.order_id AND i.order_id <= o.order_id", False),
+        ("(i.order_id = o.order_id AND i.q > 1) OR (o.order_id = i.order_id)", False),
+        ("CAST(i.order_id AS BIGINT) = o.order_id", False),
+        ("COALESCE(i.order_id, 0) = COALESCE(o.order_id, 0)", False),
+        ("i.order_id >= o.order_id", True),
+        ("i.order_id = o.order_id OR i.q > 0", True),
+    ],
+)
+def test_what_a_condition_fixes(
+    shop: tuple[Any, OBQCValidator], condition: str, repeats: bool
+) -> None:
+    connection, validator = shop
+    sql = (
+        "SELECT 1, SUM(o.total), COUNT(o.order_id), COUNT(DISTINCT o.order_id) "
+        f"FROM orders o JOIN ({ONE[0]}) i ON {condition}"
+    )
+    assert _repeats(connection, sql) is repeats, sql
+    assert validator.validate(sql, "duckdb").is_valid is not repeats, sql

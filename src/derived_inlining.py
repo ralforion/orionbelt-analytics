@@ -66,7 +66,10 @@ from sqlglot.schema import MappingSchema, normalize_name
 
 from .constant_values import (
     UNKNOWN,
+    Held,
+    any_of,
     elements,
+    held_by,
     is_told_apart,
     is_volatile,
     is_volatile_call,
@@ -83,6 +86,7 @@ from .constant_values import (
 from .group_grain import (
     BRANCH_OF,
     LABEL_OF,
+    ONE_READ,
     ROW_GENERATORS,
     as_re2,
     common_kind,
@@ -95,6 +99,16 @@ from .group_grain import (
     matcher_pattern,
     only_tests,
     unplace,
+)
+from .relation_rows import (
+    KeysOf,
+    Missing,
+    aggregates,
+    fixed_outputs,
+    is_picked,
+    loosen,
+    missing,
+    tests,
 )
 from .relation_uses import (
     NamedKinds,
@@ -196,6 +210,8 @@ def inlined(
     visible: Visible | None = None,
     kinds: Kinds | None = None,
     required: Required | None = None,
+    keys_of: KeysOf | None = None,
+    narrow: Collection[str] = (),
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -213,6 +229,11 @@ def inlined(
         kinds: The kind of value each of *schema*'s columns holds
             (:data:`Kinds`), for a column two joined columns fold into.
         required: Which columns of a table are never NULL (:data:`Required`).
+        keys_of: The keys of a table, to tell which relations that group,
+            de-duplicate or limit their rows still repeat those they are
+            joined to (:func:`_loosened`); without it, none is judged.
+        narrow: The names whose columns all hold integers of 32 bits at most,
+            each of which a DOUBLE holds.
 
     Returns:
         The query with its relations written in: once, or -- when it reads
@@ -233,7 +254,9 @@ def inlined(
     merged: list[exp.Expr] = []
     written: set[str] = set()
     for columns_first in readings:
-        tree = _qualified(parsed, dialect, schema, visible, columns_first, kinds)
+        tree = _qualified(
+            parsed, dialect, schema, visible, columns_first, kinds, narrow
+        )
         if tree is None:
             continue
         try:
@@ -250,6 +273,8 @@ def inlined(
                 inner = _outer_joins_inner(written_in, dialect, required)
                 if inner is not None:
                     these.append(_written_in(inner, dialect))
+                if keys_of is not None:
+                    these += _loosened(written_in, dialect, kinds, required, keys_of)
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -262,6 +287,121 @@ def inlined(
                 written.add(text)
                 merged.append(variant)
     return merged
+
+
+#: The key of a query's ``meta`` naming the columns that may give a relation
+#: it reads several rows per row joined, where no key says so (:func:`_loosened`).
+OPEN = "oba_open"
+
+#: How many relations deep :func:`_loosened` looks.
+_MAX_LOOSENED = 4
+
+
+def _loosened(
+    tree: exp.Expr,
+    dialect: str,
+    kinds: Kinds | None,
+    required: Required | None,
+    keys_of: KeysOf,
+) -> list[exp.Expr]:
+    """*tree* with the relations that still repeat rows written in too.
+
+    ``orders o JOIN (SELECT order_id, product_id ... GROUP BY 1, 2) i`` by
+    ``order_id`` meets an order once per product, and ``(SELECT order_id ...
+    LIMIT 5) i`` may, whatever they group or limit: written as relations that
+    keep their rows (:func:`src.relation_rows.loosen`), they are written in.
+    Empty where every relation has one row for each it is joined to, or none
+    is known to have more.
+    """
+    judged = [tree]
+    open_: set[str] = set()
+    certain = False
+    found = False
+    for _ in range(_MAX_LOOSENED):
+        loosened: list[exp.Expr] = []
+        for variant in judged:
+            changed = variant.copy()
+            left = _loosen_relations(changed, keys_of)
+            if not left:
+                continue
+            found = True
+            certain |= any(one.certain for one in left)
+            open_ |= {column for one in left for column in one.columns}
+            for each in islice(
+                _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
+            ):
+                written = _written_in(each, dialect)
+                loosened.append(written)
+                inner = _outer_joins_inner(written, dialect, required)
+                if inner is not None:
+                    loosened.append(_written_in(inner, dialect))
+        if not loosened:
+            break
+        judged = loosened[:MAX_VARIANTS]
+    if not found:
+        return []
+    if not certain:
+        for variant in judged:
+            variant.meta[OPEN] = sorted(open_)
+    return judged
+
+
+def _loosen_relations(tree: exp.Expr, keys_of: KeysOf) -> list[Missing]:
+    """Loosen what repeats the rows of an aggregating SELECT of *tree*."""
+    found: list[Missing] = []
+    for select in list(tree.find_all(exp.Select)):
+        if aggregates(select):
+            _loosen_read(select, {}, keys_of, found)
+    return found
+
+
+def _loosen_read(
+    select: exp.Select,
+    given: Mapping[str, set[str]],
+    keys_of: KeysOf,
+    found: list[Missing],
+) -> None:
+    """Loosen the relations *select* reads, and those they read, into *found*.
+
+    *given* are the columns of each its own reader fixes. Beside the repeats
+    of one (:func:`_repeats_beside`) none has a single row: which one they
+    are of is no longer told.
+    """
+    outside = tests(select)
+    repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
+    for relation in _relation_holders_read(select):
+        if not isinstance(relation, exp.Subquery):
+            continue
+        name = relation.alias_or_name.lower()
+        fixed = fixed_outputs(select, name) | given.get(name, set())
+        left = missing(relation, fixed, outside, keys_of)
+        if left is None:
+            continue
+        if repeated:
+            left.certain = True
+        if not left:
+            continue
+        read = fixed | {
+            column.name.lower()
+            for clause in (*outside, select.args.get("group"))
+            if clause is not None
+            for column in clause.find_all(exp.Column)
+            if column.table.lower() == name
+        }
+        loosen(relation, read, is_picked(relation, outside))
+        found.append(left)
+        inner = relation.this
+        if isinstance(inner, exp.Select):
+            passed: dict[str, set[str]] = {}
+            for output in inner.selects:
+                value = output.unalias()
+                if output.alias_or_name.lower() in fixed and isinstance(
+                    value, exp.Column
+                ):
+                    passed.setdefault(value.table.lower(), set()).add(
+                        value.name.lower()
+                    )
+            _loosen_read(inner, passed, keys_of, found)
 
 
 def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
@@ -908,7 +1048,13 @@ def _in_step(
     different: list[list[exp.Expr]] = []
     for step in steps:
         row = [_at_step(key, step, dialect) for key in keys]
-        if not any(all(map(same_value, row, other)) for other in different):
+        # Each of one row the generators repeat, its windows computed before.
+        if not any(
+            all(
+                same_value(a, b, windowed=True) for a, b in zip(row, other, strict=True)
+            )
+            for other in different
+        ):
             different.append(row)
     return different
 
@@ -1104,7 +1250,17 @@ def _leaves_one(
             partial_call(_at_step, step=step, dialect=dialect) for step in steps
         ]
         merging = [[list(map(at, row)) for at in rows] for row in merged]
-        return _are_one(rows, use, matched, grouped, rounded, merging, exact)
+        return _are_one(
+            rows,
+            use,
+            matched,
+            grouped,
+            rounded,
+            merging,
+            exact,
+            # Those after a grouping are made of one row, its windows computed.
+            windowed=after and keys is not None,
+        )
     equated = [
         *((o, rounded(o)) for o in ours(use.equated)),
         *(
@@ -1149,11 +1305,13 @@ def _are_one(
     rounded: Callable[[exp.Expr], bool],
     merging: list[list[list[exp.Expr]]],
     exact: Collection[str],
+    windowed: bool = False,
 ) -> bool:
     """Whether of *rows* one at most is read, or one in each group of *use*.
 
     By the outputs *matched* with one value, not NULL, those *grouped* by, and
-    the keys of what merges the rows, each as the keys of each of *rows*.
+    the keys of what merges the rows, each as the keys of each of *rows*. The
+    first of those, if *windowed*, with windows that are one value in all.
     """
     present = {c.name.lower() for c in use.present if type(c) is exp.Column}
     matching = [list(map(at, matched)) for at in rows]
@@ -1174,7 +1332,13 @@ def _are_one(
                     grouped, grouping[first], grouping[second], strict=True
                 )
             )
-            or any(all(map(same_value, r[first], r[second])) for r in merging)
+            or any(
+                all(
+                    same_value(a, b, windowed and n == 0)
+                    for a, b in zip(row[first], row[second], strict=True)
+                )
+                for n, row in enumerate(merging)
+            )
         )
 
     return all(one(*pair) for pair in combinations(range(len(rows)), 2))
@@ -1368,11 +1532,37 @@ class _Rows(Enum):
     REPEATED = "repeated"
 
 
-def _named_kinds(tree: exp.Expr, kinds: Kinds | None) -> NamedKinds:
+def _write_merged(
+    outputs: list[exp.Expr], keys: list[exp.Expr], rows: list[list[exp.Expr]] | None
+) -> None:
+    """Write each of *outputs* that is one of *keys* as its value, if it has one.
+
+    ``SELECT DISTINCT order_id, UNNEST([7, 7]) AS n`` returns a row per order.
+    """
+    if rows is None or len(rows) != 1:
+        return
+    values = list(zip([key.copy() for key in keys], rows[0], strict=True))
+    for output in outputs:
+        value = next((v for key, v in values if key == output), None)
+        if value is not None and output.parent is not None:
+            named = isinstance(output.parent, exp.Alias)
+            output.replace(value.copy() if named else exp.alias_(value, "unnest"))
+
+
+def _stored(kind: str) -> frozenset[Held]:
+    """What a column of a table of *kind* may hold (:data:`Kinds`)."""
+    of = {"approx": Held.FLOAT, "text": Held.TEXT, "": Held.OPEN}
+    return frozenset({of.get(kind, Held.EXACT)})
+
+
+def _named_kinds(
+    tree: exp.Expr, kinds: Kinds | None, narrow: Collection[str] = ()
+) -> NamedKinds:
     """What the columns *tree* reads hold, by their names alone.
 
     Of each table with a column of the name, and of what *tree* itself gives
-    the name to. Nothing where it gives names that are not written.
+    the name to. Nothing where it gives names that are not written. *narrow*
+    are the names whose columns hold integers of 32 bits at most.
     """
     tables = list(tree.find_all(exp.Table))
     if tree.find(exp.Pivot) or any(
@@ -1417,27 +1607,48 @@ def _named_kinds(tree: exp.Expr, kinds: Kinds | None) -> NamedKinds:
         if not isinstance(value, exp.Column) or value.name.lower() != name.lower()
     ]
     others = {name for name, _ in renamed}
-    settled = {name for name, of in held.items() if not of & {"", "approx"}}
-    settled |= others - set(held)
+    #: What the columns of tables hold, and nothing yet for a name given.
+    holding = {name: any_of(map(_stored, of)) for name, of in held.items()}
+    for name in narrow:
+        if holding.get(name) == frozenset({Held.EXACT}):
+            holding[name] = frozenset({Held.SMALL})
+    stored = {name: [holding[name]] for name in others if name in holding}
+    holding |= {name: stored.get(name, [frozenset()])[0] for name in others}
+    given_to = {name: [value for of, value in renamed if of == name] for name in others}
     while True:
-        rounded = {
-            name
-            for name, value in renamed
-            if name in settled and (value is None or may_round(value, settled))
+        # What each may hold only grows, so this ends.
+        grown = {
+            name: holding[name]
+            | any_of(
+                [
+                    *stored.get(name, []),
+                    *(
+                        (
+                            frozenset({Held.OPEN})
+                            if value is None
+                            else held_by(value, holding)
+                        )
+                        for value in given_to[name]
+                    ),
+                ]
+            )
+            for name in others
         }
-        if not rounded:
+        if all(holding[name] == of for name, of in grown.items()):
             break
-        settled -= rounded
+        holding |= grown
     return NamedKinds(
         exact=frozenset(
             name
             for name, of in held.items()
             if name not in others and all(kind.startswith("exact") for kind in of)
         ),
-        settled=frozenset(settled),
-        text=frozenset(
-            name for name, of in held.items() if name not in others and of == {"text"}
+        settled=frozenset(
+            name
+            for name, of in holding.items()
+            if not of & {Held.FLOAT, Held.DOUBLE, Held.OPEN}
         ),
+        held=holding,
     )
 
 
@@ -1648,10 +1859,16 @@ def _take_generators(
                 all(map(is_fixed, _keys_left(keys, ones))) for keys in use.merged
             ):
                 through += use.through
+    if left is not _Rows.REPEATED:
+        for node in (*grouped, *(sorting if merges else ())):
+            node.meta[ONE_READ] = True
     if longest == 1:
         for node in _generators_in(select.selects):
             if node.parent is not select and not _is_grouped(node, grouping):
                 node.replace(_at_step(node, 0, dialect))
+    if distinct is not None and after and not distinct.args.get("on"):
+        _write_merged(after, after, apart)
+    _write_merged(outputs, grouping, groups)
     shown = any(_is_grouped(n, grouping) for n in _generators_in(outputs))
     _set_keys(query, "group", groups, bool(grouping) and shown)
     _set_keys(inner, "distinct", apart, True)
@@ -1806,7 +2023,12 @@ def _write_window(window: exp.Window, named: Mapping[str, exp.Window]) -> None:
     window.set("alias", None)
 
 
-def _repeats_beside(tree: exp.Expr, dialect: str, kinds: Kinds | None = None) -> None:
+def _repeats_beside(
+    tree: exp.Expr,
+    dialect: str,
+    kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
+) -> None:
     """Write each relation a sort key repeats the rows of as one beside repeats.
 
     ``SELECT order_id FROM order_items ORDER BY UNNEST([1, 2])`` returns
@@ -1821,7 +2043,7 @@ def _repeats_beside(tree: exp.Expr, dialect: str, kinds: Kinds | None = None) ->
     if tree.find(*ROW_GENERATORS) is None:
         return
     readers: list[exp.Select] = []
-    names = _named_kinds(tree, kinds)
+    names = _named_kinds(tree, kinds, narrow)
     # Innermost first: what is put around a query then holds it as rewritten.
     for query in reversed(list(tree.find_all(exp.Query))):
         if not is_relation(query):
@@ -1883,6 +2105,7 @@ def _qualified(
     visible: Visible | None = None,
     columns_first: bool = False,
     kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
 ) -> exp.Expr | None:
     """*parsed* with every column qualified by its relation, or None.
 
@@ -1907,6 +2130,7 @@ def _qualified(
                         visible,
                         columns_first,
                         kinds,
+                        narrow,
                     ),
                     dialect,
                     _sqlglot_schema(attempt, visible, dialect) if attempt else None,
@@ -2061,6 +2285,7 @@ def _prepared(
     visible: Visible | None,
     columns_first: bool = False,
     kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
 ) -> exp.Expr:
     """A copy of *parsed*, written as sqlglot is to qualify it.
 
@@ -2076,7 +2301,7 @@ def _prepared(
     _name_generators(tree)
     _open_parentheses(tree)
     _write_named_windows(tree)
-    _repeats_beside(tree, dialect, kinds)
+    _repeats_beside(tree, dialect, kinds, narrow)
     _spread(tree, dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)

@@ -2099,6 +2099,28 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
             )
         ),
         (f"SELECT z.order_id, 'web' AS n FROM {UNITS_OF} GROUP BY 1, 2", "TRUE", False),
+        # So too without a generator, whatever is grouped or numbered before.
+        *(
+            (
+                f"SELECT DISTINCT{on} order_id, {value} AS n FROM main.lines{group}",
+                test,
+                doubled,
+            )
+            for group in ("", " GROUP BY order_id, item_id")
+            for on, value, test, doubled in (
+                ("", "ROW_NUMBER() OVER ()", "TRUE", True),
+                ("", "ROW_NUMBER() OVER ()", "i.n = 1", False),
+                ("", "ROW_NUMBER() OVER (PARTITION BY order_id)", "i.n <= 1", False),
+                ("", "ROW_NUMBER() OVER (PARTITION BY order_id)", "i.n <= 2", True),
+                ("", "COUNT(*) OVER ()", "TRUE", False),
+                ("", "RANK() OVER (ORDER BY item_id)", "TRUE", True),
+                ("", "RANK(ORDER BY item_id) OVER ()", "TRUE", True),
+                ("", f"{RANKED} ORDER BY item_id)", "i.n = 1", False),
+                ("", "'o' || order_id", "TRUE", False),
+                (" ON (1)", "item_id", "TRUE", False),
+                (" ON (1, 2)", "item_id", "TRUE", True),
+            )
+        ),
         *(
             (
                 f"SELECT DISTINCT order_id, {value} AS n FROM main.lines "
@@ -2248,6 +2270,19 @@ def test_a_group_of_a_generated_value_holds_one_row(
     assert validator.validate(sql, "duckdb").is_valid is (right is True), sql
 
 
+@pytest.mark.parametrize("value", ["CAST(random() * 9 AS INT)", "nextval('n')"])
+def test_a_key_equal_to_another_value_for_each_row_is_not_fixed(
+    typed: tuple[Any, OBQCValidator], value: str
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN (SELECT order_id, item_id "
+        "FROM main.lines GROUP BY order_id, item_id) i "
+        "ON i.order_id = o.order_id AND i.item_id = "
+    )
+    assert typed[1].validate(sql + "5", "duckdb").is_valid
+    assert not typed[1].validate(sql + value, "duckdb").is_valid
+
+
 @pytest.mark.parametrize("values", ["[1, 2]", "range(40)"])
 @pytest.mark.parametrize(
     ("condition", "fixes"),
@@ -2293,6 +2328,115 @@ def test_a_label_of_a_key_is_fixed_only_by_one_value_of_it(
         f"GROUP BY order_id, UNNEST([1, 2])) i ON {joined}"
     )
     assert typed[1].validate(sql, "duckdb").is_valid is fixed
+
+
+@pytest.mark.parametrize(
+    ("output", "joined", "found"),
+    [
+        ("c", "o.order_id", 90),
+        ("c::VARCHAR", "o.order_id", 90),
+        ("c || ''", "o.order_id", 90),
+        ("COALESCE(c, 'x')", "o.order_id", 90),
+        ("c", "o.order_id::VARCHAR", 60),
+        ("order_id::VARCHAR", "o.order_id", 60),
+    ],
+)
+def test_two_texts_may_be_one_number(
+    typed: tuple[Any, OBQCValidator], output: str, joined: str, found: int
+) -> None:
+    connection, validator = typed
+    sql = (
+        "WITH s AS (SELECT order_id, CASE WHEN item_id = 1.01 THEN '0' ELSE '' END "
+        "|| order_id AS c FROM main.lines) SELECT SUM(o.total) FROM main.orders o "
+        f"JOIN (SELECT DISTINCT {output} AS label, UNNEST([1, 1]) AS n FROM s) i "
+        f"ON i.label = {joined}"
+    )
+    assert connection.execute(sql).fetchone()[0] == found
+    assert validator.validate(sql, "duckdb").is_valid is (found == 60)
+
+
+@pytest.mark.parametrize(
+    ("number", "expected"),
+    [
+        ("POWER(2, 53)", 120),
+        ("9007199254740992 / 1", 120),
+        ("9007199254740992 // 1", 60),
+        ("9007199254740992", 60),
+    ],
+)
+def test_two_integers_may_be_one_double(
+    typed: tuple[Any, OBQCValidator], number: str, expected: int
+) -> None:
+    connection, validator = typed
+    # In a DOUBLE, 9007199254740993 is 9007199254740992.
+    sql = (
+        "WITH a AS (SELECT 9007199254740991 + order_id AS b FROM main.lines), "
+        f"o AS (SELECT {number} + order_id * 0 AS p, total FROM main.orders) "
+        "SELECT SUM(o.total) FROM o JOIN "
+        "(SELECT DISTINCT b, UNNEST([1, 1]) AS n FROM a) i ON i.b = o.p"
+    )
+    total = connection.execute(sql).fetchone()[0]
+    assert total == expected
+    assert validator.validate(sql, "duckdb").is_valid is (expected == 60)
+
+
+@pytest.mark.parametrize(
+    ("relation", "joined", "valid"),
+    [
+        ("order_id, COUNT(*) OVER () * UNNEST([1, 1]) AS n", "o.order_id", True),
+        ("order_id, COUNT(*) OVER () * UNNEST([1, 2]) AS n", "o.order_id", False),
+        ("order_id, random() * UNNEST([1, 1]) AS n", "o.order_id", False),
+        ("order_id, UNNEST([1, 1]) AS n", "o.order_id::DOUBLE", True),
+        ("order_id, UNNEST([1, 1]) AS n", "o.order_id / 1", True),
+        ("order_id, UNNEST([1, 1]) AS n", "o.order_id::FLOAT", False),
+    ],
+)
+def test_equal_generated_rows_are_one_beside_a_window_or_a_double(
+    typed: tuple[Any, OBQCValidator], relation: str, joined: str, valid: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM main.orders o JOIN (SELECT DISTINCT "
+        f"{relation} FROM main.lines GROUP BY order_id) i ON i.order_id = {joined}"
+    )
+    assert typed[1].validate(sql, "duckdb").is_valid is valid
+
+
+@pytest.mark.parametrize("name", ["lines", "x"])
+@pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.parametrize(
+    ("body", "valid"),
+    [
+        ("SELECT *, ROW_NUMBER() OVER () AS rn FROM main.lines", False),
+        (
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id) AS rn "
+            "FROM main.lines) z WHERE z.rn <= 2",
+            False,
+        ),
+        ("SELECT DISTINCT order_id, item_id FROM main.lines", False),
+        ("SELECT order_id, item_id FROM main.lines GROUP BY 1, 2", False),
+        ("SELECT order_id, item_id FROM main.lines LIMIT 100", False),
+        ("SELECT order_id, SUM(qty) AS q FROM main.lines GROUP BY order_id", True),
+        ("SELECT DISTINCT order_id FROM main.lines", True),
+        (
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id) AS rn "
+            "FROM main.lines) z WHERE z.rn = 1",
+            True,
+        ),
+    ],
+)
+def test_an_ordinary_relation_repeats_rows_whatever_its_name(
+    typed: tuple[Any, OBQCValidator], body: str, valid: bool, derived: bool, name: str
+) -> None:
+    connection, validator = typed
+    read = f"({body}) {name}" if derived else name
+    sql = (
+        f"SELECT SUM(o.total) FROM main.orders o JOIN {read} "
+        f"ON {name}.order_id = o.order_id"
+    )
+    if not derived:
+        sql = f"WITH {name} AS ({body}) {sql}"
+    assert (connection.execute(sql).fetchone()[0] <= 60) is valid
+    assert validator.validate(sql, "duckdb").is_valid is valid
 
 
 def test_two_order_numbers_are_one_float() -> None:

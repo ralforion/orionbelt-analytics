@@ -14,16 +14,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import NamedTuple
 
 from sqlglot import exp
 
 from .constant_values import (
     UNKNOWN,
+    Holding,
+    are_one_to,
     is_volatile,
     is_volatile_call,
-    kind_of,
-    may_round,
     value_of,
 )
 from .group_grain import ROW_GENERATORS
@@ -49,8 +50,8 @@ class NamedKinds(NamedTuple):
     exact: frozenset[str] = frozenset()
     #: No FLOAT nor DOUBLE.
     settled: frozenset[str] = frozenset()
-    #: Text.
-    text: frozenset[str] = frozenset()
+    #: What each may hold; not known for one that is not in it.
+    held: Holding = MappingProxyType({})
 
 
 @dataclass
@@ -309,21 +310,6 @@ class _Reader:
             names = names - {""} | set(self.others)
         return names
 
-    def _is_rounded(self, output: exp.Expr, other: exp.Expr) -> bool:
-        """Whether several values of *output* may be equal to one of *other*.
-
-        To a FLOAT, and text to a number: both ``'1'`` and ``'01'`` are 1.
-        """
-        if may_round(other, self.kinds.settled):
-            return True
-        read = output.unnest()
-        if not isinstance(read, exp.Column) or read.name.lower() not in self.kinds.text:
-            return False
-        if isinstance(other, exp.Column):
-            name = other.name.lower()
-            return name in self.kinds.settled and name not in self.kinds.text
-        return kind_of(other) not in ("text", None)
-
     def _add(self, met: _Met, condition: exp.Expr | None) -> None:
         for test in required(condition):
             if not self._reads(test):
@@ -340,7 +326,7 @@ class _Reader:
                     present = not isinstance(test, exp.NullSafeEQ) or (
                         value_of(other) not in (None, UNKNOWN)
                     )
-                    rounded = self._is_rounded(output, other)
+                    rounded = are_one_to(output, other, self.kinds.held)
                     met.equated.append(
                         _Equality(output, self._sources(other), present, rounded)
                     )
@@ -368,7 +354,9 @@ class _Reader:
                     output = self.outputs.get(name.name.lower())
                     if output is not None:
                         source = self.before if ours else {join.alias_or_name.lower()}
-                        rounded = self._is_rounded(output, exp.column(name.name))
+                        rounded = are_one_to(
+                            output, exp.column(name.name), self.kinds.held
+                        )
                         met.equated.append(
                             _Equality(output, set(source), True, rounded)
                         )
