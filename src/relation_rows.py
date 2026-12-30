@@ -30,6 +30,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from math import ceil, floor
+from typing import Any
 
 from sqlglot import exp
 
@@ -114,6 +117,61 @@ def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
     for node in tree.find_all(exp.Cast, exp.Coalesce):
         if _is_lossy(node, keys_of):
             node.meta[_LOSSY] = True
+    for test in tree.find_all(exp.EQ, exp.NullSafeEQ, exp.In, exp.Between):
+        sides = [side for pair in _equated(test) for side in pair]
+        for own, other in zip(sides, sides[1:] + sides[:1], strict=True):
+            if len(sides) == 2 and _rounds(own, other, keys_of):
+                other.meta[_ROUNDS] = True
+
+
+#: On what a column is compared with, that two of its values may equal it:
+#: ``i.order_id = o.order_id::FLOAT`` compares i.order_id as a FLOAT too.
+_ROUNDS = "oba_rounds"
+
+
+def _unshifted(node: exp.Expr) -> exp.Expr:
+    """*node* without a whole number added: ``month + 1`` is another per month."""
+    node = _bare(node)
+    while isinstance(node, (exp.Add, exp.Sub)) and kind_of(node.expression) == "int":
+        node = _bare(node.this)
+    return node
+
+
+def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
+    """Whether two values of column *own* may equal one value of *other*."""
+    own = _unshifted(own)
+    if not isinstance(own, exp.Column):
+        return False
+    by = _held(other, keys_of)
+    of = _held(own, keys_of)
+    if by == "float":
+        return of not in ("float", "approx")
+    if by in ("double", "approx"):
+        column = _stored(own, keys_of)
+        small = column is not None and column[1] in column[0].small
+        return of == "text" or (of.startswith("exact") and not small)
+    return of == "text" and (by == "decimal" or by.startswith(("int", "exact")))
+
+
+def _held(node: exp.Expr, keys_of: KeysOf) -> str:
+    """The kind of number *node* is, by the columns and casts it is made of."""
+    node = node.unnest()
+    if isinstance(node, exp.Column):
+        column = _stored(node, keys_of)
+        if column is not None:
+            return column[0].kinds.get(column[1], "")
+        # Of a UNION, a text if one of its queries returns one.
+        read = {_held(output, keys_of) for output in _outputs_read(node)}
+        return "text" if "text" in read else read.pop() if len(read) == 1 else ""
+    numbers = isinstance(node, (exp.Binary, exp.Neg, exp.Abs, exp.Coalesce))
+    if numbers and not isinstance(node, exp.Predicate):
+        parts = [node.this, node.args.get("expression"), *node.expressions]
+        kinds = [_held(part, keys_of) for part in parts if isinstance(part, exp.Expr)]
+        for kind in ("double", "float", "approx"):
+            if kind in kinds:
+                return kind
+        return next((kind for kind in kinds if kind), "")
+    return kind_of(node) or ""
 
 
 def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
@@ -122,7 +180,8 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     if isinstance(node, exp.Coalesce):
         # NULL and the constant are one.
         return held is None or name not in held.present
-    of = held.kinds.get(name, "") if held is not None else _kind(node.this)
+    of = _held(node.this, keys_of)
+    of = _KINDS.get(of, of)
     to = kind_of(node)
     if to == "float":
         return True
@@ -140,11 +199,8 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     return node.args["to"].this == exp.DataType.Type.DATE and of != "date"
 
 
-def _kind(node: exp.Expr) -> str:
-    kind = kind_of(node)
-    return {"int": "exact", "float": "approx", "double": "approx"}.get(
-        kind or "", kind or ""
-    )
+#: The kinds :mod:`src.constant_values` names, as a table's columns' are.
+_KINDS = {"int": "exact", "decimal": "exact", "float": "approx", "double": "approx"}
 
 
 def _stored(
@@ -166,6 +222,29 @@ def _stored(
             if output.alias_or_name.lower() == node.name.lower():
                 return _stored(output.unalias(), keys_of, depth + 1)
     return None
+
+
+def _outputs_read(column: exp.Column) -> list[exp.Expr]:
+    """What the queries of the relation *column* is of return as it."""
+    select = column.find_ancestor(exp.Select)
+    for relation in relations(select) if select is not None else []:
+        if relation.alias_or_name.lower() != column.table.lower():
+            continue
+        if not isinstance(relation, exp.Subquery):
+            return []
+        outputs = [name.lower() for name in relation.this.named_selects]
+        if column.name.lower() not in outputs:
+            return []
+        at = outputs.index(column.name.lower())
+        queries, found = [relation.this], []
+        while queries:
+            query = queries.pop().unnest()
+            if isinstance(query, exp.SetOperation):
+                queries += [query.this, query.expression]
+            elif isinstance(query, exp.Select) and at < len(query.selects):
+                found.append(query.selects[at].unalias())
+        return found
+    return []
 
 
 #: How many relations deep a column is followed to its table.
@@ -308,10 +387,40 @@ def _rules_of(required: list[exp.Expr]) -> list[_Rule]:
         if any(map(is_volatile, pair)):
             continue
         for own, other in (pair, pair[::-1]):
-            ref, by = _ref(own), _read_by(other)
+            if other.meta.get(_ROUNDS):
+                continue
+            ref, by = _ref(_unshifted(own)), _read_by(other)
             if ref is not None and ref not in by:
                 found.append((ref, by))
     return found
+
+
+#: On a column of another relation, that it may have several values per row
+#: joined: ``p.id`` in ``p.id = i.rank``, where nothing else fixes it.
+_VARIES = "oba_varies"
+
+
+def _told(required: list[exp.Expr], name: str, known: set[Ref]) -> list[exp.Expr]:
+    """*required*, the columns beside relation *name* that vary marked."""
+    found = []
+    for test in required:
+        names = {ref[0] for ref in _refs(test)}
+        if name in names and len(names) > 1:
+            test = test.copy()
+            for column in test.find_all(exp.Column):
+                ref = (column.table.lower(), column.name.lower())
+                if ref[0] != name and ref not in known:
+                    column.meta[_VARIES] = True
+        found.append(test)
+    return found
+
+
+def matches_one(join: exp.Join) -> bool:
+    """Whether *join* pairs a row with one row at most, or with none."""
+    method = (join.args.get("method") or "").upper()
+    return _only_tests(join) or (
+        method in ("ASOF", "POSITIONAL") or (join.kind or "").upper() == "ANY"
+    )
 
 
 def _only_tests(join: exp.Join) -> bool:
@@ -346,38 +455,73 @@ def _one_row(query: exp.Expr) -> bool:
     return limit is not None and limit <= 1
 
 
-def _numbered(test: exp.Expr, name: str) -> tuple[exp.Expr, bool] | None:
-    """What *test* compares, and whether one value of it alone passes.
+def _count(node: exp.Expr) -> Any:
+    """The number *node* is where one is compared with it, NULL, or UNKNOWN.
+
+    ``'2'`` is 2 beside a row number.
+    """
+    value = value_of(node)
+    if value is None or value is UNKNOWN:
+        return value
+    try:
+        number = Decimal(str(int(value) if isinstance(value, bool) else value).strip())
+    except InvalidOperation:
+        return UNKNOWN
+    return number if number.is_finite() else UNKNOWN
+
+
+def _numbered(test: exp.Expr, name: str) -> tuple[bool, bool]:
+    """Whether one count alone passes *test*, and whether it can only be the 1.
 
     ``n = 1``, ``n <= 1``, ``n < 2``, ``n IN (1)`` and ``n = o.nth``, where
-    *name* is the relation of n; False for ``n <= 3``. None for a test that
-    compares nothing.
+    *name* is the relation of n; not ``n <= 3``, nor what is compared with
+    another value in each row.
     """
     if isinstance(test, exp.Between):
-        low, high = value_of(test.args["low"]), value_of(test.args["high"])
-        least = high is not UNKNOWN and high is not None and high <= 1
-        return test.this, low == high is not UNKNOWN or least
+        low, high = test.args["low"], test.args["high"]
+        if low == high:
+            return _numbered(exp.EQ(this=test.this.copy(), expression=low.copy()), name)
+        least, most = _count(low), _count(high)
+        if least is None or most is None:
+            return True, True  # Compared with NULL: no row passes.
+        if most is UNKNOWN:
+            return False, False
+        first = floor(most) <= 1
+        one = least is not UNKNOWN and ceil(least) >= floor(most)
+        return first or one, first
     if isinstance(test, exp.In):
-        return test.this, len(test.expressions) == 1
-    if not isinstance(test, (exp.EQ, exp.NEQ, exp.LTE, exp.LT, exp.GT, exp.GTE)):
-        return None
+        if len(test.expressions) != 1:
+            return False, False
+        only = test.expressions[0]
+        return _numbered(exp.EQ(this=test.this.copy(), expression=only.copy()), name)
+    if not isinstance(test, (exp.EQ, exp.LTE, exp.LT, exp.GT, exp.GTE)):
+        return False, False
     left, right = test.this, test.expression
-    flipped = value_of(left) is not UNKNOWN or (
+    flipped = _count(left) is not UNKNOWN or (
         name != "" and not any(ref[0] == name for ref in _refs(left))
     )
     if flipped:
         left, right = right, left
+    number = _count(right)
+    if number is None:
+        return True, True
     if isinstance(test, exp.EQ):
         # One number is one row, whichever it is.
-        apart = all(ref[0] != name for ref in _refs(right)) and name != ""
-        fixed = value_of(right) is not UNKNOWN or apart
-        return left, fixed and not is_volatile(right)
-    number = value_of(right)
-    below = (exp.GT, exp.GTE) if flipped else (exp.LT, exp.LTE)
-    if number is UNKNOWN or number is None or isinstance(number, str):
-        return left, False
+        columns = list(right.find_all(exp.Column))
+        fixed = number is not UNKNOWN or (
+            name != ""
+            and all(c.table and c.table.lower() != name for c in columns)
+            and not any(c.meta.get(_VARIES) for c in columns)
+            and right.find(exp.Query) is None
+        )
+        return fixed and not is_volatile(right), number == 1
+    if number is UNKNOWN:
+        return False, False
+    if not isinstance(test, (exp.GT, exp.GTE) if flipped else (exp.LT, exp.LTE)):
+        return False, False
     strict = isinstance(test, (exp.LT, exp.GT))
-    return left, isinstance(test, below) and number - strict <= 1
+    first = (ceil(number) - 1 if strict else floor(number)) <= 1
+    return first, first
 
 
 def _known(
@@ -394,6 +538,16 @@ def _known(
     whole: dict[str, bool | None] = {}
     held = {r.alias_or_name.lower(): r for r in relations(select)}
     read = _refs(select)
+    # An ASOF or ANY join matches one row at most.
+    matched = {
+        join.this.alias_or_name.lower(): {
+            ref
+            for ref in _refs(join.args["on"])
+            if ref[0] != join.this.alias_or_name.lower()
+        }
+        for join in select.args.get("joins") or []
+        if join.args.get("on") is not None and matches_one(join)
+    }
     while True:
         before = len(known)
         known |= {ref for ref, by in rules if by <= known}
@@ -401,8 +555,10 @@ def _known(
             if whole.get(alias):
                 continue
             columns = {column for name, column in known if name == alias}
-            outside = tests(select, alias)
+            outside = _told(tests(select, alias), alias, known)
             whole[alias] = _is_whole(relation, columns, outside, keys_of)
+            if alias in matched and matched[alias] <= known:
+                whole[alias] = True
             if whole[alias]:
                 known |= {ref for ref in read if ref[0] == alias}
         if len(known) == before:
@@ -657,7 +813,7 @@ def _picks_of(
     for test, reader in tested:
         if reader:
             test = _with_constants(test, name, outputs)
-        compared = _numbered(test, reader)
+        one, first = _numbered(test, reader)
         sides = [test.this, test.args.get("expression")]
         values = [written(side, reader) for side in sides if isinstance(side, exp.Expr)]
         window = next((v for v in values if isinstance(v, exp.Window)), None)
@@ -665,7 +821,7 @@ def _picks_of(
             if test.find(exp.Window) or reader:
                 found.append(_Pick([], unsure=True, label=test.sql()))
             continue
-        found.append(_pick(test, window, values, compared is not None and compared[1]))
+        found.append(_pick(test, _stated(window, query), values, one, one and first))
     return found
 
 
@@ -683,10 +839,48 @@ def _with_constants(
     return held.unnest()
 
 
+def _stated(window: exp.Window, query: exp.Select) -> exp.Window:
+    """*window* with what the WINDOW clause of *query* says of it."""
+    name = window.args.get("alias")
+    if name is None:
+        return window
+    stated = window.copy()
+    for other in query.args.get("windows") or []:
+        if other.name.lower() != name.name.lower():
+            continue
+        other = _stated(other, query) if other.args.get("alias") else other
+        for arg in ("partition_by", "order", "spec"):
+            if not stated.args.get(arg) and other.args.get(arg):
+                stated.set(arg, other.copy().args[arg])
+    return stated
+
+
+def _reads(window: exp.Window) -> str:
+    """Which rows of its partition *window* reads for each: "all", "" if unclear.
+
+    "before" are those up to the row, "itself" the row alone.
+    """
+    spec = window.args.get("spec")
+    if spec is None:
+        return "before" if window.args.get("order") else "all"
+    if spec.args.get("exclude"):
+        return ""
+
+    def bound(at: str) -> str:
+        value, side = spec.args.get(at), spec.args.get(f"{at}_side")
+        return f"{value or 'CURRENT ROW'} {side or ''}".strip().upper()
+
+    start, end = bound("start"), bound("end")
+    if start == "UNBOUNDED PRECEDING":
+        return {"UNBOUNDED FOLLOWING": "all", "CURRENT ROW": "before"}.get(end, "")
+    rows = str(spec.args.get("kind") or "").upper() == "ROWS"
+    return "itself" if rows and start == end == "CURRENT ROW" else ""
+
+
 def _pick(
-    test: exp.Expr, window: exp.Window, values: list[exp.Expr], one: bool
+    test: exp.Expr, window: exp.Window, values: list[exp.Expr], one: bool, first: bool
 ) -> _Pick:
-    """How *test* picks rows by *window*, compared with one number if *one*."""
+    """How *test* picks rows by *window*: of *one* value, or only the *first*."""
     partition = list(window.args.get("partition_by") or [])
     order = window.args.get("order")
     keys = [ordered.this for ordered in order.expressions] if order else []
@@ -694,30 +888,22 @@ def _pick(
     of = window.this
     if isinstance(of, exp.RowNumber):
         return _Pick(partition, one=one, label=label)
-    first = one and any(value_of(v) == 1 for v in _numbers(test))
     if isinstance(of, (exp.Rank, exp.DenseRank)):
         # A rank may be of several rows: all with the same keys.
         return _Pick(partition, first=keys if first else [], label=label)
-    if isinstance(of, exp.Count) and not order and isinstance(of.this, exp.Star):
-        return _Pick(partition, one=first and isinstance(test, exp.EQ), label=label)
+    reads = _reads(window)
+    counts = isinstance(of, exp.Count) and isinstance(of.this, exp.Star)
+    if counts and first and reads in ("all", "before"):
+        # The only row, or the first: one of several that tie counts them.
+        return _Pick(partition, one=True, label=label)
     extreme = isinstance(of, (exp.Max, exp.Min)) and isinstance(test, exp.EQ)
-    if extreme and not order and _bare(of.this) in values:
+    if extreme and reads == "all" and _bare(of.this) in values:
         return _Pick(partition, first=[of.this], label=label)
-    if isinstance(of, (exp.Sum, exp.Avg, exp.Count, exp.Max, exp.Min)) and not order:
-        # One value in a partition: all of its rows pass, or none.
+    aggregate = isinstance(of, (exp.Sum, exp.Avg, exp.Count, exp.Max, exp.Min))
+    if aggregate and reads in ("all", "itself"):
+        # One value in a partition, or that of the row: it picks none of several.
         return _Pick(partition, label=label)
     return _Pick(partition, unsure=True, label=label)
-
-
-def _numbers(test: exp.Expr) -> Iterable[exp.Expr]:
-    """The constants *test* compares with; of ``n < 2``, the 1 below it."""
-    if isinstance(test, exp.In):
-        return test.expressions
-    if isinstance(test, exp.Between):
-        return [test.args["high"]]
-    if isinstance(test, (exp.LT, exp.GT)):
-        return [exp.Literal.number(1)]
-    return [test.this, test.expression]
 
 
 def _missing_of_set(
@@ -749,7 +935,9 @@ def _missing_of_set(
         found.certain |= left.certain
     for n, (leg, merged) in enumerate(legs):
         for other, others in legs[n + 1 :]:
-            left = _missing_of_two(leg, other, columns, merged & others)
+            left = _missing_of_two(
+                leg, other, columns, merged & others, _as_text(outside, name), keys_of
+            )
             found.columns |= left.columns
             found.certain |= left.certain
     return found
@@ -785,48 +973,197 @@ def _legs(
     return [(plain, merged)]
 
 
+def _as_text(outside: list[exp.Expr], name: str) -> set[str]:
+    """The columns of relation *name* a test compares with a text, as text."""
+    return {
+        side.name.lower()
+        for test in outside
+        for pair in _equated(test)
+        for side, other in (pair, pair[::-1])
+        if isinstance(side, exp.Column)
+        and side.table.lower() == name
+        and kind_of(other) == "text"
+    }
+
+
+def _labels_differ(a: Any, b: Any, exactly: bool) -> bool | None:
+    """Whether no value equals both constants; None where that is unclear.
+
+    ``'1'`` and ``'01'`` are two texts, and one number.
+    """
+    if a == b and type(a) is type(b):
+        return False
+    if a is None or b is None:
+        return True
+    if type(a) is not type(b):
+        return None
+    if exactly:
+        return True
+    try:
+        return True if float(a) != float(b) else None
+    except ValueError:
+        return True
+
+
 def _missing_of_two(
-    one: exp.Select, two: exp.Select, columns: set[str], merged: Iterable[int]
+    one: exp.Select,
+    two: exp.Select,
+    columns: set[str],
+    merged: Iterable[int],
+    texts: set[str],
+    keys_of: KeysOf,
 ) -> Missing:
-    """What is left open between a row of each of two queries of a UNION."""
+    """What is left open between a row of each of two queries of a UNION.
+
+    *texts* are the outputs the join compares as text.
+    """
+    alike = _origin(one) == _origin(two)
+    if alike and merged:
+        return Missing()
+    read = [
+        [_origin(node) for node in (*relations(leg), *_ons(leg))] for leg in (one, two)
+    ]
+    known = [_known_of(leg, columns, keys_of, read[0] == read[1]) for leg in (one, two)]
     open_: set[str] = set()
     labelled = False
     for left, right in zip(one.selects, two.selects, strict=True):
         name = left.alias_or_name.lower()
-        a, b = left.unalias(), right.unalias()
-        constants = value_of(a) is not UNKNOWN and value_of(b) is not UNKNOWN
-        same = value_of(a) == value_of(b) if constants else _origin(a) == _origin(b)
-        if name in columns:
-            if constants and not same:
+        a, b = value_of(left.unalias()), value_of(right.unalias())
+        differ: bool | None = None
+        if a is not UNKNOWN and b is not UNKNOWN:
+            differ = _labels_differ(a, b, name in texts)
+            if name in columns and differ:
                 # One value is that of one of them at most.
                 return Missing()
-        elif not same:
+            if name in columns and differ is None:
+                open_.add(name)  # ``s = 1`` is true of '1' and of '01'.
+            labelled |= name not in columns and bool(_labels_differ(a, b, True))
+        elif _same_value(left.unalias(), right.unalias(), known):
+            differ = False
+        if name not in columns and differ is not False:
             open_.add(name)
-            labelled |= constants
     if merged and not open_:
         return Missing()
-    # Of the same tables, unfiltered, both have the row.
     tables = [sorted(t.name.lower() for t in q.find_all(exp.Table)) for q in (one, two)]
-    filtered = any(
-        q.args.get(arg) for q in (one, two) for arg in ("where", "having", "qualify")
+    wheres = [
+        {_origin(test): test for test in _conjuncts(q.args.get("where"))}
+        for q in (one, two)
+    ]
+    if tables[0] == tables[1] and any(
+        _origin(value) == _origin(other) and _refs(value) <= known[0]
+        for test in wheres[0].values()
+        for against in wheres[1].values()
+        for value, other in _apart(test, against)
+    ):
+        # One value of the row that both read, on which they part.
+        return Missing()
+    # Of the same tables, both have the row, where one filters no more.
+    within = (
+        wheres[0].keys() <= wheres[1].keys() or wheres[1].keys() <= wheres[0].keys()
     )
-    certain = tables[0] == tables[1] and not filtered and (labelled or not merged)
-    return Missing(open_ or {one.selects[0].alias_or_name}, certain=certain)
+    picked = any(q.args.get(arg) for q in (one, two) for arg in ("having", "qualify"))
+    certain = tables[0] == tables[1] and within and (alike or not picked)
+    return Missing(
+        open_ or {one.selects[0].alias_or_name},
+        certain=certain and (labelled or not merged),
+    )
 
 
-def _origin(node: exp.Expr) -> object:
+def _ons(leg: exp.Select) -> list[exp.Expr]:
+    return [on for j in leg.args.get("joins") or [] if (on := j.args.get("on"))]
+
+
+def _known_of(
+    leg: exp.Select, columns: set[str], keys_of: KeysOf, alike: bool
+) -> set[Ref]:
+    """The columns of *leg* that are one value for its outputs *columns*.
+
+    Whichever rows it filters: ``WHERE product_id = 1`` fixes another product
+    than ``= 2`` does. Of the outputs' own columns only, unless both queries
+    read *alike* tables and joins.
+    """
+    fixed = {
+        ref
+        for output in leg.selects
+        if output.alias_or_name.lower() in columns
+        and (ref := _ref(output.unalias())) is not None
+    }
+    if not alike:
+        return fixed
+    unfiltered = leg.copy()
+    for clause in ("where", "having", "qualify"):
+        unfiltered.set(clause, None)
+    known, whole = _known(unfiltered, fixed, keys_of)
+    return known | {ref for ref in _refs(leg) if whole.get(ref[0])}
+
+
+def _same_value(a: exp.Expr, b: exp.Expr, known: list[set[Ref]]) -> bool:
+    """Whether two outputs of a UNION's queries are one value per row joined.
+
+    Not ``SUM(qty)`` of each: they may add up other rows.
+    """
+    return _origin(a) == _origin(b) and all(
+        _refs(value) <= of
+        and value.find(exp.AggFunc, exp.Window, exp.Query, *ROW_GENERATORS) is None
+        and not is_volatile(value)
+        for value, of in zip((a, b), known, strict=True)
+    )
+
+
+#: Per comparison: whether it holds below, at and above what it compares with.
+_HOLDS: dict[type[exp.Expr], tuple[bool, bool, bool]] = {
+    exp.EQ: (False, True, False),
+    exp.NEQ: (True, False, True),
+    exp.LT: (True, False, False),
+    exp.LTE: (True, True, False),
+    exp.GT: (False, False, True),
+    exp.GTE: (False, True, True),
+}
+
+
+def _apart(one: exp.Expr, two: exp.Expr) -> list[tuple[exp.Expr, exp.Expr]]:
+    """What *one* and *two* compare, if no value of it passes both.
+
+    ``status = 'a'`` and ``status = 'b'``, ``day < '2024'`` and ``day >=
+    '2024'``.
+    """
+    if type(one) not in _HOLDS or type(two) not in _HOLDS:
+        return []
+    holds = _HOLDS[type(one)], _HOLDS[type(two)]
+    kinds = {kind_of(one.expression), kind_of(two.expression)}
+    a, b = value_of(one.expression), value_of(two.expression)
+    if len(kinds) != 1 or not kinds <= {"int", "decimal", "text"}:
+        return []
+    if UNKNOWN in (a, b) or a is None or b is None:
+        return []
+    # Below the lower, at it, between them, at the higher, above it.
+    if a == b:
+        both = [x and y for x, y in zip(*holds, strict=True)]
+    elif kinds == {"text"} and not (type(one) is type(two) is exp.EQ):
+        return []  # Which text is the lower, its collation says.
+    else:
+        low, high = holds if a < b else holds[::-1]
+        both = [low[0] and high[0], low[1] and high[0], low[2] and high[0]]
+        both += [low[2] and high[1], low[2] and high[2]]
+    return [] if any(both) else [(one.this, two.this)]
+
+
+def _origin(node: exp.Expr) -> exp.Expr:
     """*node*, each column by the table it is of, not by its alias."""
-    select = node.find_ancestor(exp.Select)
+    select = node if isinstance(node, exp.Select) else node.find_ancestor(exp.Select)
     held = exp.paren(node.copy())
-    names = (
-        {r.alias_or_name.lower(): r.name.lower() for r in relations(select)}
-        if select is not None
-        else {}
-    )
+    read = relations(select) if select is not None else []
+    tables = [r.name.lower() for r in read if isinstance(r, exp.Table)]
+    if len(set(tables)) < len(read):
+        return held  # One table twice, or a query: only the alias tells.
+    names = {r.alias_or_name.lower(): r.name.lower() for r in read}
     for column in held.find_all(exp.Column):
         table = names.get(column.table.lower())
         if table:
             column.set("table", exp.to_identifier(table))
+    for relation in held.find_all(exp.Table):
+        if relation.alias_or_name.lower() in names:
+            relation.set("alias", None)
     return held
 
 
@@ -875,20 +1212,25 @@ def measured(select: exp.Select, outputs: set[str] | None = None) -> set[Ref]:
     }
 
 
-def _beside(select: exp.Select, anchor: str, name: str) -> set[str]:
-    """The relations joined to *anchor*, but not only by way of *name*."""
-    tested = [{ref[0] for ref in _refs(test)} for test in tests(select) if _refs(test)]
-    found = {anchor}
+def _beside(select: exp.Select, seeds: set[Ref], anchor: str, name: str) -> set[Ref]:
+    """*seeds*, and the columns of the relations an equality joins to them.
+
+    Not only by way of relation *name*. ``p.price <= o.total`` joins several p
+    to an o; an equality with no key may too, but no key says.
+    """
+    read = _refs(select)
+    rules = [
+        (ref, by)
+        for ref, by in _rules(select, anchor)
+        if by and name not in {ref[0], *(other[0] for other in by)}
+    ]
+    known = set(seeds)
     while True:
-        more = {
-            other
-            for names in tested
-            if name not in names and names & found
-            for other in names
-        }
-        if more <= found:
-            return found
-        found |= more
+        joined = {ref[0] for ref, by in rules if by <= known}
+        more = {ref for ref in read if ref[0] in joined} - known
+        if not more:
+            return known
+        known |= more
 
 
 def left_open(
@@ -906,17 +1248,29 @@ def left_open(
     row of i.
     """
     name = relation.alias_or_name.lower()
-    marked = [node for node in select.walk() if node.meta.get(_LOSSY)]
+    marked = [
+        (node, mark)
+        for node in select.walk()
+        for mark in (_LOSSY, _ROUNDS)
+        if node.meta.get(mark)
+    ]
     found, fixed = _left_open(select, relation, given, counted, keys_of)
-    if not found or not marked:
+    if not found:
         return found, fixed
-    for node in marked:
-        del node.meta[_LOSSY]
+    closer, _ = _left_open(select, relation, given, counted, keys_of, joined=True)
+    if closer is not None and not closer:
+        # One for each row of a table beside, of which there may be several.
+        found.certain = False
+        found.columns = found.columns or {name}
+    if not marked:
+        return found, fixed
+    for node, mark in marked:
+        del node.meta[mark]
     try:
-        lenient, _ = _left_open(select, relation, given, counted, keys_of)
+        lenient, _ = _left_open(select, relation, given, counted, keys_of, joined=True)
     finally:
-        for node in marked:
-            node.meta[_LOSSY] = True
+        for node, mark in marked:
+            node.meta[mark] = True
     if lenient is not None and not lenient:
         # Two keys may be one FLOAT; how many do, no key says.
         found.certain = False
@@ -933,7 +1287,7 @@ def doubled(
     order_id, 'b' ... FROM orders) i``: no relationship is between a table
     and itself, so none tells. "" for any other relation.
     """
-    if not left.certain or not isinstance(relation.this.unnest(), exp.Union):
+    if not left or not isinstance(relation.this.unnest(), exp.Union):
         return ""
     name = relation.alias_or_name.lower()
     read = {table.name.lower() for table in relation.find_all(exp.Table)}
@@ -952,7 +1306,10 @@ def _left_open(
     given: set[str],
     counted: set[Ref],
     keys_of: KeysOf,
+    joined: bool = False,
 ) -> tuple[Missing | None, set[str]]:
+    """:func:`left_open` of one row counted, or with *joined* of one of each
+    relation an equality joins to it."""
     name = relation.alias_or_name.lower()
     others = {r.alias_or_name.lower() for r in relations(select)} - {name}
     anchors: list[str | None] = [*sorted({ref[0] for ref in counted} & others)]
@@ -974,15 +1331,20 @@ def _left_open(
         for output in (query.selects if isinstance(query, exp.Select) else [])
         if value_of(output.unalias()) is not UNKNOWN
     }
+    if any(value_of(test) in (False, None) for test in tests(select, name)):
+        return Missing(), given  # ON FALSE: no row of it is joined.
     result: Missing | None = Missing()
     all_fixed: set[str] | None = None
     for anchor in anchors:
-        beside = others if anchor is None else _beside(select, anchor, name)
+        beside = others if anchor is None else {anchor}
         seeds = keys | {ref for ref in read if ref[0] in beside}
         seeds |= {(name, column) for column in given | constants}
+        if joined and anchor is not None:
+            seeds = _beside(select, seeds, anchor, name)
         known, _ = _known(select, seeds, keys_of, anchor)
         fixed = {column for of, column in known if of == name}
-        left = missing(relation, fixed, tests(select, name), keys_of)
+        outside = _told(tests(select, name), name, known)
+        left = missing(relation, fixed, outside, keys_of)
         all_fixed = fixed if all_fixed is None else all_fixed & fixed
         if left is None:
             result = None
