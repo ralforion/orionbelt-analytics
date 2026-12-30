@@ -267,6 +267,12 @@ def test_a_measure_of_the_relation_itself_is_not_judged_by_its_joins(
         ("(i.order_id = o.order_id AND i.q > 1) OR (o.order_id = i.order_id)", False),
         ("CAST(i.order_id AS BIGINT) = o.order_id", False),
         ("COALESCE(i.order_id, 0) = COALESCE(o.order_id, 0)", False),
+        ("i.order_id = (SELECT MAX(y.order_id) FROM main.orders y)", False),
+        (
+            "i.order_id = (SELECT MIN(y.order_id) FROM main.orders y "
+            "WHERE y.order_id = o.order_id)",
+            False,
+        ),
         ("i.order_id >= o.order_id", True),
         ("i.order_id = o.order_id OR i.q > 0", True),
     ],
