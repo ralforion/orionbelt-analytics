@@ -105,10 +105,12 @@ from .relation_rows import (
     KeysOf,
     Missing,
     aggregates,
-    fixed_outputs,
+    doubled,
     is_picked,
+    left_open,
     loosen,
-    missing,
+    mark_lossy,
+    measured,
     tests,
 )
 from .relation_uses import (
@@ -273,6 +275,12 @@ def inlined(
                 if keys_of is not None:
                     these += _loosened(written_in, dialect, kinds, required, keys_of)
 
+            if keys_of is not None and _reads_union_all(tree):
+                # Its branches together: each may have one row, and all several.
+                whole = _without_scalars(tree)
+                for read in (tree, whole):
+                    if read is not None:
+                        these += _loosened(read, dialect, kinds, required, keys_of)
             # Taken one at a time: each variant is a copy of the whole query.
             # Each choice of branches whole: with its outer joins inner too,
             # so that none goes unjudged for another's (_outer_joins_inner).
@@ -302,6 +310,10 @@ def inlined(
 #: it reads several rows per row joined, where no key says so (:func:`_loosened`).
 OPEN = "oba_open"
 
+#: The key of a query's ``meta`` naming the tables whose rows a UNION of
+#: themselves repeats, which no relationship shows.
+DOUBLED = "oba_doubled"
+
 #: How many relations deep :func:`_loosened` looks.
 _MAX_LOOSENED = 4
 
@@ -322,20 +334,67 @@ def _loosened(
     Empty where every relation has one row for each it is joined to, or none
     is known to have more.
     """
+    every, open_, certain = _loosened_by(tree, dialect, kinds, required, keys_of)
+    if not every or not open_:
+        return every
+    if not certain:
+        return _marked_open(every, open_)
+    # What is certain by itself, and what is not beside it.
+    sure, _, _ = _loosened_by(tree, dialect, kinds, required, keys_of, sure=True)
+    return sure + _marked_open(every, open_)
+
+
+def _reads_union_all(tree: exp.Expr) -> bool:
+    """Whether a relation of *tree* is a UNION ALL to judge whole.
+
+    One of queries that merge rows, or of one table with itself.
+    """
+    return any(
+        not union.args.get("distinct")
+        and is_relation(union)
+        and (
+            any(not keeps_rows(leg) for leg in _branches(union))
+            or len({table.name.lower() for table in union.find_all(exp.Table)}) == 1
+        )
+        for union in tree.find_all(exp.Union)
+    )
+
+
+def _marked_open(variants: list[exp.Expr], open_: set[str]) -> list[exp.Expr]:
+    for variant in variants:
+        variant.meta[OPEN] = sorted(open_)
+    return variants
+
+
+def _loosened_by(
+    tree: exp.Expr,
+    dialect: str,
+    kinds: Kinds | None,
+    required: Required | None,
+    keys_of: KeysOf,
+    sure: bool = False,
+) -> tuple[list[exp.Expr], set[str], bool]:
+    """The variants of :func:`_loosened`, with only what is certain if *sure*.
+
+    And the columns that may have several values, or not, and whether any
+    relation has several rows for certain.
+    """
     judged = [tree]
     open_: set[str] = set()
+    twice: set[str] = set()
     certain = False
     found = False
     for _ in range(_MAX_LOOSENED):
         loosened: list[exp.Expr] = []
         for variant in judged:
             changed = variant.copy()
-            left = _loosen_relations(changed, keys_of)
+            left = _loosen_relations(changed, keys_of, sure)
             if not left:
                 continue
             found = True
             certain |= any(one.certain for one in left)
-            open_ |= {column for one in left for column in one.columns}
+            twice |= {one.doubled for one in left if one.doubled}
+            open_ |= {c for one in left if not one.certain for c in one.columns}
             for each in islice(
                 _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
@@ -347,34 +406,40 @@ def _loosened(
         if not loosened:
             break
         judged = loosened[:MAX_VARIANTS]
-    if not found:
-        return []
-    if not certain:
-        for variant in judged:
-            variant.meta[OPEN] = sorted(open_)
-    return judged
+    for variant in judged if twice else []:
+        variant.meta[DOUBLED] = sorted(twice)
+    return (judged if found else []), open_, certain
 
 
-def _loosen_relations(tree: exp.Expr, keys_of: KeysOf) -> list[Missing]:
-    """Loosen what repeats the rows of an aggregating SELECT of *tree*."""
+def _loosen_relations(
+    tree: exp.Expr, keys_of: KeysOf, sure: bool = False
+) -> list[Missing]:
+    """Loosen what repeats the rows of an aggregating SELECT of *tree*.
+
+    Only what does so for certain, if *sure*.
+    """
     found: list[Missing] = []
+    mark_lossy(tree, keys_of)
     for select in list(tree.find_all(exp.Select)):
         if aggregates(select):
-            _loosen_read(select, {}, keys_of, found)
+            _loosen_read(select, {}, measured(select), keys_of, found, sure)
     return found
 
 
 def _loosen_read(
     select: exp.Select,
     given: Mapping[str, set[str]],
+    counted: set[tuple[str, str]],
     keys_of: KeysOf,
     found: list[Missing],
+    sure: bool,
 ) -> None:
     """Loosen the relations *select* reads, and those they read, into *found*.
 
-    *given* are the columns of each its own reader fixes. Beside the repeats
-    of one (:func:`_repeats_beside`) none has a single row: which one they
-    are of is no longer told.
+    *given* are the columns of each its own reader fixes, *counted* those
+    whose repeats an aggregate counts. Beside the repeats of one
+    (:func:`_repeats_beside`) none has a single row: which one they are of is
+    no longer told.
     """
     outside = tests(select)
     repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
@@ -382,13 +447,14 @@ def _loosen_read(
         if not isinstance(relation, exp.Subquery):
             continue
         name = relation.alias_or_name.lower()
-        fixed = fixed_outputs(select, name) | given.get(name, set())
-        left = missing(relation, fixed, outside, keys_of)
+        left, fixed = left_open(
+            select, relation, given.get(name, set()), counted, keys_of
+        )
         if left is None:
             continue
         if repeated:
             left.certain = True
-        if not left:
+        if not left or (sure and not left.certain):
             continue
         read = fixed | {
             column.name.lower()
@@ -397,6 +463,7 @@ def _loosen_read(
             for column in clause.find_all(exp.Column)
             if column.table.lower() == name
         }
+        left.doubled = doubled(select, relation, left, counted)
         loosen(relation, read, is_picked(relation, outside))
         found.append(left)
         inner = relation.this
@@ -410,7 +477,9 @@ def _loosen_read(
                     passed.setdefault(value.table.lower(), set()).add(
                         value.name.lower()
                     )
-            _loosen_read(inner, passed, keys_of, found)
+            of = {column for table, column in counted if table == name}
+            within = measured(inner, outputs=of) if of else set()
+            _loosen_read(inner, passed, within, keys_of, found, sure)
 
 
 def _without_scalars(tree: exp.Expr) -> exp.Expr | None:
