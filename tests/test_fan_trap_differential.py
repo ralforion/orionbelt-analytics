@@ -2148,6 +2148,50 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
                 ("1", "TRUE", True),
             )
         ),
+        # What tests say of both leaves some of their pairs.
+        *(
+            (
+                f"SELECT {distinct} order_id, UNNEST([1, 2]) AS g, "
+                f"UNNEST([0 + 1, {two}]) AS n "
+                "FROM main.lines GROUP BY order_id, UNNEST([1, 2])",
+                test,
+                doubled,
+            )
+            for distinct in ("", "DISTINCT")
+            for two, test, doubled in (
+                ("2", "i.g < i.n", False),
+                ("2", "i.g + i.n = 2", False),
+                ("2", "i.g = i.n", True),
+                ("2", "i.g + i.n = 3", True),
+                ("2, 3", "i.g < i.n", True),
+                ("2, 3", "i.g > i.n", False),
+            )
+        ),
+        # A list beside a window, or a column that is not joined, tells apart.
+        *(
+            (
+                f"SELECT DISTINCT order_id, COUNT(*) OVER () * UNNEST({values}) AS n "
+                "FROM main.lines GROUP BY order_id",
+                test,
+                doubled,
+            )
+            for values, test, doubled in (
+                ("[1, 2]", "TRUE", True),
+                ("range(33)", "TRUE", True),
+                ("[1]", "TRUE", False),
+                ("[1, 2]", "i.n = 1", False),
+            )
+        ),
+        *(
+            (
+                f"SELECT DISTINCT order_id, {column} + UNNEST([1, 2]) AS n, "
+                "UNNEST([1, 2]) AS g FROM main.lines "
+                "GROUP BY order_id, item_id, UNNEST([1, 2])",
+                "i.g = 1",
+                column == "item_id",
+            )
+            for column in ("item_id", "order_id")
+        ),
         # Also one that is written the same, but is not the key.
         (
             "SELECT order_id, UNNEST([1, 2]) AS n FROM main.lines "
@@ -2225,6 +2269,41 @@ def test_another_value_for_each_row_fixes_none(
         f"ON i.order_id = o.order_id AND {condition}"
     )
     assert typed[1].validate(sql, "duckdb").is_valid is fixes
+
+
+@pytest.mark.parametrize(
+    ("joined", "fixed"),
+    [
+        ("i.order_id = o.order_id", True),
+        # Both 16777216 and 16777217 are one FLOAT, and two labels.
+        ("i.order_id = o.order_id::FLOAT", False),
+        ("i.order_id = o.order_id::FLOAT::INT", True),
+        ("i.order_id = o.order_id::FLOAT AND i.order_id = o.order_id", True),
+        ("i.order_id = o.other", True),
+        ("i.order_id = o.rounded", False),
+    ],
+)
+def test_a_label_of_a_key_is_fixed_only_by_one_value_of_it(
+    typed: tuple[Any, OBQCValidator], joined: str, fixed: bool
+) -> None:
+    sql = (
+        "WITH o AS (SELECT order_id, order_id AS other, order_id::FLOAT AS rounded, "
+        "total FROM main.orders) SELECT SUM(o.total) FROM o JOIN ("
+        "SELECT DISTINCT order_id, order_id::VARCHAR AS label FROM main.lines "
+        f"GROUP BY order_id, UNNEST([1, 2])) i ON {joined}"
+    )
+    assert typed[1].validate(sql, "duckdb").is_valid is fixed
+
+
+def test_two_order_numbers_are_one_float() -> None:
+    connection = duckdb.connect()
+    connection.execute(
+        "CREATE TABLE o AS SELECT * FROM (VALUES (16777216, 40), (16777217, 150)) "
+        "t(order_id, total); CREATE TABLE lines AS SELECT order_id FROM o"
+    )
+    sql = "SELECT SUM(o.total) FROM o JOIN lines i ON i.order_id = o.order_id"
+    assert connection.execute(sql).fetchone() == (190,)
+    assert connection.execute(sql + "::FLOAT").fetchone() != (190,)
 
 
 def test_what_cannot_be_followed_counts_as_repeated(
