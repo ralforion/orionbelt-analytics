@@ -27,9 +27,37 @@ class _Unknown:
 UNKNOWN = _Unknown()
 
 #: Functions that return another value each time they are called.
-_VOLATILE = (exp.Rand, exp.Randn, exp.Uuid)
+_VOLATILE = (
+    exp.Rand,
+    exp.Randn,
+    exp.Randstr,
+    exp.Uuid,
+    exp.Uniform,
+    exp.Normal,
+    exp.Zipf,
+    exp.Seq1,
+    exp.Seq2,
+    exp.Seq4,
+    exp.Seq8,
+)
 _VOLATILE_NAMES = frozenset(
-    {"nextval", "generateuuidv4", "generateuuidv7", "uuidv4", "uuidv7", "randomuuid"}
+    {
+        "clock_timestamp",
+        "generateuuidv4",
+        "generateuuidv7",
+        "newid",
+        "nextval",
+        "rand32",
+        "rand64",
+        "randcanonical",
+        "random_bytes",
+        "randomuuid",
+        "setval",
+        "timeofday",
+        "uuid_short",
+        "uuidv4",
+        "uuidv7",
+    }
 )
 
 #: The longest range written out (:func:`elements`); a longer one is several.

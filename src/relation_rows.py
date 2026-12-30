@@ -150,7 +150,11 @@ def _equated(condition: exp.Expr | None) -> list[tuple[exp.Expr, exp.Expr]]:
 def _equalities(select: exp.Select) -> list[tuple[exp.Expr, exp.Expr]]:
     """What the joins and the WHERE of *select* require to be equal."""
     required = tests(select)
-    return _equated(exp.and_(*required, copy=True)) if required else []
+    if not required:
+        return []
+    # One with random() is another value for each row: it fixes none.
+    pairs = _equated(exp.and_(*required, copy=True))
+    return [pair for pair in pairs if not any(map(is_volatile, pair))]
 
 
 def _only_tests(join: exp.Join) -> bool:
@@ -401,7 +405,8 @@ def _missing_before(
         merged = list(on.expressions) if on is not None else list(outputs.values())
         if on is not None:
             merged = [_output(key, query, outputs) for key in merged]
-        unmerged = open_(list(settling(merged)))
+        # A window's value is fixed itself, or by what it is worked out from.
+        unmerged = open_(list(settling(key for key in merged if key not in given)))
         if not unmerged:
             return unmerged
     numbered = _missing_of_numbered(query, outputs, name, outside, open_)

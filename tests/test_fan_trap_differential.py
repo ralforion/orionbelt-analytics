@@ -1892,6 +1892,7 @@ def test_one_row_is_left_per_joined_row_and_not_per_key(
 PADDED = "UNNEST(range(1)) AS n, UNNEST(range({m})) AS extra"
 UNITS_OF = f"({UNITS}) z"
 FLOATS = "UNNEST([16777216::FLOAT, 16777217])"
+RANKED = "RANK() OVER (PARTITION BY order_id"
 MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
 
 
@@ -2055,6 +2056,26 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
                 ("COUNT(*) OVER ()", "TRUE", False),
                 ("RANK() OVER (ORDER BY z.order_id)", "TRUE", False),
                 ("RANK() OVER (ORDER BY z.n)", "TRUE", True),
+                *(
+                    (f"{rank}(ORDER BY z.n) OVER (PARTITION BY z.order_id)", test, both)
+                    for rank, first in (
+                        ("RANK", 1),
+                        ("PERCENT_RANK", 0),
+                        ("CUME_DIST", 0.5),
+                    )
+                    for test, both in (("TRUE", True), (f"i.n = {first}", False))
+                ),
+                ("RANK(ORDER BY z.order_id) OVER ()", "TRUE", False),
+                ("SUM(z.n ORDER BY z.n) OVER (PARTITION BY z.order_id)", "TRUE", False),
+                (
+                    "RANK() OVER (PARTITION BY z.order_id ORDER BY z.n)",
+                    "i.n < 2",
+                    False,
+                ),
+                ("RANK() OVER (PARTITION BY z.order_id ORDER BY z.n)", "i.n < 3", True),
+                ("z.order_id % 2", "TRUE", False),
+                ("'o' || z.order_id", "TRUE", False),
+                ("z.order_id + z.n", "TRUE", True),
                 ("'web'", "TRUE", False),
                 ("1", "TRUE", False),
                 ("'a' || 'b'", "TRUE", False),
@@ -2093,9 +2114,75 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
                 ("", "ROW_NUMBER() OVER (PARTITION BY order_id)", "i.n <= 2", True),
                 ("", "COUNT(*) OVER ()", "TRUE", False),
                 ("", "RANK() OVER (ORDER BY item_id)", "TRUE", True),
+                ("", "RANK(ORDER BY item_id) OVER ()", "TRUE", True),
+                ("", f"{RANKED} ORDER BY item_id)", "i.n = 1", False),
+                ("", "'o' || order_id", "TRUE", False),
                 (" ON (1)", "item_id", "TRUE", False),
                 (" ON (1, 2)", "item_id", "TRUE", True),
             )
+        ),
+        *(
+            (
+                f"SELECT DISTINCT order_id, {value} AS n FROM main.lines "
+                "GROUP BY order_id, item_id, UNNEST([1, 2])",
+                test,
+                doubled,
+            )
+            for value, test, doubled in (
+                ("order_id % 2", "TRUE", False),
+                ("'o' || order_id", "TRUE", False),
+                ("item_id * 2", "TRUE", True),
+                (f"{RANKED} ORDER BY item_id)", "i.n = 1", False),
+                (f"{RANKED} ORDER BY item_id)", "TRUE", True),
+            )
+        ),
+        # A list in an output is run for each group a list in a key makes.
+        *(
+            (
+                f"SELECT {distinct} order_id, UNNEST({ns}) AS n, UNNEST({es}) AS e "
+                f"FROM main.lines GROUP BY order_id, UNNEST({ns})",
+                test,
+                doubled,
+            )
+            for distinct in ("", "DISTINCT")
+            for ns, es in (
+                ("[1, 2]", "[10, 20]"),
+                ("range(1, 41)", "range(10, 60, 10)"),
+                ("range(1, 41)", "range(10, 60)"),
+            )
+            for test, doubled in (
+                ("i.n = 1", True),
+                ("i.e = 10", True),
+                ("i.e = i.n * 10", True),
+                ("i.n = 1 AND i.e = 10", False),
+            )
+        ),
+        *(
+            (
+                f"SELECT DISTINCT ON (order_id, UNNEST([10, 20])) order_id, "
+                f"UNNEST([10, 20]) AS n, {other} AS e "
+                "FROM main.lines GROUP BY order_id, UNNEST([1, 2])",
+                test,
+                doubled,
+            )
+            for other, test, doubled in (
+                ("1", "i.n = 10", False),
+                ("1", "TRUE", True),
+            )
+        ),
+        # Also one that is written the same, but is not the key.
+        (
+            "SELECT order_id, UNNEST([1, 2]) AS n FROM main.lines "
+            "GROUP BY order_id, UNNEST([1, 2]) + 0",
+            "i.n = 1",
+            True,
+        ),
+        (
+            "SELECT DISTINCT order_id, ABS(UNNEST([-1, 1])) AS a, "
+            "UNNEST([-1, 1]) + UNNEST([5]) AS n FROM main.lines "
+            "GROUP BY order_id, UNNEST([-1, 1])",
+            "TRUE",
+            True,
         ),
     ],
 )
@@ -2137,6 +2224,42 @@ def test_a_group_of_a_generated_value_holds_one_row(
     assert all(rows == orders for rows, orders in counts) is (right is not False)
     sql = f"SELECT i.n, SUM(o.total) {joined}"
     assert validator.validate(sql, "duckdb").is_valid is (right is True), sql
+
+
+@pytest.mark.parametrize("value", ["CAST(random() * 9 AS INT)", "nextval('n')"])
+def test_a_key_equal_to_another_value_for_each_row_is_not_fixed(
+    typed: tuple[Any, OBQCValidator], value: str
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN (SELECT order_id, item_id "
+        "FROM main.lines GROUP BY order_id, item_id) i "
+        "ON i.order_id = o.order_id AND i.item_id = "
+    )
+    assert typed[1].validate(sql + "5", "duckdb").is_valid
+    assert not typed[1].validate(sql + value, "duckdb").is_valid
+
+
+@pytest.mark.parametrize("values", ["[1, 2]", "range(40)"])
+@pytest.mark.parametrize(
+    ("condition", "fixes"),
+    [
+        ("i.n = 1 + CAST(random() AS INT)", False),
+        ("i.n IN (1 + CAST(random() AS INT))", False),
+        ("i.n = CAST(uuid() IS NOT NULL AS INT)", False),
+        ("i.n = nextval('numbers')", False),
+        ("i.n = 1 + ABS(0)", True),
+        ("i.n = o.order_id", True),
+    ],
+)
+def test_another_value_for_each_row_fixes_none(
+    typed: tuple[Any, OBQCValidator], values: str, condition: str, fixes: bool
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN (SELECT order_id, "
+        f"UNNEST({values}) AS n FROM main.lines GROUP BY order_id) i "
+        f"ON i.order_id = o.order_id AND {condition}"
+    )
+    assert typed[1].validate(sql, "duckdb").is_valid is fixes
 
 
 def test_what_cannot_be_followed_counts_as_repeated(
