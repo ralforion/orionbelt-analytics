@@ -1964,6 +1964,28 @@ MISSING = "(SELECT order_id, NULLIF(qty, qty) AS q FROM main.lines)"
             )
         ),
         (f"SELECT z.order_id, 'web' AS n FROM {UNITS_OF} GROUP BY 1, 2", "TRUE", False),
+        # So too without a generator, whatever is grouped or numbered before.
+        *(
+            (
+                f"SELECT DISTINCT{on} order_id, {value} AS n FROM main.lines{group}",
+                test,
+                doubled,
+            )
+            for group in ("", " GROUP BY order_id, item_id")
+            for on, value, test, doubled in (
+                ("", "ROW_NUMBER() OVER ()", "TRUE", True),
+                ("", "ROW_NUMBER() OVER ()", "i.n = 1", False),
+                ("", "ROW_NUMBER() OVER (PARTITION BY order_id)", "i.n <= 1", False),
+                ("", "ROW_NUMBER() OVER (PARTITION BY order_id)", "i.n <= 2", True),
+                ("", "COUNT(*) OVER ()", "TRUE", False),
+                ("", "RANK() OVER (ORDER BY item_id)", "TRUE", True),
+                ("", "RANK(ORDER BY item_id) OVER ()", "TRUE", True),
+                ("", f"{RANKED} ORDER BY item_id)", "i.n = 1", False),
+                ("", "'o' || order_id", "TRUE", False),
+                (" ON (1)", "item_id", "TRUE", False),
+                (" ON (1, 2)", "item_id", "TRUE", True),
+            )
+        ),
         *(
             (
                 f"SELECT DISTINCT order_id, {value} AS n FROM main.lines "
@@ -2111,6 +2133,19 @@ def test_a_group_of_a_generated_value_holds_one_row(
     assert all(rows == orders for rows, orders in counts) is (right is not False)
     sql = f"SELECT i.n, SUM(o.total) {joined}"
     assert validator.validate(sql, "duckdb").is_valid is (right is True), sql
+
+
+@pytest.mark.parametrize("value", ["CAST(random() * 9 AS INT)", "nextval('n')"])
+def test_a_key_equal_to_another_value_for_each_row_is_not_fixed(
+    typed: tuple[Any, OBQCValidator], value: str
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o JOIN (SELECT order_id, item_id "
+        "FROM main.lines GROUP BY order_id, item_id) i "
+        "ON i.order_id = o.order_id AND i.item_id = "
+    )
+    assert typed[1].validate(sql + "5", "duckdb").is_valid
+    assert not typed[1].validate(sql + value, "duckdb").is_valid
 
 
 @pytest.mark.parametrize("values", ["[1, 2]", "range(40)"])

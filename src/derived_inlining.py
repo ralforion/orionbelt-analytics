@@ -83,6 +83,7 @@ from .constant_values import (
 from .group_grain import (
     BRANCH_OF,
     LABEL_OF,
+    ONE_READ,
     ROW_GENERATORS,
     as_re2,
     common_kind,
@@ -95,6 +96,16 @@ from .group_grain import (
     matcher_pattern,
     only_tests,
     unplace,
+)
+from .relation_rows import (
+    KeysOf,
+    Missing,
+    aggregates,
+    fixed_outputs,
+    is_picked,
+    loosen,
+    missing,
+    tests,
 )
 from .relation_uses import (
     NamedKinds,
@@ -196,6 +207,7 @@ def inlined(
     visible: Visible | None = None,
     kinds: Kinds | None = None,
     required: Required | None = None,
+    keys_of: KeysOf | None = None,
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -213,6 +225,9 @@ def inlined(
         kinds: The kind of value each of *schema*'s columns holds
             (:data:`Kinds`), for a column two joined columns fold into.
         required: Which columns of a table are never NULL (:data:`Required`).
+        keys_of: The keys of a table, to tell which relations that group,
+            de-duplicate or limit their rows still repeat those they are
+            joined to (:func:`_loosened`); without it, none is judged.
 
     Returns:
         The query with its relations written in: once, or -- when it reads
@@ -250,6 +265,8 @@ def inlined(
                 inner = _outer_joins_inner(written_in, dialect, required)
                 if inner is not None:
                     these.append(_written_in(inner, dialect))
+                if keys_of is not None:
+                    these += _loosened(written_in, dialect, kinds, required, keys_of)
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -262,6 +279,121 @@ def inlined(
                 written.add(text)
                 merged.append(variant)
     return merged
+
+
+#: The key of a query's ``meta`` naming the columns that may give a relation
+#: it reads several rows per row joined, where no key says so (:func:`_loosened`).
+OPEN = "oba_open"
+
+#: How many relations deep :func:`_loosened` looks.
+_MAX_LOOSENED = 4
+
+
+def _loosened(
+    tree: exp.Expr,
+    dialect: str,
+    kinds: Kinds | None,
+    required: Required | None,
+    keys_of: KeysOf,
+) -> list[exp.Expr]:
+    """*tree* with the relations that still repeat rows written in too.
+
+    ``orders o JOIN (SELECT order_id, product_id ... GROUP BY 1, 2) i`` by
+    ``order_id`` meets an order once per product, and ``(SELECT order_id ...
+    LIMIT 5) i`` may, whatever they group or limit: written as relations that
+    keep their rows (:func:`src.relation_rows.loosen`), they are written in.
+    Empty where every relation has one row for each it is joined to, or none
+    is known to have more.
+    """
+    judged = [tree]
+    open_: set[str] = set()
+    certain = False
+    found = False
+    for _ in range(_MAX_LOOSENED):
+        loosened: list[exp.Expr] = []
+        for variant in judged:
+            changed = variant.copy()
+            left = _loosen_relations(changed, keys_of)
+            if not left:
+                continue
+            found = True
+            certain |= any(one.certain for one in left)
+            open_ |= {column for one in left for column in one.columns}
+            for each in islice(
+                _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
+            ):
+                written = _written_in(each, dialect)
+                loosened.append(written)
+                inner = _outer_joins_inner(written, dialect, required)
+                if inner is not None:
+                    loosened.append(_written_in(inner, dialect))
+        if not loosened:
+            break
+        judged = loosened[:MAX_VARIANTS]
+    if not found:
+        return []
+    if not certain:
+        for variant in judged:
+            variant.meta[OPEN] = sorted(open_)
+    return judged
+
+
+def _loosen_relations(tree: exp.Expr, keys_of: KeysOf) -> list[Missing]:
+    """Loosen what repeats the rows of an aggregating SELECT of *tree*."""
+    found: list[Missing] = []
+    for select in list(tree.find_all(exp.Select)):
+        if aggregates(select):
+            _loosen_read(select, {}, keys_of, found)
+    return found
+
+
+def _loosen_read(
+    select: exp.Select,
+    given: Mapping[str, set[str]],
+    keys_of: KeysOf,
+    found: list[Missing],
+) -> None:
+    """Loosen the relations *select* reads, and those they read, into *found*.
+
+    *given* are the columns of each its own reader fixes. Beside the repeats
+    of one (:func:`_repeats_beside`) none has a single row: which one they
+    are of is no longer told.
+    """
+    outside = tests(select)
+    repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
+    for relation in _relation_holders_read(select):
+        if not isinstance(relation, exp.Subquery):
+            continue
+        name = relation.alias_or_name.lower()
+        fixed = fixed_outputs(select, name) | given.get(name, set())
+        left = missing(relation, fixed, outside, keys_of)
+        if left is None:
+            continue
+        if repeated:
+            left.certain = True
+        if not left:
+            continue
+        read = fixed | {
+            column.name.lower()
+            for clause in (*outside, select.args.get("group"))
+            if clause is not None
+            for column in clause.find_all(exp.Column)
+            if column.table.lower() == name
+        }
+        loosen(relation, read, is_picked(relation, outside))
+        found.append(left)
+        inner = relation.this
+        if isinstance(inner, exp.Select):
+            passed: dict[str, set[str]] = {}
+            for output in inner.selects:
+                value = output.unalias()
+                if output.alias_or_name.lower() in fixed and isinstance(
+                    value, exp.Column
+                ):
+                    passed.setdefault(value.table.lower(), set()).add(
+                        value.name.lower()
+                    )
+            _loosen_read(inner, passed, keys_of, found)
 
 
 def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
@@ -1368,6 +1500,23 @@ class _Rows(Enum):
     REPEATED = "repeated"
 
 
+def _write_merged(
+    outputs: list[exp.Expr], keys: list[exp.Expr], rows: list[list[exp.Expr]] | None
+) -> None:
+    """Write each of *outputs* that is one of *keys* as its value, if it has one.
+
+    ``SELECT DISTINCT order_id, UNNEST([7, 7]) AS n`` returns a row per order.
+    """
+    if rows is None or len(rows) != 1:
+        return
+    values = list(zip([key.copy() for key in keys], rows[0], strict=True))
+    for output in outputs:
+        value = next((v for key, v in values if key == output), None)
+        if value is not None and output.parent is not None:
+            named = isinstance(output.parent, exp.Alias)
+            output.replace(value.copy() if named else exp.alias_(value, "unnest"))
+
+
 def _named_kinds(tree: exp.Expr, kinds: Kinds | None) -> NamedKinds:
     """What the columns *tree* reads hold, by their names alone.
 
@@ -1648,10 +1797,16 @@ def _take_generators(
                 all(map(is_fixed, _keys_left(keys, ones))) for keys in use.merged
             ):
                 through += use.through
+    if left is not _Rows.REPEATED:
+        for node in (*grouped, *(sorting if merges else ())):
+            node.meta[ONE_READ] = True
     if longest == 1:
         for node in _generators_in(select.selects):
             if node.parent is not select and not _is_grouped(node, grouping):
                 node.replace(_at_step(node, 0, dialect))
+    if distinct is not None and after and not distinct.args.get("on"):
+        _write_merged(after, after, apart)
+    _write_merged(outputs, grouping, groups)
     shown = any(_is_grouped(n, grouping) for n in _generators_in(outputs))
     _set_keys(query, "group", groups, bool(grouping) and shown)
     _set_keys(inner, "distinct", apart, True)

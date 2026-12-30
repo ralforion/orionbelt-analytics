@@ -29,6 +29,7 @@ from sqlglot.errors import ParseError
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
     ELSEWHERE,
+    OPEN,
     Required,
     Schema,
     Visible,
@@ -71,6 +72,7 @@ from .name_suggestions import (
 )
 from .null_logic import may_hold, stated
 from .personal_data import enabled as personal_data_enabled
+from .relation_rows import KeysOf, TableKeys
 from .relationship_validation import (
     STATUS_CONFIRMED,
     STATUS_PARTIAL,
@@ -3800,6 +3802,36 @@ class OBQCValidator:
         }
         self._wide_for = connection
 
+    def _table_keys(self, dialect: str) -> KeysOf:
+        """The keys of a table reference, for :mod:`src.relation_rows`."""
+        referenced: dict[str, set[frozenset[str]]] = {}
+        naming: dict[str, set[str]] = {}
+        for rel in (
+            self._schema_cache.relationships.values() if self._schema_cache else ()
+        ):
+            many, one = rel.from_table.lower(), rel.to_table.lower()
+            pairs = rel.pairs
+            if rel.relationship_type == "one_to_many":
+                many, one = one, many
+                pairs = tuple((b, a) for a, b in pairs)
+            referenced.setdefault(one, set()).add(
+                frozenset(b.lower() for _, b in pairs)
+            )
+            naming.setdefault(many, set()).update(a.lower() for a, _ in pairs)
+
+        def keys_of(node: exp.Table) -> TableKeys | None:
+            table = self._declared_table(node, dialect)
+            if table is None:
+                return None
+            name = node.name.lower()
+            primary = frozenset(k.lower() for k in table.primary_keys)
+            unique = referenced.get(name, set()) | ({primary} if primary else set())
+            return TableKeys(
+                tuple(unique), primary | frozenset(naming.get(name, set()))
+            )
+
+        return keys_of
+
     def _grain_catalog(
         self, cte_refs: set[int], dialect: str = ""
     ) -> Callable[[exp.Table], Keyed | None]:
@@ -7258,6 +7290,12 @@ class OBQCValidator:
         "aggregates the repeated rows."
     )
 
+    #: Said where a relation may have one row per row joined, for all that is known.
+    OPEN_NOTE = (
+        " It may be right: nothing says whether {columns} can have more than one "
+        "value per row joined. If it can, join by it too, or aggregate without it."
+    )
+
     def _detect_fan_trap_inlined(
         self, parsed: exp.Expr, result: OBQCResult, dialect: str, blocking: bool
     ) -> None:
@@ -7274,9 +7312,11 @@ class OBQCValidator:
         join is.
 
         A relation that groups, de-duplicates, numbers its rows by a window or
-        limits them is not written in, so the pre-aggregation and the
-        ``ROW_NUMBER() ... = 1`` that undo a fan-out still pass. A query
-        sqlglot cannot rewrite is judged as written only.
+        limits them is written in only where the join does not fix one row of
+        it (:mod:`src.relation_rows`), so the pre-aggregation and the
+        ``ROW_NUMBER() ... = 1`` that undo a fan-out still pass. Where only a
+        column no key names is open, it warns. A query sqlglot cannot rewrite
+        is judged as written only.
         """
         if self._schema_cache is None or not worth_inlining(parsed):
             return
@@ -7295,13 +7335,18 @@ class OBQCValidator:
             visible,
             self._kinds_read(dialect),
             partial(self._never_null_column, cte_refs=set(), dialect=dialect),
+            self._table_keys(dialect),
         ):
             scratch = OBQCResult(is_valid=True)
+            # Columns no key says have several values per row joined: a warning.
+            unsure: list[str] = variant.meta.get(OPEN) or []
             refs: set[int] = set()
             self._extract_ctes(variant, scratch, refs)
             self._extract_tables(variant, scratch, refs)
             self._extract_joins(variant, scratch, refs, dialect)
-            self._detect_fan_trap(scratch, blocking=blocking, dialect=dialect)
+            self._detect_fan_trap(
+                scratch, blocking=blocking and not unsure, dialect=dialect
+            )
             fan_traps = [
                 i
                 for i in scratch.issues
@@ -7332,6 +7377,9 @@ class OBQCValidator:
                 ):
                     continue
                 issue.message += self.INLINED_NOTE
+                if unsure:
+                    finding["assumed"] = True
+                    issue.message += self.OPEN_NOTE.format(columns=", ".join(unsure))
                 issue.location = "Inside a CTE or derived table"
                 if before is None:
                     result.fan_trap_findings.append(finding)

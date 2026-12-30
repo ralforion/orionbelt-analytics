@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC sees rows repeated by a CTE or derived table that groups, limits or
+  de-duplicates.** `orders o JOIN (SELECT order_id, product_id ... GROUP BY
+  order_id, product_id) i ON i.order_id = o.order_id` meets an order once per
+  product, but any `GROUP BY`, `DISTINCT`, `UNION`, `LIMIT` or window
+  function in the relation hid it. Now the join has to fix one row of the
+  relation: its grouping keys, or what follows from them by primary keys and
+  equalities. One row per key still passes, by `GROUP BY`, `DISTINCT ON`,
+  `ROW_NUMBER() ... = 1`, `LIMIT 1` or an aggregate alone. Where only a
+  column that is part of no key is left open (`DISTINCT customer_id,
+  customer_name`), it warns instead of blocking.
 - **A row generator in a query's output no longer blocks its total.**
   `SELECT SUM(o.total), UNNEST([1, 2]) ...` was blocked as if every row
   were repeated before the sum; PostgreSQL, DuckDB and ClickHouse compute
