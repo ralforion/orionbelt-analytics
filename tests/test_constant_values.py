@@ -13,6 +13,8 @@ from sqlglot import exp
 
 from src.constant_values import (
     UNKNOWN,
+    Held,
+    are_one_to,
     elements,
     may_round,
     other_value,
@@ -207,6 +209,13 @@ def test_two_numbers_may_be_one_to_a_float() -> None:
         ("x + 1::DOUBLE", True),
         ("GREATEST(x, 1::FLOAT)", True),
         ("f(x)", True),
+        ("POWER(2, 53)", True),
+        ("x / 1", True),
+        ("x // 1", False),
+        ("SQRT(x)", True),
+        ("(SELECT POWER(2, 53))", True),
+        ("COUNT(*)", False),
+        ("MAX(x) OVER ()", False),
     ],
 )
 def test_what_is_compared_with_a_float_may_be_rounded(sql: str, rounded: bool) -> None:
@@ -290,3 +299,44 @@ def test_a_list_that_is_not_written_is_not_counted(sql: str) -> None:
 )
 def test_a_limit_states_its_rows(clause: str, rows: int | None) -> None:
     assert row_limit(_parsed(f"SELECT x FROM t {clause}")) == rows
+
+
+@pytest.mark.parametrize(
+    ("sql", "other", "several"),
+    [
+        ("n", "n", False),
+        ("n", "n::DOUBLE", False),
+        ("n", "n / 1", False),
+        ("n", "n::FLOAT", True),
+        ("big", "big", False),
+        ("big", "big::DOUBLE", True),
+        ("big", "POWER(2, 53)", True),
+        ("big", "9007199254740992 / 1", True),
+        ("t", "n", True),
+        ("t", "t", False),
+        ("t", "'1'", False),
+        ("t || ''", "n", True),
+        ("t::VARCHAR", "n", True),
+        ("COALESCE(t, 'x')", "n", True),
+        ("t::INT", "n", False),
+        # The text of an integer is one for each, that of two types is not.
+        ("n::VARCHAR", "n", False),
+        ("COALESCE(n::VARCHAR, (n + 0.5)::VARCHAR)", "n", True),
+        ("f(n)", "n", True),
+    ],
+)
+def test_two_values_may_be_equal_to_one(sql: str, other: str, several: bool) -> None:
+    columns = {
+        "n": frozenset({Held.SMALL}),
+        "big": frozenset({Held.EXACT}),
+        "t": frozenset({Held.TEXT}),
+    }
+    assert are_one_to(_parsed(sql), _parsed(other), columns) is several
+
+
+def test_a_window_is_one_value_only_in_one_row() -> None:
+    window = _parsed("COUNT(*) OVER () * 1")
+    assert not same_value(window, window.copy())
+    assert same_value(window, window.copy(), windowed=True)
+    volatile = _parsed("MAX(random()) OVER ()")
+    assert not same_value(volatile, volatile.copy(), windowed=True)

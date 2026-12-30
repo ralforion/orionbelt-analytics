@@ -392,6 +392,32 @@ def _sql_kind(sql_type: str) -> str:
     return kind  # INT(11): a display width
 
 
+#: Integer types of 32 bits at most. Not INT8: 64 bits in PostgreSQL.
+_NARROW_INTEGERS = frozenset(
+    {
+        "int",
+        "integer",
+        "int4",
+        "int32",
+        "uint32",
+        "uinteger",
+        "mediumint",
+        "smallint",
+        "usmallint",
+        "int2",
+        "int16",
+        "uint16",
+        "tinyint",
+        "utinyint",
+        "uint8",
+        "serial",
+        "smallserial",
+    }
+)
+
+#: Dialects whose INTEGER is wider: of 64 bits, or of 38 digits.
+_WIDE_INTEGERS = frozenset({"bigquery", "snowflake"})
+
 #: SQL types whose digits their parameters state, as precision and scale.
 _DECIMAL_NAMES = frozenset(
     {"decimal", "numeric", "number", "dec", "bignumeric", "bigdecimal"}
@@ -7336,6 +7362,7 @@ class OBQCValidator:
             self._kinds_read(dialect),
             partial(self._never_null_column, cte_refs=set(), dialect=dialect),
             self._table_keys(dialect),
+            self._narrow_integers(dialect),
         ):
             scratch = OBQCResult(is_valid=True)
             # Columns no key says have several values per row joined: a warning.
@@ -7543,6 +7570,20 @@ class OBQCValidator:
             }
             for db, tables in kinds.items()
         }
+
+    def _narrow_integers(self, dialect: str) -> frozenset[str]:
+        """The names whose columns all hold integers of 32 bits at most."""
+        cache = self._schema_cache
+        if cache is None or dialect in _WIDE_INTEGERS:
+            return frozenset()
+        narrow: dict[str, bool] = {}
+        for table in cache.tables.values():
+            for name, column in table.columns.items():
+                written = (column.sql_data_type or "").strip().lower()
+                narrow[name.lower()] = narrow.get(name.lower(), True) and (
+                    column.sql_type_declared and written in _NARROW_INTEGERS
+                )
+        return frozenset(name for name, held in narrow.items() if held)
 
     def _inline_kinds(self) -> dict[str, dict[str, dict[str, str]]]:
         """The kind of value each column of the ontology's tables holds.
