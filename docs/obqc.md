@@ -193,6 +193,19 @@ SELECT b.name, COUNT(*) FROM old_rooms r JOIN new_building b ON r.building_id = 
 
 Warned when either table's family has its own copy of the other table, for `JOIN ... ON` and for the comma form joined in `WHERE`. The tables a join pairs are those a test in its condition compares columns of, under `AND` or `OR` alike: a filter in `ON` (`AND o.floor > 0`) joins nothing. A CTE or a derived table is no table of the schema, named like one or not: `WITH old_rooms AS (SELECT * FROM new_rooms)` reads new rooms, while `dw.old_rooms` beside it is the old table. Not warned: two copies of one table joined to compare them (`OLD_ROOMS` with `NEW_ROOMS`), a table in no family (a shared `DIM_DATE`), and tables of two families neither of which has the other's table.
 
+#### Keys compared rounded (WARNING)
+
+A `FLOAT` holds each whole number up to 2^24 (16,777,216), a `DOUBLE` up to 2^53. A join that compares keys as one may match several past that, and a total over the join counts a row once for each:
+
+```sql
+-- WARNING: i.order_id = CAST(o.order_id AS FLOAT) compares lines.order_id as a FLOAT, which
+-- rounds numbers past 2^24 (16,777,216): several keys may match one row
+SELECT SUM(o.total) FROM orders o
+JOIN (SELECT DISTINCT order_id FROM lines) i ON i.order_id = o.order_id::FLOAT;
+```
+
+A warning, because the ontology does not say how large the keys are. Keys are followed through CTEs and derived tables to the column they are stored in, and `FLOAT` is read as the dialect does (a `DOUBLE` in PostgreSQL and Snowflake). Not warned: an `INTEGER` compared as a `DOUBLE`, which holds each; a `BIGINT` key another table stores as a `DOUBLE`, unless the query casts or computes it; a query whose aggregates repeated rows do not change; and anything that cannot be followed to a column of the ontology.
+
 ### Type compatibility (WARNING)
 
 Checks `WHERE` and `ON` clause comparisons for type mismatches. Types are inferred from the ontology's XSD type mappings (`RDFS.range`) and categorized as numeric, string, temporal, or boolean.

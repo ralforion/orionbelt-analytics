@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **OBQC warns when a join compares keys rounded.** `ON i.order_id =
+  o.order_id::FLOAT` meets orders 16777216 and 16777217 as one, so a total
+  over the join counts both, even where the relation has one row per order.
+  A new issue, `rounded_join_key`, names the column. It never blocks, since
+  smaller keys are compared exactly.
 - **OBQC warns when DISTINCT values are added up across a fan-out.**
   `SUM(DISTINCT o.total)` over a join that repeats orders undoes the repeat
   by value, not by row: a customer with two orders of the same total gets
