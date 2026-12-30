@@ -1043,6 +1043,7 @@ def _leaves_one(
     exact: Collection[str],
     settled: Collection[str],
     dialect: str,
+    after: bool = False,
 ) -> bool:
     """Whether *use* reads one at most of the rows the generators *among* make.
 
@@ -1050,23 +1051,36 @@ def _leaves_one(
     each is a row whatever it holds. *having* are the tests they pass first,
     *exact* the columns that hold an exact number or NULL, *settled* those that
     hold no FLOAT nor DOUBLE.
+
+    Those of a grouping and those that run *after* it make a row for each pair
+    of theirs. One is left where one of those after it is in each group, and
+    one of the grouping whatever comes after it.
     """
 
+    ones = _ones(use)
+    apart: dict[int, exp.Expr] = {}
+
+    def alone(node: exp.Expr) -> exp.Expr:
+        """*node* with what the generators that are not of *among* return."""
+        if id(node) not in apart:
+            apart[id(node)] = _without_generators(node, after)
+        return apart[id(node)]
+
     def ours(nodes: Iterable[exp.Expr]) -> list[exp.Expr]:
-        return [n for n in nodes if any(g in among for g in _own_generators(n))]
+        return [n for n in map(alone, nodes) if _own_generators(n)]
 
     # Equated with a value of the row it is joined to, one of them is met.
     matched = ours(use.present)
     grouped = ours([*use.grouped, *use.equated])
     tests = ours([*use.tests, *having])
     merged = [
-        # A window is the same in rows it is equated in.
-        [key for key in row if not (key.find(exp.Window) and key in use.equated)]
+        [alone(key) for key in _keys_left(row, ones)]
         for row in [*([keys] if keys is not None else []), *use.merged]
     ]
+    in_rounds = [alone(output) for output in use.rounded]
 
     def rounded(node: exp.Expr) -> bool:
-        return any(node is output for output in use.rounded)
+        return any(node is output for output in in_rounds)
 
     steps = _steps_left(tests, among, dialect)
     if steps is not None:
@@ -1100,12 +1114,12 @@ def _leaves_one(
 
         return all(one(*pair) for pair in combinations(range(len(steps)), 2))
     equated = [
-        *((o, rounded(o)) for o in use.equated if _own_generators(o)),
+        *((o, rounded(o)) for o in ours(use.equated)),
         *(
             (side, may_round(other, settled))
             for test in having
             for side, other in equalities(test)
-            if not _own_generators(other)
+            if not _own_generators(other) and not is_volatile(other)
         ),
     ]
     # Several values may be equal to one FLOAT.
@@ -1115,7 +1129,8 @@ def _leaves_one(
     ]
     if any(
         all(
-            _is_one_of(key, fixed) or (not ours([key]) and same_value(key, key))
+            _is_one_of(key, fixed)
+            or (not _own_generators(key) and same_value(key, key))
             for key in row
         )
         for row in merged
@@ -1128,6 +1143,60 @@ def _leaves_one(
         and (output in matched or all(node == output.unnest() for node in among))
         for output in fixed
     )
+
+
+def _without_generators(node: exp.Expr, after: bool) -> exp.Expr:
+    """*node* with each generator but those that run *after*, or before, a value.
+
+    One of its group where the others run after it, else one not known.
+    """
+    others = [
+        g for g in _own_generators(node) if bool(g.meta.get(_RUNS_AFTER)) is not after
+    ]
+    if not others:
+        return node
+    held = exp.Tuple(expressions=[node.copy()])
+    for generator in _own_generators(held):
+        if bool(generator.meta.get(_RUNS_AFTER)) is after:
+            continue
+        name = generator.sql()
+        generator.replace(
+            exp.column(name, table="_oba_group", quoted=True)
+            if after
+            else exp.Anonymous(
+                this="_oba_unknown", expressions=[exp.Literal.string(name)]
+            )
+        )
+    written: exp.Expr = held.expressions[0]
+    return written
+
+
+def _ones(use: Use) -> list[exp.Expr]:
+    """The windows *use* reads one value of: ``rank = 1``, ``rank <= 1``.
+
+    Or one in each of its groups.
+    """
+    read = [*use.equated, *use.grouped]
+    ones = [output for output in read if output.find(exp.Window)]
+    for test in use.tests:
+        for number, most in _bounds(test):
+            if (
+                isinstance(number, exp.Window)
+                and isinstance(number.this, (exp.RowNumber, exp.Rank, exp.DenseRank))
+                and most <= 1
+            ):
+                ones.append(number)
+    return ones
+
+
+def _keys_left(keys: Iterable[exp.Expr], ones: list[exp.Expr]) -> list[exp.Expr]:
+    """What tells rows equal in *keys* apart, where the windows *ones* are fixed."""
+    return [
+        part
+        for key in keys
+        if key.find(exp.Window) is None or not _is_one_of(key, ones)
+        for part in settling([key])
+    ]
 
 
 def _is_told_apart(node: exp.Expr) -> bool:
@@ -1162,7 +1231,11 @@ def _set_keys(
     values = dict(
         zip(
             map(id, generating),
-            rows[0] if rows and len(rows) == 1 else [],
+            (
+                rows[0]
+                if rows and len(rows) == 1 and len(rows[0]) == len(generating)
+                else []
+            ),
             strict=False,
         )
     )
@@ -1187,6 +1260,10 @@ def _set_keys(
         keys.set("expressions", kept)
     else:
         query.set(arg, None)
+
+
+#: On a row generator, whether it runs after the grouping, on each group.
+_RUNS_AFTER = "runs_after"
 
 
 class _Rows(Enum):
@@ -1338,6 +1415,8 @@ def _take_generators(
         for n in _generators_in([*outputs, *on, *ordering])
         if not _is_grouped(n, grouping)
     ]
+    for node in _generators_in([*outputs, *on, *ordering]):
+        node.meta[_RUNS_AFTER] = not _is_grouped(node, grouping)
     longest = _longest(sorting, dialect)
     if longest == 0:
         return _Rows.NONE, []
@@ -1348,14 +1427,19 @@ def _take_generators(
     if distinct is not None:
         # It merges again what the grouping and the sort keys repeat.
         distinct_keys = _distinct_keys(select)
-        keys = [key for key in distinct_keys if _own_generators(key)]
-        after = [key for key in keys if runs_after(key)]
-        before = [key for key in keys if not runs_after(key)]
+        after = [k for k in distinct_keys if k.find(exp.Window) is None]
+        after = [key for key in after if runs_after(key)]
         apart = _in_step(
             after, None if longest is None else list(range(longest)), dialect
         )
     elif longest == 1:
         apart = _in_step(ordering, [0], dialect)
+
+    def of_group(node: exp.Expr) -> bool:
+        return any(_is_grouped(n, grouping) for n in _own_generators(node))
+
+    # An output that is no key of DISTINCT ON may pick another row of each key.
+    hidden = any(of_group(o) and o not in distinct_keys for o in outputs)
     # What only generates rows in its outputs is judged as it is.
     merges = bool(ordering) or not keeps_rows(select, generating=True)
     windows = [
@@ -1380,49 +1464,63 @@ def _take_generators(
             ),
         ]
         numbered = picked if picked is not None else _picked_by(numbers, windows)
-        fixed = [*use.equated, *use.grouped]
+        ones = _ones(use)
+        fixed = [*use.equated, *use.grouped, *ones]
 
         def is_fixed(key: exp.Expr, fixed: list[exp.Expr] = fixed) -> bool:
-            constant = key.find(exp.Column, exp.Window) is None
-            return bool(_own_generators(key)) or constant or _is_one_of(key, fixed)
+            """Whether *key* is one value, by itself or by the columns it reads."""
+            return (
+                bool(_own_generators(key))
+                or _is_one_of(key, fixed)
+                or (
+                    key.find(exp.Query, exp.Window, exp.AggFunc, exp.Anonymous) is None
+                    and not is_volatile(key)
+                    and all(_is_one_of(c, fixed) for c in key.find_all(exp.Column))
+                )
+            )
 
         # Numbered by a reader, the rows were repeated before.
         last = _picked_by(numbers, windows, by_reader=True)
         picks = numbered is not None and all(map(is_fixed, numbered))
-        # What a window tells apart, a DISTINCT does not merge.
-        told = [
-            key
-            for key in distinct_keys
-            if not _own_generators(key)
-            and key.find(exp.Window) is not None
-            and not is_fixed(key)
-        ]
+        if distinct is not None:
+            # What a window tells apart, a DISTINCT does not merge.
+            before = [
+                key
+                for key in _keys_left(distinct_keys, ones)
+                if (runs_after(key) and (hidden or of_group(key)))
+                or (not runs_after(key) and (of_group(key) or key.find(exp.Window)))
+            ]
         if last is None and (
             (
-                (before or told)
+                before
                 and not picks
                 and (distinct is not None or numbered is None)
                 and not _leaves_one(
-                    [*before, *told], grouped, use, having, exact, settled, dialect
+                    before, grouped, use, having, exact, settled, dialect
                 )
             )
             or (
                 merges
                 and sorting
                 and after != []
-                and not _leaves_one(after, sorting, use, [], exact, settled, dialect)
+                and not _leaves_one(
+                    after, sorting, use, [], exact, settled, dialect, after=True
+                )
             )
         ):
             left = _Rows.REPEATED
             through += use.through
             continue
-        if last is not None:
-            identity: list[exp.Expr] | None = last
-        else:
-            identity = None if picks else _identity(select, numbered)
-        if identity is not None and not all(map(is_fixed, identity)):
+        identities = [last] if last is not None else []
+        if last is None and not picks:
+            identities = _identities(select, numbered)
+        if identities and not any(
+            all(map(is_fixed, _keys_left(keys, ones))) for keys in identities
+        ):
             left = max(left, _Rows.UNMERGED, key=list(_Rows).index)
-            if not any(all(map(is_fixed, keys)) for keys in use.merged):
+            if not any(
+                all(map(is_fixed, _keys_left(keys, ones))) for keys in use.merged
+            ):
                 through += use.through
     if longest == 1:
         for node in _generators_in(select.selects):
@@ -1448,23 +1546,21 @@ def _take_generators(
 def _distinct_keys(select: exp.Select) -> list[exp.Expr]:
     """What the DISTINCT of *select* returns one row per value of."""
     on = select.args["distinct"].args.get("on")
-    keys = on.expressions if on else [output.unalias() for output in select.selects]
-    return list(settling(keys))
+    if on:
+        return list(on.expressions)
+    return [output.unalias() for output in select.selects]
 
 
-def _identity(
+def _identities(
     select: exp.Select, numbered: list[exp.Expr] | None
-) -> list[exp.Expr] | None:
-    """What *select* returns one row per value of, None if it merges none."""
+) -> list[list[exp.Expr]]:
+    """What *select* returns one row per value of, each way it merges rows."""
     group = select.args.get("group")
-    if select.args.get("distinct") is not None:
-        return _distinct_keys(select)
-    if numbered is not None:
-        return numbered
-    if group is None:
-        return None
-    if not group.expressions:
-        return None
+    found = [_distinct_keys(select)] if select.args.get("distinct") is not None else []
+    if numbered is not None and not found:
+        found.append(numbered)
+    if group is None or not group.expressions or (found and _generators_in([group])):
+        return found
     outputs = select.selects
     keys = []
     for key in group.expressions:
@@ -1472,7 +1568,7 @@ def _identity(
             at = int(key.this) - 1
             key = outputs[at].unalias() if 0 <= at < len(outputs) else key
         keys.append(key)
-    return keys
+    return [*found, keys]
 
 
 #: Aggregates that return a value one of the rows has.

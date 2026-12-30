@@ -18,7 +18,13 @@ from typing import NamedTuple
 
 from sqlglot import exp
 
-from .constant_values import UNKNOWN, is_volatile_call, may_round, value_of
+from .constant_values import (
+    UNKNOWN,
+    is_volatile,
+    is_volatile_call,
+    may_round,
+    value_of,
+)
 from .group_grain import ROW_GENERATORS
 
 #: The outputs of a relation by the name a reader knows them by, and what each
@@ -30,17 +36,9 @@ _REPEATABLE = (exp.Max, exp.Min, exp.AnyValue)
 
 
 #: Aggregates that are one value for all rows of a window equal in its keys.
-_SETTLED = (
-    exp.Sum,
-    exp.Count,
-    exp.Avg,
-    exp.Min,
-    exp.Max,
-    exp.Rank,
-    exp.DenseRank,
-    exp.PercentRank,
-    exp.CumeDist,
-)
+_SETTLED = (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max)
+#: So are these, equal in what they rank by too.
+_RANKS = (exp.Rank, exp.DenseRank, exp.PercentRank, exp.CumeDist)
 
 
 @dataclass
@@ -108,18 +106,23 @@ def settling(keys: Iterable[exp.Expr]) -> Iterator[exp.Expr]:
     """*keys*, for each window that is one value per key of its own, those.
 
     ``COUNT(*) OVER (PARTITION BY k)`` is the same in each row of one *k*;
-    ``ROW_NUMBER()`` is not.
+    ``ROW_NUMBER()`` is not. What it is ordered by is a key too, in the window
+    or in the call: ``RANK(ORDER BY n) OVER (PARTITION BY k)``.
     """
     for key in keys:
         window = key.unnest()
         if (
             isinstance(window, exp.Window)
-            and isinstance(window.this, _SETTLED)
+            and isinstance(window.this, (*_SETTLED, *_RANKS))
             and not window.args.get("spec")
+            and all(isinstance(a, exp.Order) for a in window.this.expressions)
         ):
             yield from window.args.get("partition_by") or []
-            order = window.args.get("order")
-            yield from [o.this for o in order.expressions] if order else []
+            orders = [window.args.get("order")]
+            if isinstance(window.this, _RANKS):
+                orders += window.this.expressions
+            for order in orders:
+                yield from [o.this for o in order.expressions] if order else []
         else:
             yield key
 
@@ -294,7 +297,12 @@ class _Reader:
                 continue
             for side, other in equalities(test):
                 output = self._output(side)
-                if output is not None and not self._reads(other):
+                # Another value for each row it is compared with fixes none.
+                if (
+                    output is not None
+                    and not self._reads(other)
+                    and not is_volatile(other)
+                ):
                     # Nor is it NULL where it is not distinct from a value.
                     present = not isinstance(test, exp.NullSafeEQ) or (
                         value_of(other) not in (None, UNKNOWN)
@@ -366,23 +374,22 @@ class _Reader:
     def _computed(self, node: exp.Expr) -> exp.Expr:
         """*node* in terms of the relation; a call of nothing known if it is not.
 
-        As it is where it reads other relations, or other rows: but for a row
-        number, which can pick one.
+        As it is where it reads other relations, or generates or merges rows.
         """
-        alone = all(
-            self._output(column) is not None for column in node.find_all(exp.Column)
-        )
-        rows = list(node.find_all(exp.Window))
-        number = isinstance(node, exp.Window) and isinstance(node.this, exp.RowNumber)
-        if (
-            not alone
-            or node.is_star
-            or node.find(exp.Query, *ROW_GENERATORS) is not None
-            or (rows and not (number and len(rows) == 1))
-            or (not rows and node.find(exp.AggFunc) is not None)
-        ):
-            return exp.Anonymous(this="_oba_unknown")
+        if not self._is_alone(node):
+            return exp.Anonymous(
+                this="_oba_unknown", expressions=[exp.Literal.number(id(node))]
+            )
         return self._written(node)
+
+    def _is_alone(self, node: exp.Expr) -> bool:
+        """Whether *node* is of a row of the relation, or a window over them."""
+        return (
+            all(self._output(c) is not None for c in node.find_all(exp.Column))
+            and not node.is_star
+            and node.find(exp.Query, *ROW_GENERATORS) is None
+            and (node.find(exp.Window) is not None or node.find(exp.AggFunc) is None)
+        )
 
     def _keys(self) -> list[exp.Expr]:
         """What the reader groups by, a position or an alias as its output."""
@@ -413,7 +420,8 @@ class _Reader:
         """The keys the reader has one row for each of, if it merges any.
 
         But for those of a relation joined before: they are the same in each
-        row that is repeated.
+        row that is repeated. A window over this relation alone is written as
+        it is: a test may fix it.
         """
         distinct = self.select.args.get("distinct")
         merged = []
@@ -429,7 +437,12 @@ class _Reader:
         return [
             [
                 self._output(key) or self._computed(key)
-                for key in settling(keys)
+                for whole in keys
+                for key in (
+                    [whole]
+                    if whole.find(exp.Window) is not None and self._is_alone(whole)
+                    else settling([whole])
+                )
                 if self._reads(key)
                 or not self._sources(key) <= self.before
                 or _differs(key)
