@@ -66,7 +66,10 @@ from sqlglot.schema import MappingSchema, normalize_name
 
 from .constant_values import (
     UNKNOWN,
+    Held,
+    any_of,
     elements,
+    held_by,
     is_told_apart,
     is_volatile,
     is_volatile_call,
@@ -208,6 +211,7 @@ def inlined(
     kinds: Kinds | None = None,
     required: Required | None = None,
     keys_of: KeysOf | None = None,
+    narrow: Collection[str] = (),
 ) -> list[exp.Expr]:
     """*parsed* with every relation that keeps its rows written into its reader.
 
@@ -228,6 +232,8 @@ def inlined(
         keys_of: The keys of a table, to tell which relations that group,
             de-duplicate or limit their rows still repeat those they are
             joined to (:func:`_loosened`); without it, none is judged.
+        narrow: The names whose columns all hold integers of 32 bits at most,
+            each of which a DOUBLE holds.
 
     Returns:
         The query with its relations written in: once, or -- when it reads
@@ -248,7 +254,9 @@ def inlined(
     merged: list[exp.Expr] = []
     written: set[str] = set()
     for columns_first in readings:
-        tree = _qualified(parsed, dialect, schema, visible, columns_first, kinds)
+        tree = _qualified(
+            parsed, dialect, schema, visible, columns_first, kinds, narrow
+        )
         if tree is None:
             continue
         try:
@@ -1040,7 +1048,13 @@ def _in_step(
     different: list[list[exp.Expr]] = []
     for step in steps:
         row = [_at_step(key, step, dialect) for key in keys]
-        if not any(all(map(same_value, row, other)) for other in different):
+        # Each of one row the generators repeat, its windows computed before.
+        if not any(
+            all(
+                same_value(a, b, windowed=True) for a, b in zip(row, other, strict=True)
+            )
+            for other in different
+        ):
             different.append(row)
     return different
 
@@ -1236,7 +1250,17 @@ def _leaves_one(
             partial_call(_at_step, step=step, dialect=dialect) for step in steps
         ]
         merging = [[list(map(at, row)) for at in rows] for row in merged]
-        return _are_one(rows, use, matched, grouped, rounded, merging, exact)
+        return _are_one(
+            rows,
+            use,
+            matched,
+            grouped,
+            rounded,
+            merging,
+            exact,
+            # Those after a grouping are made of one row, its windows computed.
+            windowed=after and keys is not None,
+        )
     equated = [
         *((o, rounded(o)) for o in ours(use.equated)),
         *(
@@ -1281,11 +1305,13 @@ def _are_one(
     rounded: Callable[[exp.Expr], bool],
     merging: list[list[list[exp.Expr]]],
     exact: Collection[str],
+    windowed: bool = False,
 ) -> bool:
     """Whether of *rows* one at most is read, or one in each group of *use*.
 
     By the outputs *matched* with one value, not NULL, those *grouped* by, and
-    the keys of what merges the rows, each as the keys of each of *rows*.
+    the keys of what merges the rows, each as the keys of each of *rows*. The
+    first of those, if *windowed*, with windows that are one value in all.
     """
     present = {c.name.lower() for c in use.present if type(c) is exp.Column}
     matching = [list(map(at, matched)) for at in rows]
@@ -1306,7 +1332,13 @@ def _are_one(
                     grouped, grouping[first], grouping[second], strict=True
                 )
             )
-            or any(all(map(same_value, r[first], r[second])) for r in merging)
+            or any(
+                all(
+                    same_value(a, b, windowed and n == 0)
+                    for a, b in zip(row[first], row[second], strict=True)
+                )
+                for n, row in enumerate(merging)
+            )
         )
 
     return all(one(*pair) for pair in combinations(range(len(rows)), 2))
@@ -1517,11 +1549,20 @@ def _write_merged(
             output.replace(value.copy() if named else exp.alias_(value, "unnest"))
 
 
-def _named_kinds(tree: exp.Expr, kinds: Kinds | None) -> NamedKinds:
+def _stored(kind: str) -> frozenset[Held]:
+    """What a column of a table of *kind* may hold (:data:`Kinds`)."""
+    of = {"approx": Held.FLOAT, "text": Held.TEXT, "": Held.OPEN}
+    return frozenset({of.get(kind, Held.EXACT)})
+
+
+def _named_kinds(
+    tree: exp.Expr, kinds: Kinds | None, narrow: Collection[str] = ()
+) -> NamedKinds:
     """What the columns *tree* reads hold, by their names alone.
 
     Of each table with a column of the name, and of what *tree* itself gives
-    the name to. Nothing where it gives names that are not written.
+    the name to. Nothing where it gives names that are not written. *narrow*
+    are the names whose columns hold integers of 32 bits at most.
     """
     tables = list(tree.find_all(exp.Table))
     if tree.find(exp.Pivot) or any(
@@ -1566,27 +1607,48 @@ def _named_kinds(tree: exp.Expr, kinds: Kinds | None) -> NamedKinds:
         if not isinstance(value, exp.Column) or value.name.lower() != name.lower()
     ]
     others = {name for name, _ in renamed}
-    settled = {name for name, of in held.items() if not of & {"", "approx"}}
-    settled |= others - set(held)
+    #: What the columns of tables hold, and nothing yet for a name given.
+    holding = {name: any_of(map(_stored, of)) for name, of in held.items()}
+    for name in narrow:
+        if holding.get(name) == frozenset({Held.EXACT}):
+            holding[name] = frozenset({Held.SMALL})
+    stored = {name: [holding[name]] for name in others if name in holding}
+    holding |= {name: stored.get(name, [frozenset()])[0] for name in others}
+    given_to = {name: [value for of, value in renamed if of == name] for name in others}
     while True:
-        rounded = {
-            name
-            for name, value in renamed
-            if name in settled and (value is None or may_round(value, settled))
+        # What each may hold only grows, so this ends.
+        grown = {
+            name: holding[name]
+            | any_of(
+                [
+                    *stored.get(name, []),
+                    *(
+                        (
+                            frozenset({Held.OPEN})
+                            if value is None
+                            else held_by(value, holding)
+                        )
+                        for value in given_to[name]
+                    ),
+                ]
+            )
+            for name in others
         }
-        if not rounded:
+        if all(holding[name] == of for name, of in grown.items()):
             break
-        settled -= rounded
+        holding |= grown
     return NamedKinds(
         exact=frozenset(
             name
             for name, of in held.items()
             if name not in others and all(kind.startswith("exact") for kind in of)
         ),
-        settled=frozenset(settled),
-        text=frozenset(
-            name for name, of in held.items() if name not in others and of == {"text"}
+        settled=frozenset(
+            name
+            for name, of in holding.items()
+            if not of & {Held.FLOAT, Held.DOUBLE, Held.OPEN}
         ),
+        held=holding,
     )
 
 
@@ -1961,7 +2023,12 @@ def _write_window(window: exp.Window, named: Mapping[str, exp.Window]) -> None:
     window.set("alias", None)
 
 
-def _repeats_beside(tree: exp.Expr, dialect: str, kinds: Kinds | None = None) -> None:
+def _repeats_beside(
+    tree: exp.Expr,
+    dialect: str,
+    kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
+) -> None:
     """Write each relation a sort key repeats the rows of as one beside repeats.
 
     ``SELECT order_id FROM order_items ORDER BY UNNEST([1, 2])`` returns
@@ -1976,7 +2043,7 @@ def _repeats_beside(tree: exp.Expr, dialect: str, kinds: Kinds | None = None) ->
     if tree.find(*ROW_GENERATORS) is None:
         return
     readers: list[exp.Select] = []
-    names = _named_kinds(tree, kinds)
+    names = _named_kinds(tree, kinds, narrow)
     # Innermost first: what is put around a query then holds it as rewritten.
     for query in reversed(list(tree.find_all(exp.Query))):
         if not is_relation(query):
@@ -2038,6 +2105,7 @@ def _qualified(
     visible: Visible | None = None,
     columns_first: bool = False,
     kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
 ) -> exp.Expr | None:
     """*parsed* with every column qualified by its relation, or None.
 
@@ -2062,6 +2130,7 @@ def _qualified(
                         visible,
                         columns_first,
                         kinds,
+                        narrow,
                     ),
                     dialect,
                     _sqlglot_schema(attempt, visible, dialect) if attempt else None,
@@ -2216,6 +2285,7 @@ def _prepared(
     visible: Visible | None,
     columns_first: bool = False,
     kinds: Kinds | None = None,
+    narrow: Collection[str] = (),
 ) -> exp.Expr:
     """A copy of *parsed*, written as sqlglot is to qualify it.
 
@@ -2231,7 +2301,7 @@ def _prepared(
     _name_generators(tree)
     _open_parentheses(tree)
     _write_named_windows(tree)
-    _repeats_beside(tree, dialect, kinds)
+    _repeats_beside(tree, dialect, kinds, narrow)
     _spread(tree, dialect)
     if dialect == "duckdb":
         _write_matched_stars(tree)
