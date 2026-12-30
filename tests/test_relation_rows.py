@@ -114,6 +114,19 @@ SEVERAL = [
     "ORDER BY UNNEST([1, 2])",
     "SELECT order_id FROM (SELECT order_id, ROW_NUMBER() OVER "
     "(PARTITION BY line_id ORDER BY qty) AS n FROM lines) z WHERE z.n = 1",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) BETWEEN 1 AND 2",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) IN (1, 2)",
+    "SELECT order_id FROM lines " "QUALIFY COUNT(*) OVER (PARTITION BY order_id) >= 1",
+    # Two queries with one row per order each, that no two of are equal.
+    "SELECT order_id, 'a' AS s FROM lines UNION SELECT order_id, 'b' FROM lines",
+    "SELECT order_id, 'a' AS s FROM lines GROUP BY 1 "
+    "UNION ALL SELECT order_id, 'a' FROM lines GROUP BY 1",
+    "SELECT order_id, 'a' AS s FROM main.orders "
+    "UNION SELECT order_id, 'b' FROM main.orders",
+    "SELECT order_id, 'a' AS s FROM main.orders "
+    "UNION ALL SELECT order_id, 'b' FROM main.orders",
 ]
 
 ONE = [
@@ -142,6 +155,15 @@ ONE = [
     "SELECT DISTINCT l.order_id, b.total FROM lines l "
     "JOIN orders b ON b.order_id = l.order_id",
     "SELECT order_id FROM orders LIMIT 100",
+    "SELECT order_id, 'a' AS s FROM lines UNION SELECT order_id, 'a' FROM lines",
+    # One row per order before the window picks of them, or by HAVING.
+    "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY SUM(qty)) <= 2",
+    "SELECT order_id FROM lines "
+    "QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) BETWEEN 1 AND 1",
+    "SELECT order_id FROM lines "
+    "QUALIFY RANK() OVER (PARTITION BY order_id ORDER BY line_id) = 1",
+    "SELECT order_id FROM lines GROUP BY order_id, product_id HAVING product_id = 1",
 ]
 
 
@@ -184,6 +206,18 @@ def test_one_row_per_order_passes(
             "SELECT order_id, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty) "
             "AS n FROM lines",
             " AND i.n = 1",
+            "",
+        ),
+        (
+            "SELECT order_id, 1 AS one, ROW_NUMBER() OVER (PARTITION BY order_id "
+            "ORDER BY qty) AS n FROM lines",
+            " AND i.n <= i.one",
+            "",
+        ),
+        (
+            "SELECT order_id, 1 AS one, ROW_NUMBER() OVER (PARTITION BY order_id "
+            "ORDER BY qty) AS n FROM lines",
+            " AND i.n = i.one",
             "",
         ),
     ],
@@ -247,3 +281,87 @@ def test_what_a_condition_fixes(
     )
     assert _repeats(connection, sql) is repeats, sql
     assert validator.validate(sql, "duckdb").is_valid is not repeats, sql
+
+
+PRODUCTS = "JOIN products p ON p.product_id = i.product_id"
+
+
+@pytest.mark.parametrize("relation", [SEVERAL[4], SEVERAL[8]])
+@pytest.mark.parametrize(
+    ("more", "key", "repeats"),
+    [
+        (PRODUCTS, "", True),
+        (f"LEFT {PRODUCTS}", "", True),
+        ("CROSS JOIN products p WHERE p.product_id = i.product_id", "", True),
+        # One product, or a total for each.
+        (f"{PRODUCTS} AND p.product_id = 1", "", False),
+        (f"{PRODUCTS} WHERE p.product_id = 1", "", False),
+        (PRODUCTS, "p.product_id", False),
+    ],
+)
+def test_a_lookup_joined_by_the_relation_fixes_none_of_its_columns(
+    shop: tuple[Any, OBQCValidator], relation: str, more: str, key: str, repeats: bool
+) -> None:
+    connection, validator = shop
+    outputs = f"{key or 1}, SUM(o.total), COUNT(o.order_id), COUNT(DISTINCT o.order_id)"
+    inner = relation.replace("FROM lines", "FROM main.lines")
+    sql = (
+        f"WITH lines AS ({inner}) SELECT {outputs} FROM orders o "
+        f"JOIN lines i ON i.order_id = o.order_id {more}"
+        + (f" GROUP BY {key}" if key else "")
+    )
+    assert _repeats(connection, sql) is repeats, sql
+    assert validator.validate(sql, "duckdb").is_valid is not repeats, sql
+
+
+@pytest.mark.parametrize(
+    ("relation", "condition"),
+    [
+        # Rows that tie; two keys that are one FLOAT; NULL and 2.
+        (
+            "SELECT order_id, RANK() OVER (PARTITION BY order_id ORDER BY qty) AS n "
+            "FROM lines",
+            "i.order_id = o.order_id AND i.n = 1",
+        ),
+        (ONE[0], "CAST(i.order_id AS FLOAT) = o.order_id"),
+        (
+            "SELECT CAST(order_id AS FLOAT) AS order_id FROM lines GROUP BY order_id",
+            "i.order_id = o.order_id",
+        ),
+        (
+            "SELECT COALESCE(order_id, 2) AS order_id FROM lines GROUP BY order_id",
+            "i.order_id = o.order_id",
+        ),
+    ],
+)
+def test_what_may_be_several_rows_warns(
+    shop: tuple[Any, OBQCValidator], relation: str, condition: str
+) -> None:
+    _, validator = shop
+    sql = f"SELECT SUM(o.total) FROM orders o JOIN ({relation}) i ON {condition}"
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and result.fan_trap_findings, sql
+
+
+def test_another_aggregate_does_not_turn_a_warning_into_an_error(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    _, validator = shop
+    read = "FROM orders o JOIN (SELECT DISTINCT order_id, qty FROM lines) i"
+    joined = f"{read} ON i.order_id = o.order_id"
+    several = "SELECT DISTINCT order_id, product_id FROM lines"
+    for scalar, valid in (
+        ("SELECT MAX(total) FROM orders", True),
+        (
+            f"SELECT MAX(z.total) FROM orders z JOIN ({several}) y USING (order_id)",
+            True,
+        ),
+        (
+            f"SELECT SUM(z.total) FROM orders z JOIN ({several}) y "
+            "ON y.order_id = z.order_id",
+            False,
+        ),
+    ):
+        sql = f"SELECT ({scalar}), SUM(o.total) {joined}"
+        result = validator.validate(sql, "duckdb")
+        assert result.is_valid is valid and result.fan_trap_findings, sql

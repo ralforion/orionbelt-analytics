@@ -29,6 +29,7 @@ from sqlglot.errors import ParseError
 from .constant_values import Held
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
+    DOUBLED,
     ELSEWHERE,
     OPEN,
     Required,
@@ -3883,6 +3884,8 @@ class OBQCValidator:
             )
             naming.setdefault(many, set()).update(a.lower() for a, _ in pairs)
 
+        narrow = self._narrow_integers(dialect)
+
         def keys_of(node: exp.Table) -> TableKeys | None:
             table = self._declared_table(node, dialect)
             if table is None:
@@ -3891,7 +3894,11 @@ class OBQCValidator:
             primary = frozenset(k.lower() for k in table.primary_keys)
             unique = referenced.get(name, set()) | ({primary} if primary else set())
             return TableKeys(
-                tuple(unique), primary | frozenset(naming.get(name, set()))
+                tuple(unique),
+                primary | frozenset(naming.get(name, set())),
+                kinds={n: _value_kind(c) for n, c in table.columns.items()},
+                small=frozenset(n for n in table.columns if n in narrow),
+                present=primary,
             )
 
         return keys_of
@@ -7460,9 +7467,9 @@ class OBQCValidator:
                 logger.debug("Fan-trap findings and issues do not pair; skipped")
                 continue
             marked = marks_repeats(variant)
-            for finding, issue in zip(
-                scratch.fan_trap_findings, findings_issues, strict=True
-            ):
+            pairs = list(zip(scratch.fan_trap_findings, findings_issues, strict=True))
+            pairs += self._doubled_tables(variant, blocking and not unsure)
+            for finding, issue in pairs:
                 if marked and finding.pop("example", None) is not None:
                     # The sketch would carry the rewrite's marker, no query of
                     # the caller's -- and the suggestion no pointer to it.
@@ -7503,6 +7510,39 @@ class OBQCValidator:
                 if note.severity == OBQCSeverity.INFO and note.message not in notes:
                     notes.add(note.message)
                     result.issues.append(note)
+
+    @staticmethod
+    def _doubled_tables(
+        variant: exp.Expr, blocking: bool
+    ) -> list[tuple[dict[str, Any], OBQCIssue]]:
+        """A finding for each table a UNION of itself repeats the rows of."""
+        found = []
+        for table in variant.meta.get(DOUBLED) or []:
+            finding = {
+                "kind": KIND_MEASURE_ACROSS_FAN_OUT,
+                "measure_table": table,
+                "fan_out_table": table,
+                "tables": [table],
+                "relationship": f"a UNION returning each {table} row more than once",
+                "assumed": False,
+            }
+            issue = OBQCIssue(
+                issue_type=OBQCIssueType.FAN_TRAP_DETECTED,
+                severity=OBQCSeverity.ERROR if blocking else OBQCSeverity.WARNING,
+                message=(
+                    f"Fan-trap: aggregating '{table}' across the join to a UNION "
+                    f"that returns each {table} row more than once, so the total "
+                    "is inflated."
+                ),
+                location="Query structure",
+                suggestion=(
+                    f"Join one query of the UNION only, or aggregate {table} "
+                    "before joining."
+                ),
+                related_entities=[table],
+            )
+            found.append((finding, issue))
+        return found
 
     @staticmethod
     def _reported_fan_traps(
