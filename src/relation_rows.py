@@ -280,6 +280,25 @@ def _of_groups(select: exp.Select) -> list[exp.Expr]:
     return found
 
 
+def _read_by(value: exp.Expr) -> set[Ref]:
+    """The columns *value* reads: of a query in it, those from outside it.
+
+    ``(SELECT MIN(day) FROM days d WHERE d.id = o.id)`` is one value for each
+    o.id.
+    """
+    found: set[Ref] = set()
+    for column in value.find_all(exp.Column):
+        name, inside, node = column.table.lower(), False, column.parent
+        while node is not None and node is not value.parent and not inside:
+            inside = isinstance(node, exp.Select) and any(
+                r.alias_or_name.lower() == name for r in relations(node)
+            )
+            node = node.parent
+        if not inside:
+            found.add((name, column.name.lower()))
+    return found
+
+
 def _rules_of(required: list[exp.Expr]) -> list[_Rule]:
     if not required:
         return []
@@ -289,7 +308,7 @@ def _rules_of(required: list[exp.Expr]) -> list[_Rule]:
         if any(map(is_volatile, pair)):
             continue
         for own, other in (pair, pair[::-1]):
-            ref, by = _ref(own), _refs(other)
+            ref, by = _ref(own), _read_by(other)
             if ref is not None and ref not in by:
                 found.append((ref, by))
     return found
