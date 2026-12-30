@@ -12,7 +12,7 @@ differ in, or by grouping by it. That an output is only read says nothing:
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -22,6 +22,7 @@ from .constant_values import (
     UNKNOWN,
     is_volatile,
     is_volatile_call,
+    kind_of,
     may_round,
     value_of,
 )
@@ -41,6 +42,17 @@ _SETTLED = (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max)
 _RANKS = (exp.Rank, exp.DenseRank, exp.PercentRank, exp.CumeDist)
 
 
+class NamedKinds(NamedTuple):
+    """The names of columns, by what each column of the name holds."""
+
+    #: An exact number, or NULL.
+    exact: frozenset[str] = frozenset()
+    #: No FLOAT nor DOUBLE.
+    settled: frozenset[str] = frozenset()
+    #: Text.
+    text: frozenset[str] = frozenset()
+
+
 @dataclass
 class Use:
     """One reading of a relation, by one measure or by a reader with none.
@@ -54,7 +66,8 @@ class Use:
     equated: list[exp.Expr] = field(default_factory=list)
     #: Those of them that are not NULL then: all but by IS NOT DISTINCT FROM.
     present: list[exp.Expr] = field(default_factory=list)
-    #: Those equated with what may be a FLOAT: two numbers may be equal to it.
+    #: Those equated with nothing but what may be a FLOAT: two numbers may be
+    #: equal to it.
     rounded: list[exp.Expr] = field(default_factory=list)
     #: The outputs the reader groups by.
     grouped: list[exp.Expr] = field(default_factory=list)
@@ -137,10 +150,10 @@ def _renamed(outputs: Outputs, alias: exp.Expr | None) -> Outputs:
     return [(name, value) for name, (_, value) in zip(names, outputs, strict=False)]
 
 
-def uses(query: exp.Expr, outputs: Outputs, exact: Collection[str]) -> list[Use]:
+def uses(query: exp.Expr, outputs: Outputs, kinds: NamedKinds) -> list[Use]:
     """Each use the statement *query* stands in makes of its rows.
 
-    *exact* are the names of the columns that hold no FLOAT nor DOUBLE.
+    *kinds* are what the columns of a name hold.
     """
     root = _root(query)
     first = root
@@ -157,9 +170,9 @@ def uses(query: exp.Expr, outputs: Outputs, exact: Collection[str]) -> list[Use]
         outputs = _renamed(outputs, holder.args.get("alias"))
         found = []
         for table in _readings(holder):
-            found += _used_as(table, outputs, exact)
+            found += _used_as(table, outputs, kinds)
         return found
-    return _used_as(root, outputs, exact)
+    return _used_as(root, outputs, kinds)
 
 
 def _readings(cte: exp.CTE) -> Iterator[exp.Table]:
@@ -188,12 +201,12 @@ def _by_name(query: exp.Expr) -> bool:
     return False
 
 
-def _used_as(relation: exp.Expr, outputs: Outputs, exact: Collection[str]) -> list[Use]:
+def _used_as(relation: exp.Expr, outputs: Outputs, kinds: NamedKinds) -> list[Use]:
     """The uses the SELECT that reads *relation* makes of it."""
     reader = relation.find_ancestor(exp.Select)
     if reader is None or not isinstance(relation.parent, (exp.From, exp.Join)):
         return [Use()]
-    return _Reader(reader, relation, outputs, exact).uses()
+    return _Reader(reader, relation, outputs, kinds).uses()
 
 
 class _Equality(NamedTuple):
@@ -206,6 +219,11 @@ class _Equality(NamedTuple):
     present: bool
     #: Whether it may be rounded to it.
     rounded: bool
+
+
+def _without(nodes: list[exp.Expr], others: list[exp.Expr]) -> list[exp.Expr]:
+    """*nodes* but for those that are, not only look like, one of *others*."""
+    return [node for node in nodes if not any(node is other for other in others)]
 
 
 def _differs(key: exp.Expr) -> bool:
@@ -232,9 +250,9 @@ class _Reader:
         select: exp.Select,
         relation: exp.Expr,
         outputs: Outputs,
-        exact: Collection[str],
+        kinds: NamedKinds,
     ) -> None:
-        self.exact = exact
+        self.kinds = kinds
         self.select = select
         self.relation = relation
         self.name = relation.alias_or_name.lower()
@@ -291,6 +309,21 @@ class _Reader:
             names = names - {""} | set(self.others)
         return names
 
+    def _is_rounded(self, output: exp.Expr, other: exp.Expr) -> bool:
+        """Whether several values of *output* may be equal to one of *other*.
+
+        To a FLOAT, and text to a number: both ``'1'`` and ``'01'`` are 1.
+        """
+        if may_round(other, self.kinds.settled):
+            return True
+        read = output.unnest()
+        if not isinstance(read, exp.Column) or read.name.lower() not in self.kinds.text:
+            return False
+        if isinstance(other, exp.Column):
+            name = other.name.lower()
+            return name in self.kinds.settled and name not in self.kinds.text
+        return kind_of(other) not in ("text", None)
+
     def _add(self, met: _Met, condition: exp.Expr | None) -> None:
         for test in required(condition):
             if not self._reads(test):
@@ -307,7 +340,7 @@ class _Reader:
                     present = not isinstance(test, exp.NullSafeEQ) or (
                         value_of(other) not in (None, UNKNOWN)
                     )
-                    rounded = may_round(other, self.exact)
+                    rounded = self._is_rounded(output, other)
                     met.equated.append(
                         _Equality(output, self._sources(other), present, rounded)
                     )
@@ -335,7 +368,7 @@ class _Reader:
                     output = self.outputs.get(name.name.lower())
                     if output is not None:
                         source = self.before if ours else {join.alias_or_name.lower()}
-                        rounded = may_round(exp.column(name.name), self.exact)
+                        rounded = self._is_rounded(output, exp.column(name.name))
                         met.equated.append(
                             _Equality(output, set(source), True, rounded)
                         )
@@ -360,7 +393,10 @@ class _Reader:
             tests=list(met.tests),
             equated=[equality.output for equality in fixed],
             present=[equality.output for equality in fixed if equality.present],
-            rounded=[equality.output for equality in fixed if equality.rounded],
+            rounded=_without(
+                [equality.output for equality in fixed if equality.rounded],
+                [equality.output for equality in fixed if not equality.rounded],
+            ),
             grouped=[key for key in map(self._own, self._keys()) if key is not None],
         )
 
@@ -562,10 +598,11 @@ class _Reader:
                 tests=base.tests + use.tests,
                 equated=base.equated + use.equated,
                 present=base.present + use.present,
-                rounded=base.rounded + use.rounded,
+                rounded=_without(base.rounded, _without(use.equated, use.rounded))
+                + _without(use.rounded, _without(base.equated, base.rounded)),
                 grouped=use.grouped,
                 merged=merged + use.merged,
                 through=[self.select, *use.through],
             )
-            for use in uses(self.select, outputs, self.exact)
+            for use in uses(self.select, outputs, self.kinds)
         ]
