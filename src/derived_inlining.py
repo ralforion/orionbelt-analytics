@@ -110,6 +110,7 @@ from .relation_rows import (
     left_open,
     loosen,
     mark_lossy,
+    matches_one,
     measured,
     tests,
 )
@@ -388,7 +389,7 @@ def _loosened_by(
         loosened: list[exp.Expr] = []
         for variant in judged:
             changed = variant.copy()
-            left = _loosen_relations(changed, keys_of, sure)
+            left = _loosen_relations(changed, dialect, required, keys_of, sure)
             if not left:
                 continue
             found = True
@@ -411,8 +412,16 @@ def _loosened_by(
     return (judged if found else []), open_, certain
 
 
+#: On a relation, that its join repeats no row it is joined to.
+_REPEATS_NONE = "oba_repeats_none"
+
+
 def _loosen_relations(
-    tree: exp.Expr, keys_of: KeysOf, sure: bool = False
+    tree: exp.Expr,
+    dialect: str,
+    required: Required | None,
+    keys_of: KeysOf,
+    sure: bool = False,
 ) -> list[Missing]:
     """Loosen what repeats the rows of an aggregating SELECT of *tree*.
 
@@ -421,6 +430,12 @@ def _loosen_relations(
     found: list[Missing] = []
     mark_lossy(tree, keys_of)
     for select in list(tree.find_all(exp.Select)):
+        for join in select.args.get("joins") or []:
+            # Joined to a row once at most, or only where there is none.
+            if matches_one(join) or keeps_unmatched(
+                select, join, None, dialect, required
+            ):
+                join.this.meta[_REPEATS_NONE] = True
         if aggregates(select):
             _loosen_read(select, {}, measured(select), keys_of, found, sure)
     return found
@@ -444,7 +459,7 @@ def _loosen_read(
     outside = tests(select)
     repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
     for relation in _relation_holders_read(select):
-        if not isinstance(relation, exp.Subquery):
+        if not isinstance(relation, exp.Subquery) or relation.meta.get(_REPEATS_NONE):
             continue
         name = relation.alias_or_name.lower()
         left, fixed = left_open(
