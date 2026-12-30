@@ -267,6 +267,7 @@ def test_a_measure_of_the_relation_itself_is_not_judged_by_its_joins(
         ("(i.order_id = o.order_id AND i.q > 1) OR (o.order_id = i.order_id)", False),
         ("CAST(i.order_id AS BIGINT) = o.order_id", False),
         ("COALESCE(i.order_id, 0) = COALESCE(o.order_id, 0)", False),
+        ("i.order_id + 1 = o.order_id + 1", False),
         ("i.order_id = (SELECT MAX(y.order_id) FROM main.orders y)", False),
         (
             "i.order_id = (SELECT MIN(y.order_id) FROM main.orders y "
@@ -371,3 +372,136 @@ def test_another_aggregate_does_not_turn_a_warning_into_an_error(
         sql = f"SELECT ({scalar}), SUM(o.total) {joined}"
         result = validator.validate(sql, "duckdb")
         assert result.is_valid is valid and result.fan_trap_findings, sql
+
+
+def _judge(shop: tuple[Any, OBQCValidator], join: str) -> tuple[bool, str]:
+    """Whether DuckDB repeats an order in *join*, and what OBQC says of its total."""
+    connection, validator = shop
+    counts = "1, 1, COUNT(o.order_id), COUNT(DISTINCT o.order_id)"
+    repeats = _repeats(connection, f"SELECT {counts} FROM main.orders o {join}")
+    sql = f"SELECT SUM(o.total) FROM main.orders o {join}"
+    result = validator.validate(sql, "duckdb")
+    if not result.is_valid:
+        return repeats, "blocks"
+    return repeats, "warns" if result.fan_trap_findings else "passes"
+
+
+_ON = "i.order_id = o.order_id"
+_NTH = "ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty)"
+_NUMBERED = f"(SELECT order_id, {_NTH} AS n FROM main.lines)"
+_TWICE = "SELECT order_id FROM main.orders{} UNION ALL SELECT order_id FROM main.orders"
+
+
+def _picked(test: str) -> str:
+    return f"JOIN (SELECT order_id FROM main.lines QUALIFY {test}) i ON {_ON}"
+
+
+def _union(one: str, other: str, all_: str = "") -> str:
+    return f"JOIN ({one} UNION{all_} {other}) i ON {_ON}"
+
+
+@pytest.mark.parametrize(
+    ("join", "verdict"),
+    [
+        # An inequality joins several products to an order.
+        *(
+            (
+                f"JOIN ({SEVERAL[8].replace('lines', 'main.lines')}) i ON {_ON} "
+                f"JOIN products p ON p.product_id = i.product_id AND {test}",
+                "blocks",
+            )
+            for test in ("p.product_id <= o.total", "p.label <> o.status")
+        ),
+        # Several numbers pass, though one is written.
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n IN (1, o.customer_id + 1)", "blocks"),
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n BETWEEN '1' AND '2'", "blocks"),
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n BETWEEN '1' AND '1'", "passes"),
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n <= '1'", "passes"),
+        (
+            f"JOIN {_NUMBERED} i ON {_ON} JOIN products p ON p.product_id = i.n",
+            "blocks",
+        ),
+        (_picked(f"{_NTH} IN (line_id)"), "blocks"),
+        # A window that reads the row itself counts one in each.
+        (
+            _picked("COUNT(*) OVER (PARTITION BY order_id ROWS CURRENT ROW) = 1"),
+            "blocks",
+        ),
+        (
+            _picked("COUNT(*) OVER (PARTITION BY order_id ORDER BY line_id) = 1"),
+            "passes",
+        ),
+        # Two queries of the same outputs, over other rows.
+        (
+            _union(
+                "SELECT order_id, SUM(qty) FROM main.lines WHERE line_id < 2 GROUP BY 1",
+                "SELECT order_id, SUM(qty) FROM main.lines WHERE line_id > 2 GROUP BY 1",
+            ),
+            "warns",
+        ),
+        (
+            _union(
+                "SELECT order_id, product_id FROM main.lines WHERE product_id = 1",
+                "SELECT order_id, product_id FROM main.lines WHERE product_id = 2",
+            ),
+            "warns",
+        ),
+        (
+            "JOIN (SELECT order_id, '1' AS s FROM main.lines UNION "
+            f"SELECT order_id, '01' FROM main.lines) i ON {_ON} AND i.s = 1",
+            "warns",
+        ),
+        (
+            "JOIN (SELECT order_id, '1' AS s FROM main.lines UNION "
+            f"SELECT order_id, '01' FROM main.lines) i ON {_ON} AND i.s = '1'",
+            "passes",
+        ),
+        # Orders twice, unless what the two filter is apart.
+        (f"JOIN ({_TWICE.format('')}) i ON {_ON}", "blocks"),
+        (
+            f"JOIN ({_TWICE.format(' WHERE total > 1')} WHERE total > 1) i ON {_ON}",
+            "blocks",
+        ),
+        (
+            f"JOIN ({_TWICE.format(' WHERE total > 1')} WHERE total > 5) i ON {_ON}",
+            "warns",
+        ),
+        (
+            f"JOIN ({_TWICE.format(' WHERE total < 15')} WHERE total >= 15) i ON {_ON}",
+            "passes",
+        ),
+        # A join that repeats no row, whatever it reads.
+        *(
+            (f"{kind} JOIN ({relation}) i ON {_ON}", "passes")
+            for kind in ("SEMI", "ANTI")
+            for relation in (
+                _TWICE.format(""),
+                "SELECT order_id FROM main.lines LIMIT 9",
+            )
+        ),
+        (f"LEFT JOIN ({_TWICE.format('')}) i ON {_ON} AND FALSE", "passes"),
+        (
+            f"LEFT JOIN ({_TWICE.format('')}) i ON {_ON} WHERE i.order_id IS NULL",
+            "passes",
+        ),
+        (f"LEFT JOIN ({_TWICE.format('')}) i ON {_ON}", "blocks"),
+    ],
+)
+def test_what_a_join_to_a_relation_repeats(
+    shop: tuple[Any, OBQCValidator], join: str, verdict: str
+) -> None:
+    repeats, said = _judge(shop, join)
+    assert said == verdict, join
+    assert repeats is (verdict != "passes"), join
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["i.order_id = o.order_id::FLOAT", "o.order_id + 0::FLOAT = i.order_id"],
+)
+def test_a_key_compared_with_a_rounded_measure_side_warns(
+    shop: tuple[Any, OBQCValidator], condition: str
+) -> None:
+    relation = "SELECT order_id FROM main.lines GROUP BY order_id"
+    _, said = _judge(shop, f"JOIN ({relation}) i ON {condition}")
+    assert said == "warns"
