@@ -807,6 +807,13 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
     return None
 
 
+def unknown_value(node: exp.Expr | None = None) -> exp.Expr:
+    """*node*, or a constant, marked as one whose value is not known."""
+    held = node if node is not None else exp.Literal.string("")
+    held.meta[_UNKNOWN_VALUE] = True
+    return held
+
+
 def literal(value: int) -> exp.Expr:
     """*value* as it is written."""
     return exp.Literal.number(value)

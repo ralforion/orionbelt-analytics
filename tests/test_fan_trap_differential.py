@@ -2304,6 +2304,85 @@ def test_an_ordinary_relation_repeats_rows_whatever_its_name(
     assert validator.validate(sql, "duckdb").is_valid is valid
 
 
+_CREDIT = "(SELECT MAX(credit) FROM main.codes)"
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        "(SELECT 1) * z.order_id AS order_id, z.total",
+        "(SELECT z.order_id) AS order_id, z.total",
+        f"z.order_id, {_CREDIT} AS c, z.total",
+        f"z.order_id, COALESCE({_CREDIT}, 0) AS c, z.total",
+        "z.order_id, (SELECT MAX(c.id) FROM main.codes c WHERE c.code = z.code) AS c, "
+        "z.total",
+        "z.order_id, EXISTS (SELECT 1 FROM main.codes) AS c, z.total",
+        "z.order_id, z.order_id NOT IN (SELECT id FROM main.codes) AS c, z.total",
+        "z.order_id, z.order_id = ANY(SELECT id FROM main.codes) AS c, z.total",
+        "z.order_id, ARRAY(SELECT id FROM main.codes) AS c, z.total",
+        "(SELECT MIN(y.order_id) FROM main.orders y WHERE y.order_id = z.order_id) "
+        "AS order_id, z.total",
+    ],
+)
+def test_a_subquery_in_an_output_hides_no_fan_out(
+    typed: tuple[Any, OBQCValidator], outputs: str, named: bool
+) -> None:
+    connection, validator = typed
+    body = f"SELECT {outputs} FROM main.orders z"
+    for side in ("", "LEFT "):
+        for lines, valid in (
+            ("main.lines", False),
+            ("(SELECT DISTINCT order_id FROM main.lines)", True),
+        ):
+            read = "o" if named else f"({body}) o"
+            sql = (
+                f"SELECT SUM(o.total) FROM {lines} i {side}JOIN {read} "
+                "ON o.order_id = i.order_id"
+            )
+            if named:
+                sql = f"WITH o AS ({body}) {sql}"
+            assert (connection.execute(sql).fetchone()[0] == 60) is valid
+            assert validator.validate(sql, "duckdb").is_valid is valid, sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "valid"),
+    [
+        (
+            f"SELECT SUM(o.total) FROM main.orders o JOIN (SELECT DISTINCT order_id, "
+            f"{_CREDIT} AS c FROM main.lines) i ON i.order_id = o.order_id",
+            True,
+        ),
+        (
+            "SELECT SUM(o.total) FROM main.orders o JOIN (SELECT order_id, item_id, "
+            f"{_CREDIT} AS c FROM main.lines GROUP BY order_id, item_id) i "
+            "ON i.order_id = o.order_id",
+            False,
+        ),
+        # A total per order, worked out for itself.
+        (
+            "WITH c AS (SELECT o.total, (SELECT COUNT(*) FROM main.lines l "
+            "WHERE l.order_id = o.order_id) AS n FROM main.orders o) "
+            "SELECT SUM(c.total), SUM(c.n) FROM c",
+            True,
+        ),
+        # What the subquery itself repeats is still seen.
+        (
+            "WITH o AS (SELECT total, (SELECT SUM(p.total) FROM main.orders p JOIN "
+            "(SELECT order_id FROM main.lines) x ON x.order_id = p.order_id) AS s "
+            "FROM main.orders) SELECT MAX(s) FROM o",
+            False,
+        ),
+    ],
+)
+def test_a_subquery_in_an_output_is_one_value_judged_for_itself(
+    typed: tuple[Any, OBQCValidator], sql: str, valid: bool
+) -> None:
+    typed[0].execute(sql)
+    assert typed[1].validate(sql, "duckdb").is_valid is valid
+
+
 def test_two_order_numbers_are_one_float() -> None:
     connection = duckdb.connect()
     connection.execute(

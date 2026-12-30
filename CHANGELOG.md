@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them.
 
 ### Fixed
+- **OBQC sees through a CTE or derived table with a subquery in its outputs.**
+  `WITH o AS (SELECT order_id, total, (SELECT MAX(day) FROM days) AS day FROM
+  orders)` has a row per order, but no fan-trap over it was found: such a
+  relation was never written into its reader. Nor was one with an `EXISTS`,
+  `IN (SELECT ...)` or `ARRAY(SELECT ...)`. The inner query is still judged
+  for itself.
 - **OBQC sees rows repeated by a CTE or derived table that groups, limits or
   de-duplicates.** `orders o JOIN (SELECT order_id, product_id ... GROUP BY
   order_id, product_id) i ON i.order_id = o.order_id` meets an order once per
