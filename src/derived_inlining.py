@@ -102,17 +102,21 @@ from .group_grain import (
 )
 from .null_logic import may_hold, opened, quantifier_of
 from .relation_rows import (
+    REPEATS_NONE,
     KeysOf,
     Missing,
-    aggregates,
+    Reading,
     columns_read,
     doubled,
+    group_keys,
     is_picked,
+    is_repeated,
     left_open,
     loosen,
     mark_lossy,
     matches_one,
     measured,
+    readings,
     returns_one_row,
     tests,
 )
@@ -606,10 +610,6 @@ def _joined_before(select: exp.Select, join: exp.Join) -> list[exp.Expr]:
     return read[: next(n for n, r in enumerate(read) if r is join.this)]
 
 
-#: On a relation, that its join repeats no row it is joined to.
-_REPEATS_NONE = "oba_repeats_none"
-
-
 def _loosen_relations(
     tree: exp.Expr,
     dialect: str,
@@ -627,41 +627,45 @@ def _loosen_relations(
         for join in select.args.get("joins") or []:
             # Joined to a row once at most, or only where there is none.
             if matches_one(join):
-                join.this.meta[_REPEATS_NONE] = True
+                join.this.meta[REPEATS_NONE] = True
             elif keeps_unmatched(select, join, None, dialect, required):
                 before = _joined_before(select, join)
                 right = (join.side or "").upper() == "RIGHT"
                 for relation in before if right else [join.this]:
-                    relation.meta[_REPEATS_NONE] = True
-        if aggregates(select):
-            _loosen_read(select, {}, measured(select), keys_of, found, sure)
+                    relation.meta[REPEATS_NONE] = True
+        counting = readings(select, keys_of)
+        if counting:
+            _loosen_read(select, {}, counting, keys_of, found, sure)
     return found
 
 
 def _loosen_read(
     select: exp.Select,
     given: Mapping[str, set[str]],
-    counted: set[tuple[str, str]],
+    counting: list[Reading],
     keys_of: KeysOf,
     found: list[Missing],
     sure: bool,
 ) -> None:
     """Loosen the relations *select* reads, and those they read, into *found*.
 
-    *given* are the columns of each its own reader fixes, *counted* those
-    whose repeats an aggregate counts. Beside the repeats of one
+    *given* are the columns of each its own reader fixes, *counting* those
+    whose repeats its aggregates count. Beside the repeats of one
     (:func:`_repeats_beside`) none has a single row: which one they are of is
     no longer told.
     """
     outside = tests(select)
     repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
     for relation in _relation_holders_read(select):
-        if not isinstance(relation, exp.Subquery) or relation.meta.get(_REPEATS_NONE):
+        if not isinstance(relation, exp.Subquery) or relation.meta.get(REPEATS_NONE):
             continue
         name = relation.alias_or_name.lower()
-        left, fixed = left_open(
-            select, relation, given.get(name, set()), counted, keys_of
+        left, fixed = _left_open_of(
+            select, relation, given.get(name, set()), counting, keys_of
         )
+        own = any(is_repeated(select, relation, r, keys_of) for r in counting)
+        if own:
+            left = Missing(certain=True)
         if left is None:
             continue
         if repeated:
@@ -675,8 +679,9 @@ def _loosen_read(
             for column in clause.find_all(exp.Column)
             if column.table.lower() == name
         }
+        counted = {ref for reading in counting for ref in reading.counted}
         left.doubled = doubled(select, relation, left, counted)
-        loosen(relation, read, is_picked(relation, outside))
+        loosen(relation, read, is_picked(relation, outside), own)
         found.append(left)
         inner = relation.this
         if isinstance(inner, exp.Select):
@@ -691,7 +696,29 @@ def _loosen_read(
                     )
             of = {column for table, column in counted if table == name}
             within = measured(inner, outputs=of) if of else set()
-            _loosen_read(inner, passed, within, keys_of, found, sure)
+            read_on = [Reading(within, group_keys(inner), [])]
+            _loosen_read(inner, passed, read_on, keys_of, found, sure)
+
+
+def _left_open_of(
+    select: exp.Select,
+    relation: exp.Subquery,
+    given: set[str],
+    counting: list[Reading],
+    keys_of: KeysOf,
+) -> tuple[Missing | None, set[str]]:
+    """:func:`src.relation_rows.left_open` of any of *counting*."""
+    found, fixed = Missing(), None
+    unknown = False
+    for reading in counting:
+        left, by = left_open(select, relation, given, reading, keys_of)
+        fixed = by if fixed is None else fixed & by
+        if left is None:
+            unknown = True
+            continue
+        found.columns |= left.columns
+        found.certain |= left.certain
+    return (None if unknown and not found else found), fixed or set()
 
 
 def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
@@ -5069,8 +5096,11 @@ def _constants_ungrouped(tree: exp.Expr) -> None:
             for projection in select.expressions
             if projection.find(exp.AggFunc) is None
         ]
+        if not keys:
+            group.pop()  # One group of every row.
+            continue
         constants = [_constant_key(key.unalias(), select) for key in keys]
-        if keys and all(constant is not None for constant in constants):
+        if all(constant is not None for constant in constants):
             group.set("all", None)
             group.set(
                 "expressions",
