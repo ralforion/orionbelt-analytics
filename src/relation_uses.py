@@ -79,6 +79,17 @@ class Use:
     through: list[exp.Select] = field(default_factory=list)
 
 
+def is_distinct(aggregate: exp.Expr) -> bool:
+    """Whether *aggregate* reads each value once: ``COUNT(DISTINCT x ORDER BY x)``.
+
+    sqlglot wraps the values in a DISTINCT, and that in what they are sorted by.
+    """
+    held = aggregate.this
+    while isinstance(held, (exp.HavingMax, exp.IgnoreNulls, exp.Order, exp.Paren)):
+        held = held.this
+    return isinstance(held, exp.Distinct)
+
+
 def is_relation(query: exp.Expr) -> bool:
     """Whether *query* is read as a relation, itself or as part of one."""
     return isinstance(_root(query).parent, (exp.CTE, exp.From, exp.Join))
@@ -496,7 +507,7 @@ class _Reader:
             for node in self._aggregates()
             if not isinstance(node, _REPEATABLE)
             and not isinstance(node.parent, exp.AggFunc)
-            and not isinstance(node.this, exp.Distinct)
+            and not is_distinct(node)
         ]
 
     def _owners(self, measured: list[exp.Expr]) -> set[str]:
