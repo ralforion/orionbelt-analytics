@@ -1352,3 +1352,237 @@ def test_a_text_read_as_another_type_or_case_may_be_one_of_two(
         f"ON {_ON} AND {test}"
     )
     assert _judge(shop, join) == (said == "warns", said)
+
+
+_DISTINCT_LINES = "WITH i AS (SELECT DISTINCT order_id, product_id FROM main.lines) "
+_DISTINCT_EVENTS = "WITH i AS (SELECT DISTINCT order_id, event_id FROM main.events) "
+_TO_ORDERS = f"FROM main.orders o JOIN i ON {_ON}"
+
+
+def _verdict(validator: OBQCValidator, sql: str, dialect: str = "duckdb") -> str:
+    result = validator.validate(sql, dialect)
+    if not result.is_valid:
+        assert result.fan_trap_blocking, [issue.message for issue in result.issues]
+        return "blocks"
+    return "warns" if result.fan_trap_findings else "passes"
+
+
+@pytest.mark.parametrize("name", ["orders", "o_"])
+@pytest.mark.parametrize(
+    "measure",
+    [
+        "SELECT * FROM main.orders ORDER BY order_id LIMIT 1",
+        "SELECT DISTINCT order_id, total FROM main.orders",
+        "SELECT order_id, SUM(total) AS total FROM main.orders GROUP BY order_id",
+        "SELECT * FROM main.orders QUALIFY ROW_NUMBER() OVER "
+        "(PARTITION BY customer_id ORDER BY order_id) = 1",
+    ],
+)
+@pytest.mark.parametrize(
+    ("join", "verdict"),
+    [
+        ("JOIN main.lines l ON l.order_id = o.order_id", "blocks"),
+        ("JOIN main.lines l ON l.order_id = o.order_id AND l.line_id = 1", "passes"),
+        (
+            "JOIN (SELECT order_id, COUNT(*) AS n FROM main.lines GROUP BY 1) l "
+            "ON l.order_id = o.order_id",
+            "passes",
+        ),
+        (
+            "JOIN (SELECT DISTINCT order_id, product_id FROM main.lines) l "
+            "ON l.order_id = o.order_id",
+            "blocks",
+        ),
+        ("SEMI JOIN main.lines l ON l.order_id = o.order_id", "passes"),
+    ],
+)
+def test_a_relation_measured_is_repeated_by_what_is_joined_to_it(
+    shop: tuple[Any, OBQCValidator], name: str, measure: str, join: str, verdict: str
+) -> None:
+    connection, validator = shop
+    relation = f"WITH {name} AS ({measure}) SELECT"
+    counts = "1, 1, COUNT(o.order_id), COUNT(DISTINCT o.order_id)"
+    repeats = _repeats(connection, f"{relation} {counts} FROM {name} o {join}")
+    assert repeats == (verdict == "blocks")
+    sql = f"{relation} SUM(o.total) FROM {name} o {join}"
+    assert _verdict(validator, sql) == verdict
+
+
+def test_one_relation_measured_by_each_row_it_is_joined_to(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    """A rate read once per order repeats nothing; the sum of it does."""
+    _, validator = shop
+    rate = "WITH c AS (SELECT customer_id, region, MAX(name) AS n FROM main.customers "
+    rate += "GROUP BY 1, 2) SELECT {} FROM main.orders o JOIN c "
+    rate += "ON c.customer_id = o.customer_id"
+    assert _verdict(validator, rate.format("SUM(o.total * c.customer_id)")) == "passes"
+    assert _verdict(validator, rate.format("SUM(o.total)")) == "passes"
+    assert _verdict(validator, rate.format("SUM(c.customer_id)")) == "blocks"
+
+
+@pytest.mark.parametrize(
+    ("output", "group", "verdict"),
+    [
+        ("SUM(o.total) OVER ()", "", "blocks"),
+        ("SUM(o.total) OVER w", "WINDOW w AS (PARTITION BY o.order_id)", "blocks"),
+        ("SUM(o.total) OVER (ORDER BY o.order_id)", "", "blocks"),
+        ("COUNT(o.order_id) OVER (PARTITION BY o.order_id)", "", "blocks"),
+        ("SUM(o.total) OVER (PARTITION BY i.product_id)", "", "passes"),
+        ("SUM(o.total) OVER w", "WINDOW w AS (PARTITION BY i.product_id)", "passes"),
+        ("MAX(o.total) OVER ()", "", "passes"),
+        ("LAG(o.total) OVER (ORDER BY o.order_id)", "", "passes"),
+        # A window runs over the groups.
+        ("SUM(o.total) OVER ()", "GROUP BY o.order_id, o.total", "passes"),
+        (
+            "SUM(o.total) OVER ()",
+            "GROUP BY 1.0, o.order_id, o.total, i.product_id",
+            "blocks",
+        ),
+        ("SUM(MAX(o.total)) OVER ()", "GROUP BY o.order_id", "passes"),
+        ("SUM(MAX(o.total)) OVER ()", "GROUP BY o.order_id, i.product_id", "blocks"),
+        ("SUM(SUM(o.total)) OVER ()", "GROUP BY o.order_id", "blocks"),
+        ("SUM(SUM(o.total)) OVER ()", "GROUP BY i.product_id", "passes"),
+        ("RANK() OVER (ORDER BY SUM(o.total))", "GROUP BY o.status", "blocks"),
+        ("RANK() OVER (ORDER BY MAX(o.total))", "GROUP BY o.status", "passes"),
+    ],
+)
+def test_windows_count_repeated_rows(
+    shop: tuple[Any, OBQCValidator], output: str, group: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_LINES}SELECT {output} {_TO_ORDERS} {group}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize("name", ["lines", "i"])
+@pytest.mark.parametrize(
+    ("limit", "verdict"),
+    [
+        ("LIMIT 1 BY order_id, product_id", "blocks"),
+        ("LIMIT 1 BY 1, 2", "blocks"),
+        ("LIMIT 1 BY product_id", "blocks"),
+        ("LIMIT 1 BY line_id", "blocks"),
+        ("LIMIT 2 BY order_id", "blocks"),
+        ("LIMIT 1 OFFSET 1 BY product_id", "blocks"),
+        ("LIMIT 0, 1 BY product_id", "blocks"),
+        ("LIMIT 1 BY order_id", "passes"),
+        ("LIMIT 1 BY 1", "passes"),
+        ("LIMIT 1 OFFSET 1 BY order_id", "passes"),
+        ("LIMIT 1", "passes"),
+    ],
+)
+def test_limit_by_leaves_rows_of_each_key(
+    shop: tuple[Any, OBQCValidator], name: str, limit: str, verdict: str
+) -> None:
+    """As ClickHouse returns them: of an order, one line per key left open."""
+    _, validator = shop
+    sql = (
+        f"WITH {name} AS (SELECT order_id, product_id FROM main.lines {limit}) "
+        f"SELECT SUM(o.total) FROM main.orders o JOIN {name} i "
+        "ON o.order_id = i.order_id"
+    )
+    assert _verdict(validator, sql, "clickhouse") == verdict
+
+
+@pytest.mark.parametrize(
+    ("key", "verdict"),
+    [
+        ("i.event_id", "passes"),
+        ("i.event_id + 1", "passes"),
+        ("TRY_CAST(i.event_id AS INT)", "warns"),
+        ("TRY_CAST(i.event_id AS DECIMAL(10, 0))", "warns"),
+        ("TRY_CAST(TRY_CAST(i.event_id AS INT) AS BIGINT)", "warns"),
+        ("TRY_CAST(i.event_id AS HUGEINT)", "passes"),
+        ("TRY_CAST(i.event_id AS VARCHAR)", "passes"),
+    ],
+)
+@pytest.mark.parametrize("form", ["GROUP BY 1", "GROUP BY ALL", "PARTITION BY"])
+def test_a_key_whose_cast_may_fail_groups_the_failed(
+    shop: tuple[Any, OBQCValidator], key: str, verdict: str, form: str
+) -> None:
+    connection, validator = shop
+    counts = f"{_DISTINCT_EVENTS}SELECT 1, {key}, COUNT(o.order_id), "
+    counts += f"COUNT(DISTINCT o.order_id) {_TO_ORDERS} GROUP BY 2"
+    assert _repeats(connection, counts) == (verdict != "passes")
+    if form == "PARTITION BY":
+        sql = f"SELECT SUM(o.total) OVER (PARTITION BY {key}) {_TO_ORDERS}"
+    else:
+        sql = f"SELECT {key}, SUM(o.total) {_TO_ORDERS} {form}"
+    assert _verdict(validator, _DISTINCT_EVENTS + sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        ("i.product_id, SUM(o.total)", "passes"),
+        ("i.product_id AS p, SUM(o.total), 1 AS one", "passes"),
+        ("i.product_id + 1 AS p, SUM(o.total)", "passes"),
+        ("o.status, SUM(o.total)", "blocks"),
+        ("SUM(o.total)", "blocks"),
+        ("i.product_id % 1 AS p, SUM(o.total)", "blocks"),
+    ],
+)
+def test_group_by_all_groups_by_the_other_outputs(
+    shop: tuple[Any, OBQCValidator], outputs: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_LINES}SELECT {outputs} {_TO_ORDERS} GROUP BY ALL"
+    counts = sql.replace(
+        "SUM(o.total)", "COUNT(o.order_id) - COUNT(DISTINCT o.order_id) AS more"
+    )
+    more = connection.execute(f"SELECT MAX(more) FROM ({counts})").fetchone()[0]
+    assert bool(more) == (verdict == "blocks")
+    assert _verdict(validator, sql) == verdict
+
+
+def _long_union(branches: int, output: str) -> str:
+    each = (
+        f"SELECT order_id, {output.format(n)} AS tag FROM main.lines "
+        f"WHERE product_id = {n}"
+        for n in range(branches)
+    )
+    return f"WITH i AS ({' UNION ALL '.join(each)}) "
+
+
+def test_a_long_union_is_judged_by_what_each_query_is(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What is asked of one query is asked once, not once per pair."""
+    import src.relation_rows as rows
+
+    asked = {"_origin": 0, "_known_of": 0}
+    for name in asked:
+        plain = getattr(rows, name)
+
+        def counted(*args: Any, name: str = name, plain: Any = plain) -> Any:
+            asked[name] += 1
+            return plain(*args)
+
+        monkeypatch.setattr(rows, name, counted)
+    _, validator = shop
+    seen = []
+    for branches in (8, 32):
+        for name in asked:
+            asked[name] = 0
+        sql = _long_union(branches, "'{}'") + f"SELECT SUM(o.total) {_TO_ORDERS}"
+        assert _verdict(validator, sql) == "blocks"
+        seen.append(dict(asked))
+    for name in asked:
+        assert 0 < seen[1][name] <= 5 * seen[0][name], name
+
+
+def test_a_union_too_long_to_compare_warns(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.relation_rows as rows
+
+    _, validator = shop
+    each = " UNION ALL ".join(
+        f"SELECT order_id, '{n}' AS tag FROM main.orders" for n in ("a", "b", "c", "d")
+    )
+    sql = f"WITH i AS ({each}) SELECT i.tag, SUM(o.total) {_TO_ORDERS} GROUP BY i.tag"
+    assert _verdict(validator, sql) == "passes"
+    monkeypatch.setattr(rows, "_MOST_LEGS", 3)
+    assert _verdict(validator, sql) == "warns"

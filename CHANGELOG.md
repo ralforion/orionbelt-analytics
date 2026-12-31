@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ROW_NUMBER() ... = 1`, `LIMIT 1` or an aggregate alone. Where only a
   column that is part of no key is left open (`DISTINCT customer_id,
   customer_name`), it warns instead of blocking.
+  So does a relation that is measured itself and repeated by a table joined
+  to it, a windowed total (`SUM(o.total) OVER ()`), and ClickHouse's `LIMIT 1
+  BY`, which leaves a row per key.
 - **A row generator in a query's output no longer blocks its total.**
   `SELECT SUM(o.total), UNNEST([1, 2]) ...` was blocked as if every row
   were repeated before the sum; PostgreSQL, DuckDB and ClickHouse compute
