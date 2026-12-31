@@ -1853,3 +1853,143 @@ def test_many_branches_of_one_measure_are_judged_once(
         assert _verdict(validator, sql) == "blocks"
         seen.append(len(calls))
     assert 0 < seen[0] == seen[1]
+
+
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        ("SUM(CEIL(COALESCE(o.total, l.qty)))", "blocks"),
+        ("SUM(FLOOR(o.total + l.qty))", "blocks"),
+        ("SUM(SQRT(COALESCE(o.total, l.qty)))", "blocks"),
+        ("SUM(CEIL(o.total * l.qty))", "passes"),
+        # Of one line of an order only.
+        ("SUM(o.total) FILTER (WHERE l.line_id = 1), SUM(l.qty)", "passes"),
+        ("SUM(CASE WHEN l.line_id = 1 THEN o.total ELSE 0 END)", "passes"),
+        ("SUM(CASE WHEN l.line_id = 1 THEN o.total ELSE 1 END)", "blocks"),
+        ("AVG(CASE WHEN l.line_id = 1 THEN o.total ELSE 0 END)", "blocks"),
+        ("SUM(o.total) FILTER (WHERE l.line_id = 1), SUM(o.total)", "blocks"),
+        ("SUM(l.qty), SUM(DISTINCT o.total)", "warns"),
+        ("SUM(l.qty), COUNT(DISTINCT o.order_id), COUNT(*)", "passes"),
+    ],
+)
+def test_each_aggregate_of_a_measured_relation_is_judged_by_itself(
+    shop: tuple[Any, OBQCValidator], outputs: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_ORDERS}{outputs} {_WITH_LINES}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("outputs", "group", "verdict"),
+    [
+        # Each order has a product once.
+        (
+            "SUM(CASE WHEN i.product_id = 1 THEN o.total END), "
+            "SUM(CASE WHEN i.product_id = 2 THEN o.total END)",
+            "",
+            "passes",
+        ),
+        ("COUNT(CASE WHEN i.product_id = 1 THEN o.order_id END)", "", "passes"),
+        ("COUNT(CASE WHEN i.product_id = 1 THEN o.order_id ELSE 0 END)", "", "blocks"),
+        ("SUM(CASE WHEN i.product_id IN (1, 2) THEN o.total END)", "", "blocks"),
+        (
+            "SUM(CASE WHEN i.product_id = 1 THEN o.total END), SUM(o.total)",
+            "",
+            "blocks",
+        ),
+        ("SUM(o.total) FILTER (WHERE i.product_id = 1) OVER ()", "", "passes"),
+        # Two windows, each right alone.
+        (
+            "SUM(o.total) OVER (PARTITION BY i.product_id), "
+            "AVG(DISTINCT o.total) OVER ()",
+            "",
+            "passes",
+        ),
+        (
+            "SUM(o.total) OVER (PARTITION BY i.product_id), SUM(o.total) OVER ()",
+            "",
+            "blocks",
+        ),
+        (
+            "SUM(SUM(o.total) FILTER (WHERE i.product_id = 1)) OVER ()",
+            "GROUP BY 1",
+            "passes",
+        ),
+        (
+            "SUM(SUM(o.total) FILTER (WHERE i.product_id >= 1)) OVER ()",
+            "GROUP BY 1",
+            "blocks",
+        ),
+        (
+            "SUM(SUM(o.total)) FILTER (WHERE i.product_id = 1) OVER ()",
+            "GROUP BY 1",
+            "passes",
+        ),
+        (
+            "SUM(CASE WHEN i.product_id = 1 THEN SUM(o.total) ELSE 0 END) OVER ()",
+            "GROUP BY 1",
+            "passes",
+        ),
+        (
+            "SUM(SUM(o.total) * CASE WHEN SUM(o.total) > 0 THEN 1 ELSE 0 END) OVER ()",
+            "GROUP BY 1",
+            "blocks",
+        ),
+        ("SUM(CEIL(SUM(o.total))) OVER ()", "GROUP BY 1", "blocks"),
+        ("SUM(o.total), SUM(SUM(o.total)) OVER ()", "GROUP BY 1", "blocks"),
+    ],
+)
+def test_each_aggregate_beside_a_relation_is_judged_by_itself(
+    shop: tuple[Any, OBQCValidator], outputs: str, group: str, verdict: str
+) -> None:
+    connection, validator = shop
+    first = "i.product_id, " if group else ""
+    sql = f"{_DISTINCT_LINES}SELECT {first}{outputs} {_TO_ORDERS} {group}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+def test_a_wide_pivot_is_judged_once(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.relation_rows as rows
+
+    calls = []
+    plain = rows._open_to
+    monkeypatch.setattr(rows, "_open_to", lambda *a: calls.append(1) or plain(*a))
+    _, validator = shop
+    seen = []
+    for width in (2, 60):
+        calls.clear()
+        columns = ", ".join(
+            f"SUM(CASE WHEN i.product_id = {n} THEN o.total END) AS p{n}"
+            for n in range(width)
+        )
+        sql = f"{_DISTINCT_LINES}SELECT {columns} {_TO_ORDERS}"
+        assert _verdict(validator, sql) == "passes"
+        seen.append(len(calls))
+    assert 0 < seen[0] == seen[1]
+
+
+def test_many_filters_are_judged_in_bounds(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.relation_rows as rows
+
+    calls = []
+    plain = rows._open_to
+    monkeypatch.setattr(rows, "_open_to", lambda *a: calls.append(1) or plain(*a))
+    _, validator = shop
+    seen = []
+    for width in (50, 120):
+        calls.clear()
+        columns = ", ".join(
+            f"SUM(CASE WHEN i.product_id < {n} THEN o.total END) AS p{n}"
+            for n in range(width)
+        )
+        sql = f"{_DISTINCT_LINES}SELECT {columns} {_TO_ORDERS}"
+        assert _verdict(validator, sql) == "blocks"
+        seen.append(len(calls))
+    assert 0 < seen[0] == seen[1]

@@ -95,6 +95,11 @@ class Missing:
     def __bool__(self) -> bool:
         return bool(self.columns) or self.certain
 
+    def add(self, other: Missing) -> None:
+        """Leave open what *other* does too."""
+        self.columns |= other.columns
+        self.certain |= other.certain
+
 
 def _conjuncts(condition: exp.Expr | None) -> Iterator[exp.Expr]:
     if isinstance(condition, (exp.Where, exp.Paren, exp.Qualify, exp.Having)):
@@ -802,10 +807,16 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
     of a CASE is half of a comparison. Nor those an aggregate sorts or filters
     by, or a window orders its rows by.
     """
-    if node is None:
-        return []
     if isinstance(node, exp.Column):
         return [node]
+    return [c for value in _value_children(node) for c in value_columns(value)]
+
+
+def _value_children(node: exp.Expr | None) -> list[exp.Expr]:
+    """The parts of *node* its value is made of (:func:`value_columns`)."""
+    if node is None:
+        return []
+    values: list[exp.Expr | None]
     if isinstance(node, exp.Case):
         values = [branch.args.get("true") for branch in node.args.get("ifs") or []]
         values.append(node.args.get("default"))
@@ -820,7 +831,7 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
             for item in (value if isinstance(value, list) else [value])
             if isinstance(item, exp.Expr)
         ]
-    return [column for value in values for column in value_columns(value)]
+    return [value for value in values if value is not None]
 
 
 def _counted_by(node: exp.Expr) -> set[Ref]:
@@ -865,17 +876,23 @@ _MOST_APART = 64
 def _apart_in(node: exp.Expr | None) -> list[set[Ref]]:
     found: list[set[Ref]] = []
     for leaf in _added_values(node):
-        if isinstance(leaf, (exp.Mul, exp.Div)):
-            by = [_values_read(leaf.expression)]
-            if isinstance(leaf, exp.Mul):
-                by = _apart_in(leaf.expression)
-            ones = _apart_in(leaf.this) or [set()]
-            by = by or [set()]
-            if len(ones) * len(by) > _MOST_APART:
-                ones, by = [_values_read(leaf)], [set()]
-            found += [one | other for one in ones for other in by]
+        if isinstance(leaf, exp.Div):
+            parts = [_apart_in(leaf.this), [_values_read(leaf.expression)]]
+        elif isinstance(leaf, (exp.Column, exp.AggFunc, exp.Window, exp.Query)):
+            parts = [[_values_read(leaf)]]
+        elif isinstance(leaf, _TESTS):
+            continue
         else:
-            found.append(_values_read(leaf))
+            # Of a product, or any function, each choice of what it is given.
+            parts = [_apart_in(part) for part in _value_children(leaf)]
+        choices: list[set[Ref]] = [set()]
+        for part in parts:
+            given = part or [set()]
+            choices = _each_once(one | other for one in choices for other in given)
+            if len(choices) > _MOST_APART:
+                choices = [_values_read(leaf)]
+                break
+        found += choices
     return _each_once(refs for refs in found if refs)
 
 
@@ -908,14 +925,21 @@ def _added_values(node: exp.Expr | None) -> list[exp.Expr]:
 
 
 def _reads_any(node: exp.Expr) -> bool:
-    return node.find(exp.Column, exp.AggFunc) is not None
+    """Whether the value of *node* is one of the rows, not of a condition only."""
+    if isinstance(node, (exp.Column, exp.AggFunc)):
+        return True
+    if isinstance(node, _TESTS):
+        return False
+    return any(map(_reads_any, _value_children(node)))
 
 
 #: What a value is still that value in, for whether it is added up.
 _KEEP_ADDED = (
     exp.Abs,
     exp.Cast,
+    exp.Ceil,
     exp.Filter,
+    exp.Floor,
     exp.HavingMax,
     exp.IgnoreNulls,
     exp.Neg,
@@ -924,7 +948,12 @@ _KEEP_ADDED = (
     exp.Paren,
     exp.RespectNulls,
     exp.Round,
+    exp.Trunc,
 )
+
+
+#: What is true or false of the columns it reads.
+_TESTS = (exp.Predicate, exp.Connector, exp.Not)
 
 
 def _is_tested(column: exp.Column, node: exp.Expr) -> bool:
@@ -935,7 +964,7 @@ def _is_tested(column: exp.Column, node: exp.Expr) -> bool:
     held: exp.Expr = column
     while held is not node and held.parent is not None:
         parent = held.parent
-        if isinstance(parent, (exp.Predicate, exp.Connector, exp.Not)):
+        if isinstance(parent, _TESTS):
             return True
         if isinstance(parent, exp.Nullif) and parent.this is not held:
             return True
@@ -2140,20 +2169,10 @@ def _names_thing(ref: Ref, query: exp.Select, keys_of: KeysOf) -> bool:
     return False
 
 
-def measured(select: exp.Select, outputs: set[str] | None = None) -> set[Ref]:
-    """The columns of *select* whose repeats an aggregate counts.
-
-    Of its own aggregates, or of the *outputs* a reader aggregates.
-    """
-    if outputs is not None:
-        read = [p for p in select.selects if p.alias_or_name.lower() in outputs]
-        return {ref for output in read for ref in _counted_by(output)}
-    return {
-        ref
-        for node in _merging(select)
-        if not isinstance(node, _ONCE) and not is_distinct(node)
-        for ref in _counted_by(node)
-    }
+def measured(select: exp.Select, outputs: set[str]) -> set[Ref]:
+    """The columns of *select* whose repeats a reader aggregating *outputs* counts."""
+    read = [p for p in select.selects if p.alias_or_name.lower() in outputs]
+    return {ref for output in read for ref in _counted_by(output)}
 
 
 #: Aggregates no repeat of a row changes.
@@ -2162,56 +2181,144 @@ _ONCE = (exp.Max, exp.Min, exp.AnyValue)
 
 @dataclass
 class Reading:
-    """Columns whose repeats *select* counts, by which rows it counts them."""
+    """Columns whose repeats an aggregate counts, by which rows it counts them."""
 
     counted: set[Ref]
     #: Those of one value of each: the keys of a GROUP BY, or of a PARTITION BY.
     keys: list[exp.Expr]
-    #: Those of each aggregate alone.
+    #: Those of each value it adds up alone.
     each: list[set[Ref]]
+    #: What it requires of the rows it reads: its FILTER.
+    where: list[exp.Expr] = field(default_factory=list)
+    #: The aggregates that read so.
+    nodes: list[exp.Expr] = field(default_factory=list)
+    #: Whether a relation may repeat what it counts.
+    open: bool = False
+
+
+#: How many aggregates of one SELECT are judged by a filter of their own.
+_MOST_FILTERS = 30
 
 
 def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
-    """What the aggregates and the windows of *select* count the repeats of."""
+    """How the aggregates and the windows of *select* count repeats.
+
+    Each by itself: a total per product beside another of all rows is as
+    right as it is alone. One that counts none has nothing *counted*.
+    """
     keys = group_keys(select)
-    found = []
-    windows: set[tuple[frozenset[Ref], tuple[exp.Expr, ...]]] = set()
+    found: dict[Any, Reading] = {}
+
+    def add(node: exp.Expr, reading: Reading) -> None:
+        # A hundred alike, or by other constants, are judged once.
+        same = (
+            tuple(sorted(tuple(sorted(refs)) for refs in reading.each)),
+            tuple(reading.keys),
+            tuple(map(_shape, reading.where)),
+        )
+        if same not in found and len(found) >= _MOST_FILTERS and reading.where:
+            # As if of all rows, which no more than blocks what may be right.
+            add(node, replace(reading, where=[], nodes=[]))
+            return
+        found.setdefault(same, reading).nodes.append(node)
+
     merging = list(_merging(select))
-    counting = [node for node in merging if not isinstance(node, _ONCE)]
-    if counting:
-        each = [
-            counted
-            for node in counting
-            # Of one value a repeat is counted once, but so are two rows of it:
-            # SUM(DISTINCT total) is no way out of repeats, COUNT(DISTINCT id) is.
-            if not (isinstance(node, exp.Count) and is_distinct(node))
-            for counted in _counted_apart(node)
-        ]
-        found.append(Reading(measured(select), keys, each))
+    for node in merging:
+        if isinstance(node, _ONCE) or _counts_distinct(node):
+            continue
+        each = _counted_apart(node)
+        add(node, Reading(set().union(*each), keys, each, _required_by(node)))
     for node in select.find_all(exp.Sum, exp.Count, exp.Avg):
         window = _window_of(node)
-        if (
-            window is None
-            or node.find_ancestor(exp.Select) is not select
-            or (isinstance(node, exp.Count) and is_distinct(node))
-        ):
+        if window is None or node.find_ancestor(exp.Select) is not select:
             continue
         window = _stated(window, select)
-        if _reads_one_row(window):
-            continue
         partition = list(window.args.get("partition_by") or [])
+        if _reads_one_row(window) or _counts_distinct(node):
+            add(node, Reading(set(), partition, []))
+            continue
+        where = _required_by(node)
         each = _counted_apart(node)
         if merging or select.args.get("group") is not None:
             # It runs over the groups, one of each value of the keys.
-            each = [_repeated_by_groups(select, node, keys, keys_of)]
-            # A sum of the groups' sums is one of all their rows.
-            each += [c for inner in _added_up(node) for c in _counted_apart(inner)]
-        by = tuple(partition)
+            with _narrowed(select, where):
+                each = [_repeated_by_groups(select, node, keys, keys_of)]
+            for inner in _added_up(node):
+                # A sum of the groups' sums is one of all their rows.
+                within = [*where, *_required_by(inner)]
+                for counted in _counted_apart(inner):
+                    add(node, Reading(counted, partition, [counted], within))
         for counted in each:
-            if counted and (frozenset(counted), by) not in windows:
-                windows.add((frozenset(counted), by))
-                found.append(Reading(counted, partition, [counted]))
-    return found
+            add(node, Reading(counted, partition, [counted] if counted else [], where))
+    return list(found.values())
+
+
+def _counts_distinct(node: exp.Expr) -> bool:
+    """Whether *node* is COUNT(DISTINCT id), which no repeat changes.
+
+    ``SUM(DISTINCT total)`` is no way out of repeats: of two rows of one
+    value it adds up one.
+    """
+    return isinstance(node, exp.Count) and is_distinct(node)
+
+
+def _shape(test: exp.Expr) -> exp.Expr:
+    """*test* with any constant a column equals as one: = 1 fixes it as = 2 does."""
+    if isinstance(test, exp.EQ) and isinstance(test.expression, exp.Literal):
+        test = test.copy()
+        test.expression.set("this", "0")
+    return test
+
+
+def _required_by(node: exp.Expr) -> list[exp.Expr]:
+    """What is true of each row aggregate *node* adds something up of.
+
+    Its FILTER, and the one condition of ``SUM(CASE WHEN p.id = 1 THEN o.total
+    ELSE 0 END)``. Not what is asked of an aggregate or a window.
+    """
+    found: list[exp.Expr] = []
+    held, parent = node, node.parent
+    while isinstance(parent, _RUN_IN) and parent.this is held:
+        if isinstance(parent, exp.Filter):
+            found += _conjuncts(parent.expression)
+        held, parent = parent, parent.parent
+    value = node.this
+    while isinstance(value, (exp.Paren, exp.Cast)):
+        value = value.this
+    test: exp.Expr | None = None
+    otherwise: exp.Expr | None = None
+    if isinstance(value, exp.Case) and value.this is None:
+        if len(value.args["ifs"]) == 1:
+            test, otherwise = value.args["ifs"][0].this, value.args.get("default")
+    elif isinstance(value, exp.If):
+        test, otherwise = value.this, value.args.get("false")
+    if otherwise is not None:
+        constant = value_of(otherwise)
+        nothing = constant is None or (isinstance(node, exp.Sum) and constant == 0)
+        test = test if nothing else None
+    found += _conjuncts(test)
+    return [
+        part.expression if isinstance(part, exp.Where) else part
+        for part in found
+        if part.find(exp.AggFunc, exp.Window) is None
+    ]
+
+
+@contextmanager
+def _narrowed(select: exp.Select, where: list[exp.Expr]) -> Iterator[None]:
+    """*select* reading only the rows *where* is true of, for a while."""
+    if not where:
+        yield
+        return
+    before = select.args.get("where")
+    tests = [test.copy() for test in where]
+    if before is not None:
+        tests.append(before.this.copy())
+    select.set("where", exp.Where(this=exp.and_(*tests, copy=False)))
+    try:
+        yield
+    finally:
+        select.set("where", before)
 
 
 def _added_up(node: exp.Expr) -> list[exp.Expr]:
@@ -2300,6 +2407,21 @@ def left_open(
     reading: Reading,
     keys_of: KeysOf,
 ) -> tuple[Missing | None, set[str]]:
+    """:func:`_open_to`, and if that is any, in the rows *reading* reads alone."""
+    found, fixed = _open_to(select, relation, given, reading, keys_of)
+    if reading.where and (found is None or found):
+        with _narrowed(select, reading.where):
+            found, _ = _open_to(select, relation, given, reading, keys_of)
+    return found, fixed
+
+
+def _open_to(
+    select: exp.Select,
+    relation: exp.Subquery,
+    given: set[str],
+    reading: Reading,
+    keys_of: KeysOf,
+) -> tuple[Missing | None, set[str]]:
     """What *relation* may have several rows of for one *select* counts.
 
     And the columns of it that are fixed: *given*, and what one row of each
@@ -2348,6 +2470,17 @@ def _keys_fixed(keys: list[exp.Expr], keys_of: KeysOf, lenient: bool) -> set[Ref
 
 
 def repeated_by(
+    select: exp.Select, relation: exp.Subquery, reading: Reading, keys_of: KeysOf
+) -> Missing:
+    """:func:`_repeated_in`, and if that is any, in the rows *reading* reads alone."""
+    found = _repeated_in(select, relation, reading, keys_of)
+    if found and reading.where:
+        with _narrowed(select, reading.where):
+            found = _repeated_in(select, relation, reading, keys_of)
+    return found
+
+
+def _repeated_in(
     select: exp.Select, relation: exp.Subquery, reading: Reading, keys_of: KeysOf
 ) -> Missing:
     """What of *select* repeats the rows of *relation* that it counts.
@@ -2647,3 +2780,25 @@ def _worked_out_of(value: exp.Expr, query: exp.Select) -> exp.Expr:
     for column in columns[1:]:
         held = exp.Add(this=held, expression=column.copy())
     return held
+
+
+def leave_out(counting: list[Reading]) -> None:
+    """Write the aggregates no relation repeats what they count as MAX(NULL).
+
+    Where a relation is written in for another aggregate, it repeats the rows
+    of these as well, as only those written in show. One inside another that
+    is left in, or around one, stays.
+    """
+    left_in = {
+        id(node) for reading in counting if reading.open for node in reading.nodes
+    }
+    if not left_in:
+        return
+    for node in {id(n): n for reading in counting for n in reading.nodes}.values():
+        within = any(id(part) in left_in for part in node.walk())
+        around = node.parent
+        while around is not None and not isinstance(around, exp.Query) and not within:
+            within = id(around) in left_in
+            around = around.parent
+        if not within and node.parent is not None:
+            node.replace(exp.Max(this=exp.Null()))
