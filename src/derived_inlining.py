@@ -101,7 +101,7 @@ from .group_grain import (
     only_tests,
     unplace,
 )
-from .null_logic import may_hold, quantifier_of
+from .null_logic import may_hold, opened, quantifier_of
 from .relation_rows import (
     KeysOf,
     Missing,
@@ -268,8 +268,8 @@ def inlined(
             continue
         try:
             _expand_ctes(tree)
-            _left_joins_required(tree, dialect, required)
             _plain_scalars(tree)
+            _left_joins_required(tree, dialect, required)
             _names_apart(tree, dialect)
             these: list[exp.Expr] = []
 
@@ -376,11 +376,9 @@ def _write_quantifiers(tree: exp.Expr) -> None:
         given = call.expressions if isinstance(call, exp.Anonymous) else [call.this]
         if quantifier is None or len(given) != 1:
             continue
-        query = given[0].unnest()
-        if not isinstance(query, exp.Query) or (
-            isinstance(given[0], exp.Subquery) and not given[0].is_wrapper
-        ):
-            continue
+        query = opened(given[0])
+        if isinstance(query, exp.Subquery) or not isinstance(query, exp.Query):
+            continue  # With a LIMIT 0, say.
         if returns_one_row(query):
             call.replace(exp.Subquery(this=query))
         elif isinstance(call, exp.Anonymous):
@@ -391,14 +389,18 @@ def _write_quantifiers(tree: exp.Expr) -> None:
             )
 
 
-def _tested_apart(tree: exp.Expr, dialect: str) -> None:
+def _tested_apart(
+    tree: exp.Expr,
+    dialect: str,
+    columns_of: Callable[[exp.Expr], tuple[list[exp.Identifier], bool]],
+) -> None:
     """Name what a SEMI or ANTI join tests as no other relation of its SELECT.
 
     ``SEMI JOIN customers x ON ... JOIN lines x ON ...``: the first x is seen
     in its own ON only (:func:`only_tests`), but sqlglot qualifies no query
-    with a name used twice. Where an x before it is seen there as well, which
-    of the two a column is of is not known here: the test is left out, as it
-    only drops rows.
+    with a name used twice. Where an x before it is seen there as well, a
+    column is of the one that has it (*columns_of*), as DuckDB reads it. If
+    that is not known, the test is left out, as it only drops rows.
     """
     taken = {identifier.name.lower() for identifier in tree.find_all(exp.Identifier)}
     for select in tree.find_all(exp.Select):
@@ -420,10 +422,22 @@ def _tested_apart(tree: exp.Expr, dialect: str) -> None:
                 if column.table.lower() == name
                 and _reads_relation(column, select, name, dialect)
             ]
-            seen = _joined_before(select, join)
-            if any(relation is other for relation in seen for other in others) and read:
-                join.pop()
-                continue
+            before = [
+                relation
+                for relation in _joined_before(select, join)
+                if any(relation is other for other in others)
+            ]
+            if before and read:
+                held, every = columns_of(join.this)
+                own = {column.name.lower() for column in held}
+                found = [columns_of(relation) for relation in before]
+                theirs = {column.name.lower() for held, _ in found for column in held}
+                if not every and not all(
+                    column.name.lower() in own | theirs for column in read
+                ):
+                    join.pop()
+                    continue
+                read = [column for column in read if column.name.lower() in own]
             number = 1
             while f"{name}_{number}" in taken:
                 number += 1
@@ -456,7 +470,6 @@ def _left_joins_required(
         for join in joins:
             if _plain(join):
                 required += conjuncts(join.args.get("on"))
-        required = [test for test in required if test.find(exp.Query) is None]
         # What a later join requires first: it may require an earlier one.
         for join in reversed(joins):
             name = join.this.alias_or_name.lower()
@@ -469,21 +482,20 @@ def _left_joins_required(
                 or keeps_unmatched(select, join, None, dialect, never_null)
             ):
                 continue
-            if any(_never_of_nulls(test, name, dialect) for test in required):
+            if any(_never_of_nulls(test, select, name, dialect) for test in required):
                 join.set("side", None)
                 join.set("kind", None)
-                required += [
-                    test
-                    for test in conjuncts(join.args.get("on"))
-                    if test.find(exp.Query) is None
-                ]
+                required += conjuncts(join.args.get("on"))
 
 
-def _never_of_nulls(test: exp.Expr, name: str, dialect: str) -> bool:
-    """Whether *test* holds for no row in which all of relation *name* is NULL."""
+def _never_of_nulls(
+    test: exp.Expr, select: exp.Select, name: str, dialect: str
+) -> bool:
+    """Whether *test* holds for no row where all of *select*'s *name* is NULL."""
 
     def is_null(column: exp.Column) -> bool | None:
-        return True if column.table.lower() == name else None
+        own = column.table.lower() == name
+        return True if own and _reads_relation(column, select, name, dialect) else None
 
     return not may_hold(test, is_null, dialect)
 
@@ -491,10 +503,9 @@ def _never_of_nulls(test: exp.Expr, name: str, dialect: str) -> bool:
 def _plain_scalars(tree: exp.Expr) -> None:
     """Write ``(SELECT o.order_id)`` in *tree* as o.order_id."""
     for query in list(tree.find_all(exp.Subquery)):
-        select = query.unnest()
+        select = opened(query)
         if (
             isinstance(select, exp.Select)
-            and query.is_wrapper
             and not isinstance(query.parent, _NOT_SCALAR)
             and quantifier_of(query.parent) is None
             and {arg for arg, v in select.args.items() if v} <= {"expressions", "kind"}
@@ -2701,7 +2712,17 @@ def _prepared(
     keys by position with them (:func:`_unplace_positions`).
     """
     tree = parsed.copy()
-    _tested_apart(tree, dialect)
+    star_known = _star_known(schema, visible)
+    star_columns = _star_columns(schema, visible)
+    all_columns = _star_columns(schema, None)
+    judge = _StarJudge(
+        _ctes_of(tree),
+        star_known,
+        places=False,
+        dialect=dialect,
+        star_columns=star_columns,
+    )
+    _tested_apart(tree, dialect, lambda read: judge.columns_of(read, all_columns))
     _write_quantifiers(tree)
     _name_generators(tree)
     _open_parentheses(tree)
@@ -2713,9 +2734,6 @@ def _prepared(
     _align_by_name(tree)
     for coalesce in tree.find_all(exp.Coalesce):
         coalesce.meta[_WRITTEN_COALESCE] = True
-    star_known = _star_known(schema, visible)
-    star_columns = _star_columns(schema, visible)
-    all_columns = _star_columns(schema, None)
     _write_columns(tree, star_known, star_columns, all_columns, dialect)
     if dialect == "clickhouse":
         judge = _StarJudge(
