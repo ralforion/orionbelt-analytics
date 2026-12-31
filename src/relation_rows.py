@@ -37,10 +37,11 @@ from math import ceil, floor
 from typing import Any
 
 from sqlglot import exp
+from sqlglot.errors import ParseError
 
 from .constant_values import UNKNOWN, is_volatile, kind_of, row_limit, value_of
 from .group_grain import ONE_READ, ROW_GENERATORS
-from .null_logic import quantifier_of
+from .null_logic import opened, quantifier_of, stating
 from .relation_uses import settling
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
@@ -124,7 +125,8 @@ def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
     for test in tree.find_all(exp.EQ, exp.NullSafeEQ, exp.In, exp.Between):
         sides = [side for pair in _equated(test) for side in pair]
         for own, other in zip(sides, sides[1:] + sides[:1], strict=True):
-            if len(sides) == 2 and _rounds(own, other, keys_of):
+            failing = isinstance(test, exp.NullSafeEQ) and _may_fail(own, keys_of)
+            if len(sides) == 2 and (failing or _rounds(own, other, keys_of)):
                 other.meta[_ROUNDS] = True
 
 
@@ -159,6 +161,9 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
         of = _held(own.this, keys_of)
         if by in ("float", "double", "approx"):
             return _rounds(own.this, other, keys_of)
+        time = _time_of(other, keys_of)
+        if time is not None:
+            return not _keeps_time(_time_of(own.this, keys_of), time)
         if not (by == "decimal" or by.startswith(("int", "exact"))):
             return False
         if not (of == "decimal" or of.startswith(("int", "exact"))):
@@ -168,6 +173,11 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     if not isinstance(own, exp.Column):
         return False
     of = _held(own, keys_of)
+    times = _time_of(own, keys_of), _time_of(other, keys_of)
+    if times[1] is not None:
+        # Read as a time of the zone the clock may skip an hour of.
+        zoned = times[1].zoned and times[0] is not None and times[0].digits >= 0
+        return of == "text" or (zoned and not (times[0] and times[0].zoned))
     of = _KINDS.get(of, of) if of not in ("float", "double") else of
     if by in ("float", "approx"):
         return of not in ("float", "double", "approx")
@@ -307,27 +317,140 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
         return bool(node.args["to"].expressions) and not of.startswith("exact")
     if to == "bool":
         return of != "boolean"
-    if of in ("text", "date"):
+    if of == "text":
         # '2024-1-1' and '2024-01-01' are one day, 'A0' and 'a0' one UUID.
-        return of == "text"
+        return True
     into = node.args["to"]
-    if into.this not in _SHORT_TIMES:
-        return any(p.name.isdigit() and int(p.name) < 6 for p in into.expressions)
-    return True
+    if into.this not in exp.DataType.TEMPORAL_TYPES:
+        return False
+    return not _keeps_time(_time_of(node.this, keys_of), _time_as(into))
 
 
-#: Types that keep less of a time than a timestamp's microseconds.
-_SHORT_TIMES = frozenset(
-    {
-        exp.DataType.Type.DATE,
-        exp.DataType.Type.DATE32,
-        exp.DataType.Type.TIME,
-        exp.DataType.Type.TIMETZ,
-        exp.DataType.Type.TIMESTAMP_S,
-        exp.DataType.Type.TIMESTAMP_MS,
-        exp.DataType.Type.SMALLDATETIME,
-        exp.DataType.Type.YEAR,
-    }
+@dataclass(frozen=True)
+class _Time:
+    """What a type of dates or times holds."""
+
+    #: Digits of a second, -1 for a day.
+    digits: int
+    zoned: bool
+    #: The type, where it is of neither days nor timestamps.
+    other: str = ""
+
+
+#: Types of days and timestamps -> the digits of a second each has.
+_DIGITS = {
+    exp.DataType.Type.DATE: -1,
+    exp.DataType.Type.DATE32: -1,
+    exp.DataType.Type.SMALLDATETIME: -1,
+    exp.DataType.Type.TIMESTAMP_S: 0,
+    exp.DataType.Type.TIMESTAMP_MS: 3,
+    exp.DataType.Type.TIMESTAMP: 6,
+    exp.DataType.Type.TIMESTAMPNTZ: 6,
+    exp.DataType.Type.DATETIME: 6,
+    exp.DataType.Type.TIMESTAMPTZ: 6,
+    exp.DataType.Type.TIMESTAMPLTZ: 6,
+    exp.DataType.Type.TIMESTAMP_NS: 9,
+}
+
+_ZONED = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
+
+
+def _time_as(to: exp.Expr | None) -> _Time | None:
+    """What type *to* holds, None if it is of no date or time."""
+    if not isinstance(to, exp.DataType) or to.this not in exp.DataType.TEMPORAL_TYPES:
+        return None
+    if to.this not in _DIGITS:
+        return _Time(0, False, to.sql())
+    given = [param.name for param in to.expressions]
+    digits = int(given[0]) if given and given[0].isdigit() else _DIGITS[to.this]
+    return _Time(digits, to.this in _ZONED)
+
+
+def time_kind(sql_type: str, dialect: str = "") -> str:
+    """The name of a column's *sql_type* if it is of times, else ""."""
+    try:
+        to = exp.DataType.build(sql_type, dialect=dialect or None)
+    except ParseError:
+        return ""
+    time = _time_as(to)
+    if time is None:
+        return ""
+    return f"{_TIME}{time.digits} {'zoned' if time.zoned else ''} {time.other}"
+
+
+#: What the kind of a column of times starts with (:func:`time_kind`).
+_TIME = "time "
+
+
+def _time_of(node: exp.Expr, keys_of: KeysOf) -> _Time | None:
+    """What date or time *node* is, None if it is none or that is not known."""
+    if isinstance(node.unnest(), exp.Cast):
+        return _time_as(node.unnest().args["to"])
+    held = _held(node, keys_of)
+    if held == "date":
+        return _Time(-1, False)
+    if not held.startswith(_TIME):
+        return None
+    digits, zoned, other = held[len(_TIME) :].split(" ", 2)
+    return _Time(int(digits), bool(zoned), other)
+
+
+def _keeps_time(of: _Time | None, into: _Time | None) -> bool:
+    """Whether two times of *of* are two of *into* as well.
+
+    Out of or into a time zone, two are one where its clock is set back or
+    forward; two days never are.
+    """
+    if of is None or into is None:
+        return False
+    if of.other or into.other:
+        return of == into
+    return of.digits <= into.digits and (of.digits < 0 or of.zoned == into.zoned)
+
+
+def _may_fail(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
+    """Whether two values of *node* may be NULL for a cast that failed.
+
+    ``TRY_CAST(300 AS TINYINT) IS NOT DISTINCT FROM NULL``, and so for 301.
+    """
+    node = node.unnest()
+    if depth > _MAX_DEPTH:
+        return True
+    if isinstance(node, exp.Column):
+        return any(_may_fail(n, keys_of, depth + 1) for n in _outputs_read(node))
+    if isinstance(node, exp.TryCast) and not _always_fits(node, keys_of):
+        return True
+    if isinstance(node, (exp.Cast, exp.Coalesce, exp.Add, exp.Sub)):
+        return any(_may_fail(n, keys_of, depth + 1) for n in _values_of(node))
+    return False
+
+
+def _always_fits(node: exp.TryCast, keys_of: KeysOf) -> bool:
+    """Whether no value is too large for the type *node* casts it to."""
+    of, to = _held(node.this, keys_of), kind_of(node)
+    of = _KINDS.get(of, of)
+    if to == "text":
+        return not node.to.expressions
+    if to == "time":
+        return _keeps_time(_time_of(node.this, keys_of), _time_as(node.to))
+    if to in ("float", "double"):
+        return of.startswith("exact") or of == to
+    if to not in ("int", "decimal") or not of.startswith("exact"):
+        return False
+    small = _is_small(node.this, keys_of)
+    if to == "int":
+        return small and node.to.this in _LONG_TYPES
+    whole = re.match(r"exact\((\d+),", of)
+    given = [int(p.name) for p in node.to.expressions if p.name.isdigit()]
+    most = given[0] - (given[1] if len(given) > 1 else 0) if given else 0
+    return most >= (int(whole[1]) if whole is not None else 10 if small else 20)
+
+
+#: Integer types that hold every integer of 32 bits, signed or not.
+_LONG_TYPES = (
+    exp.DataType.Type.BIGINT,
+    exp.DataType.Type.INT128,
+    exp.DataType.Type.INT256,
 )
 
 
@@ -487,7 +610,10 @@ def _equated(condition: exp.Expr | None) -> list[tuple[exp.Expr, exp.Expr]]:
         most: list[tuple[exp.Expr, exp.Expr]] = []
         for test in _conjuncts(condition):
             if isinstance(test, (exp.GTE, exp.LTE)):
-                sides = (test.this, test.expression)
+                low, high = _one_compared(test.this), _one_compared(test.expression)
+                if low is None or high is None:
+                    continue
+                sides = (low, high)
                 at_least = isinstance(test, exp.GTE)
                 (least if at_least else most).append(sides)
                 (most if at_least else least).append(sides[::-1])
@@ -573,9 +699,13 @@ def columns_read(value: exp.Expr) -> list[exp.Column]:
     for column in value.find_all(exp.Column):
         name, inside, node = column.table.lower(), False, column.parent
         while node is not None and node is not value.parent and not inside:
-            inside = isinstance(node, exp.Select) and any(
-                r.alias_or_name.lower() == name for r in relations(node)
-            )
+            if isinstance(node, exp.Query) and not name:
+                # An output, as ORDER BY names it.
+                inside = column.name.lower() in map(str.lower, node.named_selects)
+            else:
+                inside = isinstance(node, exp.Select) and any(
+                    r.alias_or_name.lower() == name for r in relations(node)
+                )
             node = node.parent
         if not inside:
             found.append(column)
@@ -693,13 +823,14 @@ def _is_single(query: exp.Expr) -> bool:
 
 def returns_one_row(query: exp.Expr) -> bool:
     """Whether *query* returns one row, no more and no less, whatever it reads."""
-    query = query.unnest()
+    query = opened(query)
     if not isinstance(query, exp.Select) or not _is_single(query):
         return False
     allowed = {"expressions", "kind"}
     if aggregates(query):
         allowed |= {"from", "from_", "joins", "where"}
-    return {arg for arg, value in query.args.items() if value} <= allowed
+    # An order changes nothing, nor a LIMIT of one or more.
+    return stating(query) <= allowed
 
 
 def _numbered(test: exp.Expr, name: str) -> tuple[bool, bool]:

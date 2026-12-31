@@ -74,7 +74,7 @@ from .name_suggestions import (
 )
 from .null_logic import BESIDE, KEY, VALUE, may_hold, may_hold_apart, stated
 from .personal_data import enabled as personal_data_enabled
-from .relation_rows import KeysOf, TableKeys
+from .relation_rows import KeysOf, TableKeys, time_kind
 from .relationship_validation import (
     STATUS_CONFIRMED,
     STATUS_PARTIAL,
@@ -488,9 +488,12 @@ def _sized_kind(column: "ColumnSchema", dialect: str) -> str:
 
     As *dialect* reads the type: ``FLOAT`` has 24 bits in DuckDB, 53 in
     PostgreSQL. "approx" where the ontology does not state it. And
-    "exact(38,?)" for a decimal it states no digits of.
+    "exact(38,?)" for a decimal it states no digits of, and a time as
+    :func:`src.relation_rows.time_kind` names it.
     """
     kind = _value_kind(column)
+    if not kind and column.sql_type_declared and column.sql_data_type:
+        return time_kind(column.sql_data_type, dialect)
     if kind == "exact":
         stated = column.sql_type_declared and column.sql_data_type
         written = str(stated or column.xsd_type or "").rsplit("#", 1)[-1].lower()
@@ -4802,6 +4805,20 @@ class OBQCValidator:
         here = at
         while node is not None:
             hidden = self._hidden_relations(node, here, dialect)
+            if isinstance(at, exp.Column):
+                same = self._relations_named(node, key, hidden)
+                if len(same) > 1:
+                    # In the ON of a SEMI join of a name used before: the one
+                    # that has the column, as DuckDB reads it.
+                    return next(
+                        (
+                            table
+                            for table in same
+                            if isinstance(table, exp.Table)
+                            and self._has_column(table, at)
+                        ),
+                        None,
+                    )
             for table in node.find_all(exp.Table):
                 if not table.name or table.find_ancestor(exp.Select) is not node:
                     continue
@@ -4812,6 +4829,28 @@ class OBQCValidator:
             here = node
             node = self._enclosing_select(node)
         return None
+
+    def _relations_named(
+        self, select: exp.Select, name: str, hidden: list[exp.Expr]
+    ) -> list[exp.Expr]:
+        """The relations *select* reads as *name*, but for the *hidden* ones."""
+        from_ = select.args.get("from_") or select.args.get("from")
+        joins = select.args.get("joins") or []
+        relations = [from_.this] if from_ is not None else []
+        relations += [join.this for join in joins]
+        return [
+            relation
+            for relation in relations
+            if (relation.alias_or_name or "").lower() == name
+            and not any(relation is other for other in hidden)
+        ]
+
+    def _has_column(self, named: exp.Table, column: exp.Column) -> bool:
+        """Whether *named* is a table known to have *column*."""
+        if self._schema_cache is None:
+            return False
+        table = self._schema_cache.tables.get(named.name.lower())
+        return table is not None and column.name.lower() in table.columns
 
     def _build_alias_map(
         self, select: exp.Expr, hidden: list[exp.Expr] | None = None

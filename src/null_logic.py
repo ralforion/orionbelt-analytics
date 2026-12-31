@@ -413,7 +413,7 @@ def _has_values(node: exp.Expr, row: _Row) -> bool:
     given = node.expressions if isinstance(node, exp.Anonymous) else [node.this]
     if len(given) != 1:
         return False
-    values = _opened(given[0])
+    values = opened(given[0])
     if isinstance(values, exp.Tuple):  # LIKE ALL ('a%', 'b%')
         return len(values.expressions) > 1
     if isinstance(values, exp.Cast) and values.to.this == exp.DataType.Type.ARRAY:
@@ -449,7 +449,7 @@ def _leaves_row(limit: object) -> bool:
     )
 
 
-def _stating(query: exp.Expr) -> set[str]:
+def stating(query: exp.Expr) -> set[str]:
     """What *query* states, but for what leaves a row if there is one.
 
     ORDER BY and DISTINCT ON do, if they call no function: UNNEST([]) there
@@ -463,14 +463,14 @@ def _stating(query: exp.Expr) -> set[str]:
     }
 
 
-def _opened(node: exp.Expr) -> exp.Expr:
+def opened(node: exp.Expr) -> exp.Expr:
     """*node* out of parentheses, but for those with a clause that may empty it.
 
     ``((SELECT 8) LIMIT 0)`` returns no row: unnest() would lose the LIMIT.
     In a function, as sqlglot reads ``ALL``, the clause is around the query.
     """
     while (
-        (isinstance(node, (exp.Paren, exp.Subquery)) and _stating(node) == {"this"})
+        (isinstance(node, (exp.Paren, exp.Subquery)) and stating(node) == {"this"})
         or (isinstance(node, exp.Order) and _is_plain(node.expressions))
         or _leaves_row(node)
     ):
@@ -480,8 +480,8 @@ def _opened(node: exp.Expr) -> exp.Expr:
 
 def _has_rows(query: exp.Expr, row: _Row) -> bool:
     """Whether *query* is sure to return a row: constants, or an aggregate of all."""
-    query = _opened(query)
-    given = _stating(query)
+    query = opened(query)
+    given = stating(query)
     if isinstance(query, exp.Values):
         return given == {"expressions"}
     if isinstance(query, exp.Union):
