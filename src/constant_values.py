@@ -854,13 +854,23 @@ def literal(value: int) -> exp.Expr:
     return exp.Literal.number(value)
 
 
-def row_limit(query: exp.Expr) -> int | None:
+def limited_by(query: exp.Expr) -> list[exp.Expr]:
+    """What ClickHouse's ``LIMIT 1 BY a, b`` keeps a row of each of.
+
+    sqlglot holds them with the OFFSET, if there is one.
+    """
+    held = (query.args.get("limit"), query.args.get("offset"))
+    return [key for clause in held if clause is not None for key in clause.expressions]
+
+
+def row_limit(query: exp.Expr, each: bool = False) -> int | None:
     """How many rows the LIMIT or FETCH of *query* states, None if none is known.
 
-    Not ``LIMIT 1%`` nor ``WITH TIES``: how many that is depends on the rows.
+    Not ``LIMIT 1%`` nor ``WITH TIES``: how many that is depends on the rows;
+    nor, but for *each* value of its keys, ``LIMIT 1 BY``.
     """
     limit = query.args.get("limit")
-    if limit is None:
+    if limit is None or (not each and limited_by(query)):
         return None
     options = limit.args.get("limit_options")
     if options is not None and (
