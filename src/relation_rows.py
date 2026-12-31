@@ -249,12 +249,24 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
         # What is not known may be of a zone.
         return by == "" and not isinstance(other.unnest(), _GIVEN)
     of = _KINDS.get(of, of) if of not in ("float", "double") else of
+    if _places(own, keys_of) == 0 and _is_one_integer(other, by):
+        return False
     if by in ("float", "approx"):
         return of not in ("float", "double", "approx")
     if by == "double":
         exact = of in ("float", "double", "approx") or _is_small(own, keys_of)
         return not exact
     return False
+
+
+def _is_one_integer(node: exp.Expr, kind: str) -> bool:
+    """Whether *node* is a constant that equals one integer at most, rounded.
+
+    A DOUBLE holds each integer below 2**53, a FLOAT below 2**24.
+    """
+    value = value_of(node.unnest())
+    most = 2**53 if kind == "double" else 2**24
+    return isinstance(value, Decimal) and abs(value) < most
 
 
 def _is_collated(node: exp.Expr, depth: int = 0) -> bool:
@@ -2315,8 +2327,7 @@ def _shape(test: exp.Expr, telling: set[str] | None) -> exp.Expr:
         telling is not None
         and isinstance(test, exp.EQ)
         and isinstance(test.this, exp.Column)
-        and isinstance(test.expression, exp.Literal)
-        and (test.expression.is_string or "e" not in test.expression.name.lower())
+        and isinstance(_uncast(test.expression), exp.Literal)
         and test.this.name.lower() not in telling
         and not any(
             side.meta.get(mark)
@@ -2325,8 +2336,12 @@ def _shape(test: exp.Expr, telling: set[str] | None) -> exp.Expr:
         )
     ):
         test = test.copy()
-        test.expression.set("this", "0")
+        _uncast(test.expression).set("this", "0")
     return test
+
+
+def _uncast(node: exp.Expr) -> exp.Expr:
+    return node.this if isinstance(node, exp.Cast) else node
 
 
 def telling_names(tree: exp.Expr) -> set[str] | None:
