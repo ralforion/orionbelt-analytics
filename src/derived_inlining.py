@@ -101,6 +101,7 @@ from .group_grain import (
     only_tests,
     unplace,
 )
+from .null_logic import may_hold, quantifier_of
 from .relation_rows import (
     KeysOf,
     Missing,
@@ -113,6 +114,7 @@ from .relation_rows import (
     mark_lossy,
     matches_one,
     measured,
+    returns_one_row,
     tests,
 )
 from .relation_uses import (
@@ -266,6 +268,7 @@ def inlined(
             continue
         try:
             _expand_ctes(tree)
+            _left_joins_required(tree, dialect, required)
             _plain_scalars(tree)
             _names_apart(tree, dialect)
             these: list[exp.Expr] = []
@@ -362,6 +365,129 @@ _NOT_SCALAR = (
 )
 
 
+def _write_quantifiers(tree: exp.Expr) -> None:
+    """Write ``= SOME ((SELECT ...))`` as ``= ANY (SELECT ...)``, ALL too.
+
+    In two parentheses sqlglot reads either as a function it does not know,
+    of one value. And of a query that returns one row each is its value.
+    """
+    for call in list(tree.find_all(exp.Anonymous, exp.All, exp.Any)):
+        quantifier = quantifier_of(call)
+        given = call.expressions if isinstance(call, exp.Anonymous) else [call.this]
+        if quantifier is None or len(given) != 1:
+            continue
+        query = given[0].unnest()
+        if not isinstance(query, exp.Query) or (
+            isinstance(given[0], exp.Subquery) and not given[0].is_wrapper
+        ):
+            continue
+        if returns_one_row(query):
+            call.replace(exp.Subquery(this=query))
+        elif isinstance(call, exp.Anonymous):
+            call.replace(
+                exp.All(this=query)
+                if quantifier == "ALL"
+                else exp.Any(this=exp.Subquery(this=query))
+            )
+
+
+def _tested_apart(tree: exp.Expr, dialect: str) -> None:
+    """Name what a SEMI or ANTI join tests as no other relation of its SELECT.
+
+    ``SEMI JOIN customers x ON ... JOIN lines x ON ...``: the first x is seen
+    in its own ON only (:func:`only_tests`), but sqlglot qualifies no query
+    with a name used twice. Where an x before it is seen there as well, which
+    of the two a column is of is not known here: the test is left out, as it
+    only drops rows.
+    """
+    taken = {identifier.name.lower() for identifier in tree.find_all(exp.Identifier)}
+    for select in tree.find_all(exp.Select):
+        for join in list(select.args.get("joins") or []):
+            name = join.this.alias_or_name.lower()
+            if not name or not only_tests(join, dialect):
+                continue
+            others = [
+                relation
+                for relation in _relation_holders_read(select)
+                if relation is not join.this and relation.alias_or_name.lower() == name
+            ]
+            if not others:
+                continue
+            on = join.args.get("on")
+            read = [
+                column
+                for column in (on.find_all(exp.Column) if on is not None else ())
+                if column.table.lower() == name
+                and _reads_relation(column, select, name, dialect)
+            ]
+            seen = _joined_before(select, join)
+            if any(relation is other for relation in seen for other in others) and read:
+                join.pop()
+                continue
+            number = 1
+            while f"{name}_{number}" in taken:
+                number += 1
+            fresh = f"{name}_{number}"
+            taken.add(fresh)
+            for column in read:
+                column.set("table", exp.to_identifier(fresh))
+            _call(join.this, fresh)
+
+
+def _left_joins_required(
+    tree: exp.Expr, dialect: str, never_null: Required | None = None
+) -> None:
+    """Write a LEFT join whose unmatched rows the query drops as an inner one.
+
+    ``LEFT JOIN products p ... WHERE p.label = 'a'``: a condition that holds
+    for no row of NULLs (:func:`src.null_logic.may_hold`), in WHERE or in the
+    ON of an inner join, keeps none that p did not match -- and p's own ON is
+    then such a condition for what it reads. Not in ClickHouse, which fills
+    in defaults, and not beside a RIGHT or FULL join.
+    """
+    if dialect == "clickhouse":
+        return
+    for select in tree.find_all(exp.Select):
+        joins = select.args.get("joins") or []
+        if any((join.side or "").upper() in ("RIGHT", "FULL") for join in joins):
+            continue
+        where = select.args.get("where")
+        required = list(conjuncts(where.this if where is not None else None))
+        for join in joins:
+            if _plain(join):
+                required += conjuncts(join.args.get("on"))
+        required = [test for test in required if test.find(exp.Query) is None]
+        # What a later join requires first: it may require an earlier one.
+        for join in reversed(joins):
+            name = join.this.alias_or_name.lower()
+            if (
+                not name
+                or (join.side or "").upper() != "LEFT"
+                or (join.kind or "").upper() not in ("", "OUTER")
+                or join.args.get("method")
+                # Of the unmatched rows alone, whatever else is asked of them.
+                or keeps_unmatched(select, join, None, dialect, never_null)
+            ):
+                continue
+            if any(_never_of_nulls(test, name, dialect) for test in required):
+                join.set("side", None)
+                join.set("kind", None)
+                required += [
+                    test
+                    for test in conjuncts(join.args.get("on"))
+                    if test.find(exp.Query) is None
+                ]
+
+
+def _never_of_nulls(test: exp.Expr, name: str, dialect: str) -> bool:
+    """Whether *test* holds for no row in which all of relation *name* is NULL."""
+
+    def is_null(column: exp.Column) -> bool | None:
+        return True if column.table.lower() == name else None
+
+    return not may_hold(test, is_null, dialect)
+
+
 def _plain_scalars(tree: exp.Expr) -> None:
     """Write ``(SELECT o.order_id)`` in *tree* as o.order_id."""
     for query in list(tree.find_all(exp.Subquery)):
@@ -370,6 +496,7 @@ def _plain_scalars(tree: exp.Expr) -> None:
             isinstance(select, exp.Select)
             and query.is_wrapper
             and not isinstance(query.parent, _NOT_SCALAR)
+            and quantifier_of(query.parent) is None
             and {arg for arg, v in select.args.items() if v} <= {"expressions", "kind"}
             and len(select.selects) == 1
             and select.selects[0].find(
@@ -2574,6 +2701,8 @@ def _prepared(
     keys by position with them (:func:`_unplace_positions`).
     """
     tree = parsed.copy()
+    _tested_apart(tree, dialect)
+    _write_quantifiers(tree)
     _name_generators(tree)
     _open_parentheses(tree)
     _write_named_windows(tree)

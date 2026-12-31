@@ -201,9 +201,9 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
             return _equal(_truth(read(node.this)), read(node.expression), True)
         return _ANY
     if isinstance(node, exp.Binary) and (
-        quantifier := _quantifier(node.this) or _quantifier(node.expression)
+        quantifier := quantifier_of(node.this) or quantifier_of(node.expression)
     ):
-        others = [end for end in (node.this, node.expression) if not _quantifier(end)]
+        others = [end for end in (node.this, node.expression) if not quantifier_of(end)]
         if (
             isinstance(node, (exp.NullSafeEQ, exp.NullSafeNEQ))
             or row.dialect == "clickhouse"  # Reads = ANY as IN, see there.
@@ -292,7 +292,7 @@ def _values(node: exp.Expr | None, row: _Row) -> _Values:
     return _ANY
 
 
-def _quantifier(node: exp.Expr | None) -> str | None:
+def quantifier_of(node: exp.Expr | None) -> str | None:
     """``ALL`` or ``ANY``, where *node* is ``ALL (...)``, ``ANY (...)`` or ``SOME``.
 
     sqlglot reads ``ALL`` and ``SOME`` of anything but a bare SELECT as a
@@ -309,7 +309,7 @@ def _quantifier(node: exp.Expr | None) -> str | None:
 
 def _has_values(node: exp.Expr, row: _Row) -> bool:
     """Whether *node*, an ``ALL (...)`` or ``ANY (...)``, is sure to have a value."""
-    if not _quantifier(node):
+    if not quantifier_of(node):
         return False
     given = node.expressions if isinstance(node, exp.Anonymous) else [node.this]
     if len(given) != 1:
