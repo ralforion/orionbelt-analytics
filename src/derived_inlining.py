@@ -114,13 +114,12 @@ from .relation_rows import (
     group_keys,
     is_picked,
     leave_out,
-    left_open,
     loosen,
     mark_lossy,
     matches_one,
     measured,
     readings,
-    repeated_by,
+    repeats_of,
     returns_one_row,
     search_cases,
     telling_names,
@@ -685,18 +684,14 @@ def _loosen_read(
         name = relation.alias_or_name.lower()
         left, fixed = Missing(), None
         own, unknown = Missing(), False
-        for reading in counting:
-            if not reading.each and reading.nodes:
-                continue  # It counts no row twice, however often it is there.
-            by, known = left_open(
-                select, relation, given.get(name, set()), reading, keys_of
-            )
+        for reading, by, known, again in repeats_of(
+            select, relation, given.get(name, set()), counting, keys_of
+        ):
             fixed = known if fixed is None else fixed & known
             if by is None:
                 unknown = reading.open = True
             if by is None or relation.meta.get(REPEATS_NONE):
                 by = Missing()
-            again = repeated_by(select, relation, reading, keys_of)
             left.add(by)
             own.add(again)
             certain = by.certain or again.certain or repeated
