@@ -761,6 +761,44 @@ def span(argument: exp.Expr) -> tuple[int, int] | None:
     return int(first), int(last) - bool(argument.args.get("is_end_exclusive"))
 
 
+def makes_a_value(argument: exp.Expr) -> bool:
+    """Whether a list or range is written to hold a value: ``[a, b]``."""
+    while isinstance(argument, (exp.Paren, exp.Cast)):
+        if isinstance(argument, exp.TryCast):
+            held = elements(argument)
+            return bool(held) and not any(e.find(exp.Array) for e in held or [])
+        argument = argument.this
+    if isinstance(argument, exp.Array):
+        # Not ARRAY(SELECT ...), nor [[]], of which PostgreSQL makes no row.
+        several = (exp.Comprehension, exp.Star, exp.Columns, exp.Array)
+        return any(
+            isinstance(element, exp.Values)
+            or (
+                isinstance(element, exp.Condition)
+                and not isinstance(element.unnest(), exp.Query)
+                and element.find(*several) is None
+            )
+            for element in argument.expressions
+        )
+    if not isinstance(argument, exp.GenerateSeries):
+        return False
+    given = argument.args
+    step = value_of(given["step"]) if given.get("step") else Decimal(1)
+    start, end = (
+        value_of(given[at]) if given.get(at) else UNKNOWN for at in ("start", "end")
+    )
+    if (
+        not isinstance(start, Decimal)
+        or not isinstance(end, Decimal)
+        or not isinstance(step, Decimal)
+        or not step
+    ):
+        return False
+    if start == end:
+        return not given.get("is_end_exclusive")
+    return start < end if step > 0 else start > end  # range(1, 0, -1) holds 1.
+
+
 def is_told_apart(series: exp.Expr) -> bool:
     """Whether a FLOAT holds each value of a range, or they are no numbers."""
     held = span(series)
@@ -786,7 +824,9 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
         return []
     if isinstance(argument, exp.Array):
         if any(
-            isinstance(e, exp.Comprehension)
+            # ARRAY(VALUES (1), (2)) and ARRAY((SELECT 1) LIMIT 0) are read so.
+            not isinstance(e, exp.Condition)
+            or isinstance(e, exp.Comprehension)
             or e.is_star
             or e.find(exp.Query, exp.Columns)
             for e in argument.expressions
@@ -797,6 +837,8 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
         held, to = elements(argument.this), argument.to
         if not held:
             return held
+        if isinstance(argument, exp.TryCast) and not _is_of_size(to, len(held)):
+            return None
         if not to.is_type(exp.DataType.Type.ARRAY) or len(to.expressions) != 1:
             return None
         kind = type(argument)
@@ -805,6 +847,15 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
     if held_in is not None and held_in[1] - held_in[0] < _LONGEST_RANGE:
         return [literal(n) for n in range(held_in[0], held_in[1] + 1)]
     return None
+
+
+def _is_of_size(to: exp.DataType, size: int) -> bool:
+    """Whether a list of *size* can be of type *to*: INT[], or INT[2] of two.
+
+    TRY_CAST makes NULL of any other.
+    """
+    fixed = to.args.get("values")
+    return not fixed or [value_of(value) for value in fixed] == [size]
 
 
 def literal(value: int) -> exp.Expr:
