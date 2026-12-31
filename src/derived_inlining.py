@@ -107,6 +107,7 @@ from .relation_rows import (
     KeysOf,
     Missing,
     Reading,
+    adding_up,
     columns_read,
     doubled,
     group_keys,
@@ -636,10 +637,11 @@ def _loosen_relations(
                 for relation in before if right else [join.this]:
                     relation.meta[REPEATS_NONE] = True
                     relation.meta[UNMATCHED] = True
-        counting = readings(select, keys_of)
-        if counting:
-            _loosen_read(select, {}, counting, keys_of, found, sure)
-            leave_out(counting)
+        with adding_up(select):
+            counting = readings(select, keys_of)
+            if counting:
+                _loosen_read(select, {}, counting, keys_of, found, sure)
+        leave_out(counting)
     return found
 
 
