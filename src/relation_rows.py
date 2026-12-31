@@ -92,6 +92,9 @@ class Missing:
     #: The table whose own rows it repeats (:func:`doubled`).
     doubled: str = ""
 
+    #: Those that only may be, for one aggregate beside others that are sure.
+    unsure: set[str] = field(default_factory=set)
+
     def __bool__(self) -> bool:
         return bool(self.columns) or self.certain
 
@@ -129,6 +132,31 @@ def _bare(node: exp.Expr) -> exp.Expr:
 
 #: On a cast, a COALESCE or a sum, that two values of what it is given may be one.
 _LOSSY = "oba_lossy"
+
+
+def search_cases(tree: exp.Expr) -> None:
+    """Write ``CASE x WHEN 1 ...`` in *tree* as ``CASE WHEN x = 1 ...``.
+
+    Its tests are then found, and marked (:func:`mark_lossy`), as any other.
+    """
+    for case in list(tree.find_all(exp.Case)):
+        operand = case.this
+        if (
+            operand is None
+            or case.find_ancestor(exp.AggFunc) is None
+            or operand.find(exp.Query) is not None
+            or is_volatile(operand)
+        ):
+            continue
+        for branch in case.args.get("ifs") or []:
+            equal = exp.EQ(this=_side(operand), expression=_side(branch.this))
+            branch.set("this", equal)
+        case.set("this", None)
+
+
+def _side(node: exp.Expr) -> exp.Expr:
+    copied = node.copy()
+    return exp.paren(copied, copy=False) if isinstance(node, exp.Binary) else copied
 
 
 def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
@@ -2218,25 +2246,25 @@ class Reading:
 _MOST_FILTERS = 30
 
 
-def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
+def readings(
+    select: exp.Select, keys_of: KeysOf, telling: set[str] | None
+) -> list[Reading]:
     """How the aggregates and the windows of *select* count repeats.
+
+    *telling* are the :func:`telling_names` of the whole statement.
 
     Each by itself: a total per product beside another of all rows is as
     right as it is alone. One that counts none has nothing *counted*.
     """
     keys = group_keys(select)
     found: dict[Any, Reading] = {}
-    telling = _computed_or_tested(select.root())
-
-    def plain(name: str) -> bool:
-        return telling is not None and name not in telling
 
     def add(node: exp.Expr, reading: Reading) -> None:
         # A hundred alike, as those of a pivot, are judged once.
         same = (
             tuple(sorted(tuple(sorted(refs)) for refs in reading.each)),
             tuple(reading.keys),
-            tuple(_shape(test, plain) for test in reading.where),
+            tuple(_shape(test, telling) for test in reading.where),
         )
         if same not in found and len(found) >= _MOST_FILTERS and reading.where:
             # As if of all rows, which no more than blocks what may be right.
@@ -2284,24 +2312,32 @@ def _counts_distinct(node: exp.Expr) -> bool:
     return isinstance(node, exp.Count) and is_distinct(node)
 
 
-def _shape(test: exp.Expr, plain: Callable[[str], bool]) -> exp.Expr:
-    """*test* with the constant a *plain* column equals as any one.
+def _shape(test: exp.Expr, telling: set[str] | None) -> exp.Expr:
+    """*test* with the constant a column equals as any one, where that is alike.
 
     ``p.id = 1`` leaves as many rows as ``p.id = 2``, but ``p.n = 1`` of
-    ``COUNT(*) AS n`` tells how many there are.
+    ``COUNT(*) AS n`` tells how many there are (:func:`telling_names`), and two
+    ids may be one as the FLOAT of ``p.id = 1e18``.
     """
     if (
-        isinstance(test, exp.EQ)
+        telling is not None
+        and isinstance(test, exp.EQ)
         and isinstance(test.this, exp.Column)
         and isinstance(test.expression, exp.Literal)
-        and plain(test.this.name.lower())
+        and (test.expression.is_string or test.expression.is_int)
+        and test.this.name.lower() not in telling
+        and not any(
+            side.meta.get(mark)
+            for side in (test.this, test.expression)
+            for mark in (_LOSSY, _ROUNDS)
+        )
     ):
         test = test.copy()
         test.expression.set("this", "0")
     return test
 
 
-def _computed_or_tested(tree: exp.Expr) -> set[str] | None:
+def telling_names(tree: exp.Expr) -> set[str] | None:
     """The names in *tree* of which one value may tell more than another.
 
     Of what an output computes, and what is tested outside the aggregates: in
@@ -2314,12 +2350,16 @@ def _computed_or_tested(tree: exp.Expr) -> set[str] | None:
         for alias in tree.find_all(exp.TableAlias)
         for name in alias.args.get("columns") or []
     }
+    renamed: dict[str, set[str]] = {}
     for select in tree.find_all(exp.Select):
         for output in select.selects:
             value = output.unalias()
             name = output.alias_or_name.lower()
-            if not isinstance(value, exp.Column) or value.name.lower() != name:
+            if not isinstance(value, exp.Column):
                 found.add(name)
+            elif (of := value.name.lower()) != name:
+                renamed.setdefault(name, set()).add(of)
+                renamed.setdefault(of, set()).add(name)
         clauses = [select.args.get(arg) for arg in ("where", "having", "qualify")]
         for join in select.args.get("joins") or []:
             clauses.append(join.args.get("on"))
@@ -2328,6 +2368,12 @@ def _computed_or_tested(tree: exp.Expr) -> set[str] | None:
         for clause in clauses:
             if isinstance(clause, exp.Expr):
                 found |= {c.name.lower() for c in clause.find_all(exp.Column)}
+    left = list(found)
+    while left:
+        # One by another name tells as much.
+        others = renamed.get(left.pop(), set()) - found
+        found |= others
+        left += others
     return found
 
 
@@ -2359,13 +2405,15 @@ def _to_count(value: exp.Expr | None, summed: bool) -> list[exp.Expr]:
         constant = None if part is None else value_of(part)
         return constant is None or (summed and constant is not UNKNOWN and not constant)
 
-    if isinstance(value, (exp.Paren, exp.Neg)):
-        return _to_count(value.this, summed)
-    if isinstance(value, exp.Cast):
+    if isinstance(value, exp.Cast) and summed:
         held = value.this.unnest()
-        return (
-            [held] if summed and isinstance(held, _TESTS) else _to_count(held, summed)
-        )
+        if isinstance(held, _TESTS):
+            return [held]
+    if isinstance(value, (*_KEEP_ADDED, exp.Div, exp.IntDiv)):
+        # Of NULL these are NULL, and of zero they are zero.
+        return _to_count(value.this, summed)
+    if isinstance(value, exp.Distinct) and len(value.expressions) == 1:
+        return _to_count(value.expressions[0], summed)
     if isinstance(value, exp.Mul):
         return [
             test
@@ -2376,17 +2424,14 @@ def _to_count(value: exp.Expr | None, summed: bool) -> list[exp.Expr]:
         return _to_count(value.this, summed)
     if isinstance(value, exp.If):
         ifs, otherwise = [value], value.args.get("false")
-    elif isinstance(value, exp.Case):
+    elif isinstance(value, exp.Case) and value.this is None:
         ifs, otherwise = value.args["ifs"], value.args.get("default")
     else:
         return []
     returning = [branch for branch in ifs if not is_nothing(branch.args.get("true"))]
     if len(returning) != 1 or not is_nothing(otherwise):
         return []
-    test = returning[0].this
-    if isinstance(value, exp.Case) and value.this is not None:
-        test = exp.EQ(this=value.this.copy(), expression=test.copy())
-    return [test, *_to_count(returning[0].args.get("true"), summed)]
+    return [returning[0].this, *_to_count(returning[0].args.get("true"), summed)]
 
 
 @contextmanager

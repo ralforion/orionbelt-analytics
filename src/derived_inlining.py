@@ -122,6 +122,8 @@ from .relation_rows import (
     readings,
     repeated_by,
     returns_one_row,
+    search_cases,
+    telling_names,
     tests,
 )
 from .relation_uses import (
@@ -603,7 +605,8 @@ def _loosened_by(
             found = True
             certain |= any(one.certain for one in left)
             twice |= {one.doubled for one in left if one.doubled}
-            open_ |= {c for one in left if not one.certain for c in one.columns}
+            for one in left:
+                open_ |= one.unsure if one.certain else one.columns
             for each in islice(
                 _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
@@ -637,7 +640,9 @@ def _loosen_relations(
     Only what does so for certain, if *sure*.
     """
     found: list[Missing] = []
+    search_cases(tree)
     mark_lossy(tree, keys_of)
+    telling = telling_names(tree)
     for select in list(tree.find_all(exp.Select)):
         for join in select.args.get("joins") or []:
             # Joined to a row once at most, or only where there is none.
@@ -650,7 +655,7 @@ def _loosen_relations(
                     relation.meta[REPEATS_NONE] = True
                     relation.meta[UNMATCHED] = True
         with adding_up(select):
-            counting = readings(select, keys_of)
+            counting = readings(select, keys_of, telling)
             if counting:
                 _loosen_read(select, {}, counting, keys_of, found, sure)
         leave_out(counting)
@@ -696,6 +701,8 @@ def _loosen_read(
             own.add(again)
             certain = by.certain or again.certain or repeated
             reading.open |= certain or (not sure and bool(by or again))
+            if not certain:
+                left.unsure |= by.columns | again.columns
         fixed = fixed or set()
         if unknown and not left and not own and not relation.meta.get(REPEATS_NONE):
             continue
