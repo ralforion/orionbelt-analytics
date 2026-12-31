@@ -1442,7 +1442,14 @@ def test_one_relation_measured_by_each_row_it_is_joined_to(
         ("SUM(MAX(o.total)) OVER ()", "GROUP BY o.order_id", "passes"),
         ("SUM(MAX(o.total)) OVER ()", "GROUP BY o.order_id, i.product_id", "blocks"),
         ("SUM(SUM(o.total)) OVER ()", "GROUP BY o.order_id", "blocks"),
-        ("SUM(SUM(o.total)) OVER ()", "GROUP BY i.product_id", "passes"),
+        ("SUM(SUM(o.total)) OVER ()", "GROUP BY o.order_id, i.product_id", "blocks"),
+        # The sum of the groups' sums is one of every row joined.
+        ("SUM(SUM(o.total)) OVER ()", "GROUP BY i.product_id", "blocks"),
+        (
+            "SUM(SUM(o.total)) OVER (PARTITION BY i.product_id)",
+            "GROUP BY i.product_id, o.status",
+            "passes",
+        ),
         ("RANK() OVER (ORDER BY SUM(o.total))", "GROUP BY o.status", "blocks"),
         ("RANK() OVER (ORDER BY MAX(o.total))", "GROUP BY o.status", "passes"),
     ],
@@ -1586,3 +1593,125 @@ def test_a_union_too_long_to_compare_warns(
     assert _verdict(validator, sql) == "passes"
     monkeypatch.setattr(rows, "_MOST_LEGS", 3)
     assert _verdict(validator, sql) == "warns"
+
+
+_DISTINCT_ORDERS = (
+    "WITH orders AS (SELECT DISTINCT order_id, total FROM main.orders) SELECT "
+)
+_WITH_LINES = "FROM orders o JOIN main.lines l ON l.order_id = o.order_id"
+
+
+@pytest.mark.parametrize(
+    ("measure", "verdict", "total"),
+    [
+        ("SUM(CASE WHEN l.qty > 0 THEN o.total ELSE 0 END)", "blocks", 50),
+        ("SUM(CASE l.qty WHEN 1 THEN o.total ELSE 0 END)", "blocks", 40),
+        ("SUM(IF(l.qty > 0, o.total, 0))", "blocks", 50),
+        ("SUM(o.total) FILTER (WHERE l.qty > 0)", "blocks", 50),
+        ("SUM(o.total * (l.qty > 0)::INT)", "blocks", 50),
+        ("SUM(NULLIF(o.total, l.qty))", "blocks", 50),
+        ("COUNT(CASE WHEN l.qty > 0 THEN o.order_id END)", "blocks", 4),
+        ("SUM(CASE WHEN o.total > 0 THEN 1 ELSE 0 END)", "warns", 4),
+        # These count lines.
+        ("SUM(CASE WHEN o.total > 5 THEN l.qty ELSE 0 END)", "passes", 5),
+        ("SUM(CASE WHEN o.total > 0 AND l.qty > 0 THEN 1 ELSE 0 END)", "passes", 4),
+    ],
+)
+def test_a_condition_is_no_measure(
+    shop: tuple[Any, OBQCValidator], measure: str, verdict: str, total: int
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_ORDERS}{measure} {_WITH_LINES}"
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("outputs", "join", "verdict"),
+    [
+        ("SUM(o.total)", "lines l ASOF JOIN orders o", "blocks"),
+        ("SUM(o.total)", "lines l ASOF LEFT JOIN orders o", "blocks"),
+        ("SUM(l.qty)", "lines l ASOF JOIN orders o", "passes"),
+        ("SUM(o.total)", "orders o ASOF JOIN lines l", "passes"),
+    ],
+)
+def test_an_asof_join_pairs_several_rows_with_one(
+    shop: tuple[Any, OBQCValidator], outputs: str, join: str, verdict: str
+) -> None:
+    connection, validator = shop
+    nearest = "l.line_id >= o.order_id"
+    if join.startswith("orders"):
+        nearest = "o.order_id >= l.line_id"
+    source = f"FROM {join} ON l.order_id = o.order_id AND {nearest}"
+    key = "l.line_id" if "l.qty" in outputs else "o.order_id"
+    counts = f"1, 1, COUNT({key}), COUNT(DISTINCT {key})"
+    repeats = _repeats(connection, f"{_DISTINCT_ORDERS}{counts} {source}")
+    assert repeats == (verdict == "blocks")
+    assert _verdict(validator, f"{_DISTINCT_ORDERS}{outputs} {source}") == verdict
+
+
+@pytest.mark.parametrize(
+    ("key", "verdict"),
+    [
+        ("i.event_id", "passes"),
+        ("TRY_CAST(i.event_id AS INT)", "warns"),
+        ("i.event_id::FLOAT", "warns"),
+        ("i.order_id", "blocks"),
+    ],
+)
+def test_a_key_that_merges_rows_repeats_a_relation_measured(
+    shop: tuple[Any, OBQCValidator], key: str, verdict: str
+) -> None:
+    connection, validator = shop
+    source = "FROM orders o JOIN main.events i ON i.order_id = o.order_id GROUP BY 1"
+    counts = f"{key}, 1, COUNT(o.order_id), COUNT(DISTINCT o.order_id)"
+    repeats = _repeats(connection, f"{_DISTINCT_ORDERS}{counts} {source}")
+    assert repeats == (verdict != "passes")
+    sql = f"{_DISTINCT_ORDERS}{key}, SUM(o.total) {source}"
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("join", "verdict"),
+    [
+        ("(VALUES (1), (2)) t(x) ON q.order_id = t.x", "passes"),
+        ("UNNEST([1, 2]) t(x) ON q.order_id = t.x", "passes"),
+        ("range(5) t(x) ON q.order_id = t.x", "passes"),
+        ("(SELECT x FROM (VALUES (1), (2)) v(x)) t ON q.order_id = t.x", "passes"),
+        ("main.lines l ON l.order_id = q.order_id", "blocks"),
+    ],
+)
+def test_what_is_not_known_to_repeat_blocks_no_aggregated_measure(
+    shop: tuple[Any, OBQCValidator], join: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = (
+        "WITH q AS (SELECT o.order_id, MAX(o.total) AS total FROM main.orders o "
+        "JOIN main.lines l ON l.order_id = o.order_id GROUP BY o.order_id) "
+        f"SELECT SUM(q.total) FROM q JOIN {join}"
+    )
+    right = connection.execute(sql).fetchone()[0] == 30
+    assert right == (verdict == "passes")
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize("kind", ["ASOF JOIN", "ASOF LEFT JOIN"])
+@pytest.mark.parametrize(
+    "measure",
+    [
+        "SELECT o.order_id, MAX(o.total) AS total FROM main.orders o JOIN main.lines l "
+        "ON l.order_id = o.order_id GROUP BY o.order_id",
+        "SELECT o.order_id, o.total FROM main.orders o JOIN main.customers c "
+        "ON c.customer_id = o.customer_id",
+    ],
+)
+def test_a_relation_of_two_tables_repeated_by_an_asof_join(
+    shop: tuple[Any, OBQCValidator], measure: str, kind: str
+) -> None:
+    connection, validator = shop
+    sql = (
+        f"WITH m AS ({measure}) SELECT SUM(m.total) FROM main.lines l {kind} m "
+        "ON l.order_id = m.order_id AND l.line_id >= m.order_id"
+    )
+    assert connection.execute(sql).fetchone()[0] == 50
+    assert _verdict(validator, sql) == "blocks"

@@ -31,6 +31,7 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from math import ceil, floor
@@ -791,6 +792,62 @@ def _ref(node: exp.Expr) -> Ref | None:
 
 def _refs(node: exp.Expr) -> set[Ref]:
     return {ref for column in node.find_all(exp.Column) if (ref := _ref(column))}
+
+
+def value_columns(node: exp.Expr | None) -> list[exp.Column]:
+    """The columns *node*'s value is made of, not those a condition in it reads.
+
+    In ``CASE WHEN a.flag THEN b.amount ELSE 0 END`` the value is
+    ``b.amount``, and ``a.flag`` only decides whether it is taken; the operand
+    of a CASE is half of a comparison.
+    """
+    if node is None:
+        return []
+    if isinstance(node, exp.Column):
+        return [node]
+    if isinstance(node, exp.Case):
+        values = [branch.args.get("true") for branch in node.args.get("ifs") or []]
+        values.append(node.args.get("default"))
+    elif isinstance(node, exp.If):
+        values = [node.args.get("true"), node.args.get("false")]
+    else:
+        values = [
+            item
+            for value in node.args.values()
+            for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, exp.Expr)
+        ]
+    return [column for value in values for column in value_columns(value)]
+
+
+def _counted_by(node: exp.Expr) -> set[Ref]:
+    """The columns whose repeats aggregate *node* counts.
+
+    Of its value, or where that is a constant, of the conditions: ``SUM(CASE
+    WHEN o.total > 5 THEN 1 END)`` counts orders.
+    """
+    values = {
+        ref
+        for column in value_columns(node)
+        if (ref := _ref(column)) and not _is_tested(column, node)
+    }
+    return values or _refs(node)
+
+
+def _is_tested(column: exp.Column, node: exp.Expr) -> bool:
+    """Whether *column* is only compared in *node*: ``o.total * (l.qty > 0)``.
+
+    Or the second of a NULLIF.
+    """
+    held: exp.Expr = column
+    while held is not node and held.parent is not None:
+        parent = held.parent
+        if isinstance(parent, (exp.Predicate, exp.Connector, exp.Not)):
+            return True
+        if isinstance(parent, exp.Nullif) and parent.this is not held:
+            return True
+        held = parent
+    return False
 
 
 def tests(
@@ -1977,12 +2034,12 @@ def measured(select: exp.Select, outputs: set[str] | None = None) -> set[Ref]:
     """
     if outputs is not None:
         read = [p for p in select.selects if p.alias_or_name.lower() in outputs]
-        return {ref for output in read for ref in _refs(output)}
+        return {ref for output in read for ref in _counted_by(output)}
     return {
         ref
         for node in _merging(select)
         if not isinstance(node, _ONCE) and not isinstance(node.this, exp.Distinct)
-        for ref in _refs(node)
+        for ref in _counted_by(node)
     }
 
 
@@ -2009,7 +2066,9 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
     counting = [node for node in merging if not isinstance(node, _ONCE)]
     if counting:
         each = [
-            _refs(node) for node in counting if not isinstance(node.this, exp.Distinct)
+            _counted_by(node)
+            for node in counting
+            if not isinstance(node.this, exp.Distinct)
         ]
         found.append(Reading(measured(select), keys, each))
     for node in select.find_all(exp.Sum, exp.Count, exp.Avg):
@@ -2023,14 +2082,26 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
         window = _stated(window, select)
         if _reads(window) == "itself":
             continue
-        counted = _refs(node)
+        partition = list(window.args.get("partition_by") or [])
+        each = [_counted_by(node)]
         if merging or select.args.get("group") is not None:
             # It runs over the groups, one of each value of the keys.
-            counted = _repeated_by_groups(select, node, keys, keys_of)
-        if counted:
-            partition = list(window.args.get("partition_by") or [])
-            found.append(Reading(counted, partition, [counted]))
+            each = [_repeated_by_groups(select, node, keys, keys_of)]
+            # A sum of the groups' sums is one of all their rows.
+            each += map(_counted_by, _added_up(node))
+        found += [Reading(counted, partition, [counted]) for counted in each if counted]
     return found
+
+
+def _added_up(node: exp.Expr) -> list[exp.Expr]:
+    """The sums and counts *node* adds up: that of ``SUM(SUM(x)) OVER ()``."""
+    if not isinstance(node, exp.Sum):
+        return []
+    return [
+        inner
+        for inner in node.find_all(exp.Sum, exp.Count)
+        if inner is not node and not isinstance(inner.this, exp.Distinct)
+    ]
 
 
 def _repeated_by_groups(
@@ -2039,14 +2110,14 @@ def _repeated_by_groups(
     """The columns of *node* that several groups of *select* have one row's of.
 
     ``SUM(o.total) OVER () ... GROUP BY o.order_id, o.total, i.product_id``:
-    each group is of one order, and an order has one per product. Not of
-    ``SUM(SUM(o.total)) OVER ()``: no two groups add up the same row.
+    each group is of one order, and an order has one per product. What it
+    adds up the sums of (:func:`_added_up`) is counted by the rows instead.
     """
+    added = {id(c) for inner in _added_up(node) for c in inner.find_all(exp.Column)}
     refs = {
         ref
-        for column in node.find_all(exp.Column)
-        if column.find_ancestor(exp.Sum, exp.Count) in (node, None)
-        and (ref := _ref(column)) is not None
+        for column in value_columns(node)
+        if id(column) not in added and (ref := _ref(column)) is not None
     }
     grouped = {ref for key in keys for ref in _refs(key)}
     fixed = {ref for key in keys if (ref := _ref(_unshifted(key))) is not None}
@@ -2113,12 +2184,9 @@ def left_open(
     each row of i.
     """
     name = relation.alias_or_name.lower()
-    marked = [
-        (node, mark)
-        for node in select.walk()
-        for mark in (_LOSSY, _ROUNDS)
-        if node.meta.get(mark)
-    ]
+    marked = any(
+        node.meta.get(_LOSSY) or node.meta.get(_ROUNDS) for node in select.walk()
+    )
     failing = any(_may_fail(key, keys_of) for key in reading.keys)
     found, fixed = _left_open(select, relation, given, reading, keys_of)
     if not found:
@@ -2130,15 +2198,10 @@ def left_open(
         found.columns = found.columns or {name}
     if not marked and not failing:
         return found, fixed
-    for node, mark in marked:
-        del node.meta[mark]
-    try:
+    with _unmarked(select):
         lenient, _ = _left_open(
             select, relation, given, reading, keys_of, joined=True, lenient=True
         )
-    finally:
-        for node, mark in marked:
-            node.meta[mark] = True
     if lenient is not None and not lenient:
         # Two keys may be one FLOAT; how many do, no key says.
         found.certain = False
@@ -2160,35 +2223,122 @@ def _keys_fixed(keys: list[exp.Expr], keys_of: KeysOf, lenient: bool) -> set[Ref
     }
 
 
-def is_repeated(
+def repeated_by(
     select: exp.Select, relation: exp.Subquery, reading: Reading, keys_of: KeysOf
-) -> bool:
-    """Whether a join of *select* repeats rows of *relation* that it counts.
+) -> Missing:
+    """What of *select* repeats the rows of *relation* that it counts.
 
     ``(SELECT ... LIMIT 1) o JOIN lines l ON l.order_id = o.order_id`` counts
     the one order once per line. An aggregate of several relations counts
-    each row of them together.
+    each row of them together. Empty where nothing is known to.
     """
+    found = Missing()
     if missing(relation, set(), [], keys_of) is None:
-        return False  # Of a star or a PIVOT: what it returns is not known.
+        return found  # Of a star or a PIVOT: what it returns is not known.
     name = relation.alias_or_name.lower()
-    read = _refs(select)
-    held = [r for r in relations(select) if not r.meta.get(REPEATS_NONE)]
     for counted in reading.each:
-        of = {ref[0] for ref in counted}
-        if name not in of:
+        if name not in {ref[0] for ref in counted}:
             continue
-        seeds = {ref for ref in read if ref[0] in of}
-        seeds |= _keys_fixed(reading.keys, keys_of, lenient=True)
-        _, whole = _known(select, seeds, keys_of, name)
-        others = {r.alias_or_name.lower() for r in held} - of
-        if any(not whole.get(other) for other in others):
-            return True
-    return False
+        left = _repeating(select, relation, counted, reading.keys, keys_of)
+        if not left:
+            continue
+        with _unmarked(select):
+            lenient = _repeating(
+                select, relation, counted, reading.keys, keys_of, lenient=True
+            )
+        # Of keys that may be one, how many are, no key says.
+        found.certain |= left.certain and lenient.certain
+        found.columns |= left.columns or {name}
+    return found
+
+
+def _repeating(
+    select: exp.Select,
+    relation: exp.Subquery,
+    counted: set[Ref],
+    keys: list[exp.Expr],
+    keys_of: KeysOf,
+    lenient: bool = False,
+) -> Missing:
+    """What has several rows for one row of each relation *counted*."""
+    name = relation.alias_or_name.lower()
+    of = {ref[0] for ref in counted}
+    seeds = {ref for ref in _refs(select) if ref[0] in of}
+    seeds |= _keys_fixed(keys, keys_of, lenient)
+    known, whole = _known(select, seeds, keys_of, name)
+    found = Missing()
+    for other in _may_repeat(select, relation):
+        alias = other.alias_or_name.lower()
+        if alias in of or whole.get(alias):
+            continue
+        if isinstance(other, exp.Table):
+            if whole.get(alias) is False:
+                found.certain = True
+            elif keys_of(other) is not None and not _joins(relation):
+                # No key says: its relationships do, once *relation* is
+                # written in. They would tell of joins inside it as well.
+                found.certain = True
+        elif isinstance(other, exp.Subquery):
+            columns = {column for table, column in known if table == alias}
+            outside = _told(tests(select, alias, name), alias, known)
+            left = missing(other, columns, outside, keys_of)
+            if left is not None:
+                found.columns |= left.columns
+                found.certain |= left.certain
+    return found
+
+
+def _is_any_inner(join: exp.Join) -> bool:
+    """Whether *join* is ClickHouse's ANY JOIN, which pairs each side once."""
+    words = {(join.side or "").upper(), (join.kind or "").upper()}
+    return "ANY" in words and not words & {"LEFT", "RIGHT", "FULL"}
+
+
+def _joins(relation: exp.Subquery) -> bool:
+    """Whether a query of *relation* reads several relations."""
+    return any(len(relations(query)) > 1 for query in relation.find_all(exp.Select))
+
+
+def _may_repeat(select: exp.Select, relation: exp.Subquery) -> list[exp.Expr]:
+    """The relations of *select* that may be joined to a row of *relation* twice.
+
+    Not one whose own join pairs it once, nor those before *relation* where
+    its join pairs each of its rows once too: POSITIONAL, or ANY of no side.
+    An ASOF join does not: several rows may be paired with the same.
+    """
+    held = relations(select)
+    for join in select.args.get("joins") or []:
+        if join.this is relation and (
+            (join.args.get("method") or "").upper() == "POSITIONAL"
+            or _is_any_inner(join)
+        ):
+            held = held[next(n for n, r in enumerate(held) if r is relation) :]
+    return [r for r in held if r is not relation and not r.meta.get(REPEATS_NONE)]
+
+
+@contextmanager
+def _unmarked(select: exp.Select) -> Iterator[None]:
+    """*select* without the marks of :func:`mark_lossy`, for a while."""
+    marked = [
+        (node, mark)
+        for node in select.walk()
+        for mark in (_LOSSY, _ROUNDS)
+        if node.meta.get(mark)
+    ]
+    for node, mark in marked:
+        del node.meta[mark]
+    try:
+        yield
+    finally:
+        for node, mark in marked:
+            node.meta[mark] = True
 
 
 #: On a relation, that its join repeats no row it is joined to.
 REPEATS_NONE = "oba_repeats_none"
+
+#: On a relation, that only rows it has none for are kept: all of it is NULL.
+UNMATCHED = "oba_unmatched"
 
 
 def doubled(
@@ -2230,7 +2380,7 @@ def _left_open(
     if not anchors:
         if any(ref[0] == name for ref in counted):
             # Only its own values are counted: it repeats none of them
-            # (:func:`is_repeated`: others may).
+            # (:func:`repeated_by`: others may).
             return Missing(), given
         anchors = [None]
     keys = _keys_fixed(reading.keys, keys_of, lenient)
