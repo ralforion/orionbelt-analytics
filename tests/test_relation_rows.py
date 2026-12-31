@@ -2187,3 +2187,55 @@ def test_only_a_filter_that_is_needed_counts_against_their_limit(
         sql = f"{_DISTINCT_LINES}SELECT {', '.join(outputs)} {_TO_ORDERS}"
         connection.execute(sql)
         assert _verdict(validator, sql) == verdict, outputs[0]
+
+
+@pytest.mark.parametrize(
+    ("constant", "total", "verdict"),
+    [
+        (f"{_BIG}.{'0' * 22}", 10, "passes"),
+        # Of 39 digits, DuckDB reads it as a DOUBLE, which two ids are.
+        (f"{_BIG}.{'0' * 23}", 20, "warns"),
+        (f"{'0' * 30}{_BIG}.0", 20, "warns"),
+        (f"-(-{_BIG}.{'0' * 24})", 20, "warns"),
+        (f"{_BIG}::DOUBLE", 20, "warns"),
+        # One id at most is a DOUBLE as small as this.
+        (f"5.{'0' * 45}", None, "passes"),
+        ("5e0", None, "passes"),
+        ("1" + "0" * 38, None, "passes"),
+    ],
+)
+def test_a_number_too_long_for_a_decimal_is_a_double(
+    shop: tuple[Any, OBQCValidator], constant: str, total: int | None, verdict: str
+) -> None:
+    connection, validator = shop
+    exact = f"SUM(o.total) FILTER (WHERE i.event_id = {_BIG})"
+    rounded = f"SUM(o.total) FILTER (WHERE i.event_id = {constant})"
+    for outputs in ([rounded], [rounded, exact], [exact, rounded]):
+        sql = f"{_DISTINCT_EVENTS}SELECT {', '.join(outputs)} {_TO_ORDERS}"
+        row = connection.execute(sql).fetchone()
+        assert row[outputs.index(rounded)] == total
+        assert _verdict(validator, sql) == verdict, outputs
+    sql = f"{_DISTINCT_EVENTS}SELECT SUM(o.total) {_TO_ORDERS} "
+    sql += f"WHERE i.event_id = {constant}"
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("dialect", "constant", "verdict"),
+    [
+        ("bigquery", f"{_BIG}.0", "warns"),
+        ("bigquery", "5.0", "passes"),
+        ("clickhouse", f"{_BIG}.0", "warns"),
+        ("snowflake", f"{_BIG}.0", "passes"),
+        ("snowflake", f"{_BIG}.{'0' * 24}", "warns"),
+        ("postgresql", f"{_BIG}.{'0' * 24}", "passes"),
+    ],
+)
+def test_a_number_with_a_point_is_what_the_dialect_reads(
+    shop: tuple[Any, OBQCValidator], dialect: str, constant: str, verdict: str
+) -> None:
+    _, validator = shop
+    sql = f"{_DISTINCT_EVENTS}SELECT SUM(CASE WHEN i.event_id = {constant} "
+    sql += f"THEN o.total END) {_TO_ORDERS}"
+    assert _verdict(validator, sql, dialect) == verdict

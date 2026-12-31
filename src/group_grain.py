@@ -1224,6 +1224,23 @@ def literal_kind(node: exp.Expr, dialect: str = "") -> str:
     return "exact"
 
 
+def is_double(node: exp.Expr, dialect: str = "") -> bool:
+    """Whether *dialect* reads the number *node* as a DOUBLE, or may.
+
+    One with an exponent; one with a point where that makes no decimal, or of
+    more digits than the widest has: DuckDB counts them all, leading zeros too.
+    """
+    if not isinstance(node, exp.Literal) or node.is_string:
+        return False
+    written = str(node.this).lower()
+    if "e" in written:
+        return True
+    if "." not in written or dialect == "postgres":
+        return False
+    digits = sum(ch.isdigit() for ch in written)
+    return dialect not in _EXACT_DECIMAL_DIALECTS or digits > _DECIMAL_DIGITS
+
+
 def _value_kind(subquery: exp.Subquery, catalog: Catalog, dialect: str = "") -> str:
     """The kind of value a scalar subquery returns; "" when not known.
 

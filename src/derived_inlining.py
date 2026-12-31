@@ -95,6 +95,7 @@ from .group_grain import (
     expands,
     grouping_position,
     holds_star,
+    is_double,
     literal_kind,
     matched_table,
     matcher_pattern,
@@ -640,6 +641,7 @@ def _loosen_relations(
     """
     found: list[Missing] = []
     search_cases(tree)
+    _write_doubles(tree, dialect)
     mark_lossy(tree, keys_of)
     telling = telling_names(tree)
     for select in list(tree.find_all(exp.Select)):
@@ -659,6 +661,19 @@ def _loosen_relations(
                 _loosen_read(select, {}, counting, keys_of, found, sure)
         leave_out(counting)
     return found
+
+
+def _write_doubles(tree: exp.Expr, dialect: str) -> None:
+    """Cast the numbers of *tree* that *dialect* reads as a DOUBLE to one.
+
+    ``9007199254740992.000000000000000000000000`` looks like a decimal, but in
+    DuckDB two BIGINTs equal it.
+    """
+    for number in list(tree.find_all(exp.Literal)):
+        if is_double(number, dialect) and not isinstance(
+            number.parent, (exp.Cast, exp.Limit, exp.Offset, exp.TableSample)
+        ):
+            number.replace(exp.cast(number.copy(), exp.DataType.Type.DOUBLE))
 
 
 def _loosen_read(
