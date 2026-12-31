@@ -2060,3 +2060,104 @@ def test_a_condition_is_one_however_it_is_written(
     sql = f"{_DISTINCT_LINES}SELECT {aggregate} {_TO_ORDERS}"
     connection.execute(sql)
     assert _verdict(validator, sql) == verdict
+
+
+_BIG = "9007199254740992"
+
+
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        # Two ids are one as a DOUBLE.
+        (["SUM(CASE i.event_id WHEN {}e0 THEN o.total ELSE 0 END)"], "warns"),
+        (["SUM(CASE WHEN i.event_id = {}e0 THEN o.total ELSE 0 END)"], "warns"),
+        (["SUM(CASE i.event_id WHEN {} THEN o.total ELSE 0 END)"], "passes"),
+        (
+            [
+                "SUM(o.total) FILTER (WHERE i.event_id = {})",
+                "SUM(o.total) FILTER (WHERE i.event_id = {}e0)",
+            ],
+            "warns",
+        ),
+        # Beside one that surely reads each line, it still only may.
+        (["COUNT(*)", "SUM(o.total) FILTER (WHERE i.event_id = {}e0)"], "warns"),
+    ],
+)
+def test_a_condition_that_rounds_is_one_wherever_it_stands(
+    shop: tuple[Any, OBQCValidator], outputs: list[str], verdict: str
+) -> None:
+    connection, validator = shop
+    for ordered in (outputs, outputs[::-1]):
+        columns = ", ".join(output.format(_BIG) for output in ordered)
+        sql = f"{_DISTINCT_EVENTS}SELECT {columns} {_TO_ORDERS}"
+        connection.execute(sql)
+        assert _verdict(validator, sql) == verdict, ordered
+
+
+@pytest.mark.parametrize(
+    ("inner", "verdict"),
+    [
+        ("SELECT DISTINCT order_id, product_id AS pid FROM main.lines", "passes"),
+        (
+            "SELECT order_id, n AS pid FROM (SELECT order_id, "
+            "COUNT(*) OVER (PARTITION BY order_id) AS n FROM main.lines)",
+            "blocks",
+        ),
+    ],
+)
+def test_a_wide_pivot_on_a_renamed_column(
+    shop: tuple[Any, OBQCValidator], inner: str, verdict: str
+) -> None:
+    connection, validator = shop
+    columns = ", ".join(
+        f"SUM(o.total) FILTER (WHERE i.pid = {n}) AS p{n}" for n in range(1, 41)
+    )
+    sql = f"WITH i AS ({inner}) SELECT {columns} {_TO_ORDERS}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "verdict"),
+    [
+        ("SUM(ROUND({}, 2))", "passes"),
+        ("SUM(ABS({}))", "passes"),
+        ("SUM({} ORDER BY o.total)", "passes"),
+        ("SUM({} / 2)", "passes"),
+        ("SUM({} + 1)", "blocks"),
+        ("AVG(ROUND({}, 2))", "blocks"),
+    ],
+)
+def test_a_conditional_measure_is_one_inside_a_function(
+    shop: tuple[Any, OBQCValidator], aggregate: str, verdict: str
+) -> None:
+    connection, validator = shop
+    value = "CASE WHEN i.product_id = 1 THEN o.total ELSE 0 END"
+    sql = f"{_DISTINCT_LINES}SELECT {aggregate.format(value)} {_TO_ORDERS}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+def test_the_statement_is_read_once_for_all_its_queries(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.derived_inlining as inlining
+
+    calls = []
+    plain = inlining.telling_names
+    monkeypatch.setattr(
+        inlining, "telling_names", lambda tree: calls.append(1) or plain(tree)
+    )
+    _, validator = shop
+    seen = []
+    for width in (2, 40):
+        calls.clear()
+        counts = ", ".join(
+            f"(SELECT COUNT(*) FROM main.lines l WHERE l.order_id = o.order_id) AS c{n}"
+            for n in range(width)
+        )
+        sql = f"SELECT {counts} FROM main.orders o JOIN (SELECT DISTINCT order_id "
+        sql += "FROM main.lines) i ON i.order_id = o.order_id"
+        assert _verdict(validator, sql) == "passes"
+        seen.append(len(calls))
+    assert 0 < seen[0] == seen[1]
