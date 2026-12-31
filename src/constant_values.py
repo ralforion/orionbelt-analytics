@@ -103,6 +103,10 @@ _COMPARISONS: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 _UNKNOWN_VALUE = "unknown_value"
 
 
+#: On a number with a point, that the dialect reads it as a DOUBLE.
+DOUBLE_NUMBER = "oba_double"
+
+
 _CONDITIONS: tuple[type[exp.Expr], ...] = (
     exp.Boolean,
     exp.Not,
@@ -159,7 +163,8 @@ def kind_of(node: exp.Expr) -> str | None:
             return "text"
         if node.is_int:
             return "int"
-        return "double" if "e" in node.this.lower() else "decimal"
+        doubled = node.meta.get(DOUBLE_NUMBER) or "e" in node.this.lower()
+        return "double" if doubled else "decimal"
     if isinstance(node, exp.Cast):
         to = node.to.this
         return next((kind for kinds, kind in _KINDS if to in kinds), None)
