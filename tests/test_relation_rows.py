@@ -1159,3 +1159,91 @@ def test_a_left_join_may_be_required_by_a_semi_join(
         f"AND p.product_id = o.customer_id {tested}"
     )
     assert _judge(shop, join) == (False, "passes")
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        # Of the type of the first, whatever that of the second.
+        ("CAST(NULLIF({}, now()) AS TIMESTAMPTZ)", "warns"),
+        ("NULLIF(CAST({} AS TIMESTAMPTZ), TIMESTAMP '2020-01-01')", "warns"),
+        ("NULLIF({}, TIMESTAMPTZ '2020-01-01')", "passes"),
+    ],
+)
+def test_nullif_is_of_the_type_of_its_first(
+    shop: tuple[Any, OBQCValidator], value: str, said: str
+) -> None:
+    connection, validator = shop
+    connection.execute("SET TimeZone = 'Europe/Berlin'")
+    key = "CAST('2024-03-31' AS TIMESTAMP) + INTERVAL 1 MINUTE * (90 + 60 * {})"
+    joined = (
+        f"FROM (SELECT *, {key.format('order_id')} AS k FROM main.orders) o "
+        f"JOIN (SELECT {key.format('order_id')} AS k FROM main.lines GROUP BY 1) i "
+        f"ON i.k = {value.format('o.k')}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
+    assert (rows > 2) is (said == "warns"), rows
+    assert result.is_valid and bool(result.fan_trap_findings) is (said == "warns")
+
+
+@pytest.mark.parametrize("quantifier", ["ANY", "SOME"])
+@pytest.mark.parametrize("kind", ["FLOAT", "BIGINT"])
+def test_a_range_of_any_of_one_value_may_be_rounded(
+    shop: tuple[Any, OBQCValidator], quantifier: str, kind: str
+) -> None:
+    one = f"{quantifier} (SELECT CAST(o.order_id + 16777215 AS {kind}))"
+    join = (
+        "JOIN (SELECT order_id, line_id + 16777215 AS k FROM main.lines "
+        f"GROUP BY 1, 2) i ON {_ON} AND i.k <= {one} AND i.k >= {one}"
+    )
+    repeated, said = _judge(shop, join)
+    assert repeated is (kind == "FLOAT")
+    assert (said == "passes") is (kind != "FLOAT")
+
+
+@pytest.mark.parametrize("added", ["{} + 1", "1 + {}", "{} - 1", "NULLIF({}, 5) + 1"])
+@pytest.mark.parametrize("kind", ["FLOAT", "DOUBLE", "DECIMAL(38,20)"])
+def test_a_number_added_to_a_float_may_make_one_of_two(
+    shop: tuple[Any, OBQCValidator], added: str, kind: str
+) -> None:
+    connection, validator = shop
+    key = f"CAST({{}} * 1e-18 AS {kind})"
+    joined = (
+        f"FROM (SELECT *, {key.format('order_id')} AS k FROM main.orders) o "
+        f"JOIN (SELECT DISTINCT {key.format('order_id')} AS k FROM main.lines) i "
+        f"ON {added.format('i.k')} = {added.format('o.k')}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
+    assert (rows > 2) is (kind != "DECIMAL(38,20)"), rows
+    if rows > 2:
+        assert result.fan_trap_findings
+
+
+@pytest.mark.parametrize(
+    ("query", "said"),
+    [
+        ("SELECT UNNEST([1, 2]) LIMIT 1", "passes"),
+        ("SELECT UNNEST([1, 2]::BIGINT[]) + 0 LIMIT 1", "passes"),
+        ("SELECT UNNEST(range(1, 5, 2)) LIMIT 1", "passes"),
+        ("SELECT (SELECT UNNEST([1, 2]) LIMIT 1)", "passes"),
+        ("SELECT (SELECT UNNEST([]::INT[]))", "passes"),
+        ("SELECT UNNEST(range(1, 1)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(NULL::INT[]) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY(SELECT 1 WHERE FALSE)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST([x FOR x IN [1] IF x > 9]) LIMIT 1", "blocks"),
+        ("SELECT UNNEST([1]) LIMIT 1 OFFSET 1", "blocks"),
+    ],
+)
+def test_a_list_written_to_hold_a_value_makes_a_row(
+    shop: tuple[Any, OBQCValidator], query: str, said: str
+) -> None:
+    join = f"JOIN {_NUMBERED} i ON {_ON} AND i.n = ALL ({query})"
+    repeated, found = _judge(shop, join)
+    assert found == said and not (repeated and said == "passes")
+
+
+def test_the_time_it_is_is_no_aggregate(shop: tuple[Any, OBQCValidator]) -> None:
+    join = f"JOIN (SELECT order_id, now() AS read FROM main.lines) i ON {_ON}"
+    assert _judge(shop, join) == (True, "blocks")
