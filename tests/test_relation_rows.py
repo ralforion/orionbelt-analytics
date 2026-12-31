@@ -1993,3 +1993,70 @@ def test_many_filters_are_judged_in_bounds(
         assert _verdict(validator, sql) == "blocks"
         seen.append(len(calls))
     assert 0 < seen[0] == seen[1]
+
+
+_COUNTED_LINES = (
+    "WITH lines AS (SELECT order_id, line_id, COUNT(*) OVER (PARTITION BY order_id) "
+    "AS n FROM main.lines) SELECT {} FROM main.orders o JOIN lines i "
+    "ON i.order_id = o.order_id"
+)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "SUM(o.total) FILTER (WHERE i.n = {})",
+        "SUM(CASE WHEN i.n = {} THEN o.total END)",
+        "SUM(CASE i.n WHEN {} THEN o.total ELSE 0 END)",
+    ],
+)
+def test_the_order_of_the_outputs_changes_no_verdict(
+    shop: tuple[Any, OBQCValidator], form: str
+) -> None:
+    connection, validator = shop
+    for constants in ((1, 3), (3, 1)):
+        outputs = ", ".join(form.format(n) for n in constants)
+        sql = _COUNTED_LINES.format(outputs)
+        connection.execute(sql)
+        assert _verdict(validator, sql) == "blocks", constants
+
+
+@pytest.mark.parametrize(
+    ("rest", "verdict"),
+    [
+        ("QUALIFY i.product_id = 1", "blocks"),
+        ("WHERE i.product_id = 1", "passes"),
+        ("WHERE i.product_id = 1 QUALIFY SUM(o.total) OVER () > 0", "passes"),
+    ],
+)
+def test_qualify_leaves_nothing_out_of_a_window(
+    shop: tuple[Any, OBQCValidator], rest: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_LINES}SELECT i.product_id, SUM(o.total) OVER () {_TO_ORDERS} "
+    sql += rest
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "verdict"),
+    [
+        ("SUM(CASE i.product_id WHEN 1 THEN o.total ELSE 0 END)", "passes"),
+        ("SUM(CASE i.product_id WHEN 2 THEN 0 WHEN 1 THEN o.total END)", "passes"),
+        ("SUM(CASE i.product_id WHEN 2 THEN 0 ELSE o.total END)", "blocks"),
+        ("COUNT(CASE i.product_id WHEN 1 THEN o.order_id END)", "passes"),
+        ("COUNT(CASE i.product_id WHEN 1 THEN o.order_id ELSE 0 END)", "blocks"),
+        ("SUM(o.total * CASE WHEN i.product_id = 1 THEN 1 ELSE 0 END)", "passes"),
+        ("SUM(o.total * CAST(i.product_id = 1 AS INT))", "passes"),
+        ("AVG(o.total * CAST(i.product_id = 1 AS INT))", "blocks"),
+        ("SUM(COALESCE(CASE WHEN i.product_id = 1 THEN o.total END, 0))", "passes"),
+    ],
+)
+def test_a_condition_is_one_however_it_is_written(
+    shop: tuple[Any, OBQCValidator], aggregate: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_LINES}SELECT {aggregate} {_TO_ORDERS}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
