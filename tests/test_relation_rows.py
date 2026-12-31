@@ -32,6 +32,8 @@ COLUMNS = {
     "reads": ["read_id", "tick"],
     "hours": ["hour", "amount"],
     "shifts": ["shift_id", "hour"],
+    "days": ["day", "amount"],
+    "visits": ["visit_id", "day"],
 }
 FOREIGN = {
     "orders": {"customer_id": "customers"},
@@ -41,10 +43,12 @@ FOREIGN = {
     "sales": {"price": "prices"},
     "reads": {"tick": "ticks"},
     "shifts": {"hour": "hours"},
+    "visits": {"day": "days"},
 }
 TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
 TYPES |= {"weight": "FLOAT", "width": "DOUBLE", "account_id": "BIGINT"}
 TYPES |= {"price": "DECIMAL(12,2)", "tick": "TIMESTAMP_NS", "hour": "TIMESTAMPTZ"}
+TYPES["day"] = "DATE"
 
 
 @pytest.fixture(scope="module")
@@ -83,6 +87,9 @@ def shop() -> tuple[Any, OBQCValidator]:
         INSERT INTO hours VALUES ('2024-10-27 00:30:00+00', 10),
                                  ('2024-10-27 01:30:00+00', 20);
         CREATE TABLE shifts AS SELECT row_number() OVER () AS shift_id, hour FROM hours;
+        CREATE TABLE days (day DATE PRIMARY KEY, amount INT);
+        INSERT INTO days VALUES ('2011-12-30', 10), ('2011-12-31', 20);
+        CREATE TABLE visits AS SELECT row_number() OVER () AS visit_id, day FROM days;
         """)
     tables = []
     for table, columns in COLUMNS.items():
@@ -941,6 +948,17 @@ def test_a_quantified_comparison_keeps_its_query(
         ("prices", "sales", "price", "TRY_CAST({} * 0 + 300 AS TINYINT)", None),
         ("prices", "sales", "price", "TRY_CAST({} AS DECIMAL(2,2))", True),
         ("prices", "sales", "price", "TRY_CAST({} AS DECIMAL(12,2))", False),
+        # A sum may have a digit more than what it is of.
+        (
+            "prices",
+            "sales",
+            "price",
+            "TRY_CAST({} + 9999999999 AS DECIMAL(12,2))",
+            True,
+        ),
+        ("prices", "sales", "price", "TRY_CAST({} + 1 AS DECIMAL(20,4))", False),
+        # The calendar of Samoa has no 30 December 2011.
+        ("days", "visits", "day", "CAST({} AS TIMESTAMPTZ)", None),
     ],
 )
 def test_a_cast_that_keeps_no_two_keys_apart_warns(
@@ -952,6 +970,8 @@ def test_a_cast_that_keeps_no_two_keys_apart_warns(
     repeats: bool | None,
 ) -> None:
     connection, validator = shop
+    zone = "Pacific/Apia" if key == "day" else "Europe/Berlin"
+    connection.execute(f"SET TimeZone = '{zone}'")
     joined = (
         f"FROM {table} t JOIN (SELECT {key} FROM {facts} GROUP BY {key}) i "
         f"ON {cast.format('i.' + key)} IS NOT DISTINCT FROM {cast.format('t.' + key)}"
@@ -968,6 +988,7 @@ def test_a_cast_that_keeps_no_two_keys_apart_warns(
         ("i.n <= ANY ([1, 2]) AND i.n >= ANY ([1, 2])", "blocks"),
         ("i.n = ALL (((SELECT 1) LIMIT 0))", "blocks"),
         ("i.n = ALL ((SELECT 1) LIMIT 0)", "blocks"),
+        ("i.n = ALL (SELECT UNNEST([]::INT[]) LIMIT 1)", "blocks"),
         ("i.n = ALL (((SELECT 1) LIMIT 1))", "passes"),
         ("i.n = ANY ((SELECT 1) ORDER BY 1)", "passes"),
         (
@@ -1041,3 +1062,100 @@ def test_a_left_join_may_be_required_by_a_subquery(
         f"AND p.product_id = o.customer_id WHERE {where}"
     )
     assert _judge(shop, join) == (said == "blocks", said)
+
+
+@pytest.mark.parametrize("projected", ["k", "k + INTERVAL 0 HOUR", "MAX(k)"])
+@pytest.mark.parametrize(
+    ("test", "said"),
+    [
+        ("i.k = CAST(o.k AS TIMESTAMPTZ)", "warns"),
+        ("i.k = CAST(o.k AS TIMESTAMPTZ) + INTERVAL 0 HOUR", "warns"),
+        ("i.k = o.k", "passes"),
+        ("i.k = date_trunc('minute', o.k)", "passes"),
+    ],
+)
+def test_a_time_worked_out_keeps_its_zone(
+    shop: tuple[Any, OBQCValidator], projected: str, test: str, said: str
+) -> None:
+    """An hour the clock skips is read as the next, where only one has a zone."""
+    connection, validator = shop
+    connection.execute("SET TimeZone = 'Europe/Berlin'")
+    key = "CAST('2024-03-31' AS TIMESTAMP) + INTERVAL 1 MINUTE * (90 + 60 * {})"
+    orders = f"(SELECT *, {key.format('order_id')} AS k FROM main.orders) o"
+    lines = f"(SELECT {key.format('order_id')} AS k FROM main.lines)"
+    joined = (
+        f"FROM {orders} JOIN (SELECT {projected} AS k FROM {lines} z "
+        f"GROUP BY {'z.k' if 'MAX' in projected else 1}) i "
+        f"ON {test}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
+    assert (rows > 2) is (said == "warns"), rows
+    assert result.is_valid and bool(result.fan_trap_findings) is (said == "warns")
+
+
+@pytest.mark.parametrize(
+    ("test", "repeats"),
+    [
+        ("i.k = {}", True),
+        ("i.k <= {} AND i.k >= {}", True),
+        ("{} >= i.k AND {} <= i.k", True),
+        ("i.k BETWEEN {} AND {}", True),
+    ],
+)
+def test_a_range_of_one_rounded_value_may_hold_two_keys(
+    shop: tuple[Any, OBQCValidator], test: str, repeats: bool
+) -> None:
+    join = (
+        "JOIN (SELECT order_id, line_id + 16777215 AS k FROM main.lines "
+        f"GROUP BY 1, 2) i ON {_ON} AND "
+        + test.replace("{}", "CAST(o.order_id + 16777215 AS FLOAT)")
+    )
+    repeated, said = _judge(shop, join)
+    assert repeated is repeats and said != "passes"
+
+
+@pytest.mark.parametrize(
+    ("first", "other", "said"),
+    [
+        ("orders o LEFT JOIN customers c", "o.order_id", "passes"),
+        ("orders o LEFT JOIN customers c", "1", "passes"),
+        (
+            "orders o LEFT JOIN customers c",
+            "TRY_CAST(o.order_id + 299 AS TINYINT)",
+            "warns",
+        ),
+        ("customers c LEFT JOIN orders o", "o.order_id", "warns"),
+        ("orders o RIGHT JOIN customers c", "o.order_id", "warns"),
+    ],
+)
+def test_a_failed_cast_equals_only_what_may_be_null(
+    shop: tuple[Any, OBQCValidator], first: str, other: str, said: str
+) -> None:
+    _, validator = shop
+    sql = (
+        f"SELECT SUM(o.total) FROM {first} ON c.customer_id = o.customer_id "
+        "JOIN (SELECT order_id FROM lines GROUP BY 1) i "
+        f"ON TRY_CAST(i.order_id AS TINYINT) IS NOT DISTINCT FROM {other}"
+    )
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and bool(result.fan_trap_findings) is (said == "warns")
+
+
+@pytest.mark.parametrize(
+    "tested",
+    [
+        "SEMI JOIN products q ON q.product_id = p.product_id",
+        "SEMI JOIN products q USING (product_id)",
+    ],
+)
+def test_a_left_join_may_be_required_by_a_semi_join(
+    shop: tuple[Any, OBQCValidator], tested: str
+) -> None:
+    join = (
+        "LEFT JOIN (SELECT l.order_id, l.line_id FROM main.lines l "
+        f"JOIN main.orders b ON b.order_id = l.order_id) i ON {_ON} "
+        "LEFT JOIN products p ON p.product_id = i.line_id "
+        f"AND p.product_id = o.customer_id {tested}"
+    )
+    assert _judge(shop, join) == (False, "passes")

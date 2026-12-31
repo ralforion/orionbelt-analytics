@@ -468,7 +468,8 @@ def _left_joins_required(
         where = select.args.get("where")
         required = list(conjuncts(where.this if where is not None else None))
         for join in joins:
-            if _plain(join):
+            # A SEMI join keeps no row its condition does not hold for either.
+            if _plain(join) or (join.kind or "").upper() == "SEMI":
                 required += conjuncts(join.args.get("on"))
         # What a later join requires first: it may require an earlier one.
         for join in reversed(joins):
