@@ -33,6 +33,7 @@ COLUMNS = {
     "hours": ["hour", "amount"],
     "shifts": ["shift_id", "hour"],
     "days": ["day", "amount"],
+    "events": ["event_id", "order_id"],
     "visits": ["visit_id", "day"],
 }
 FOREIGN = {
@@ -44,11 +45,12 @@ FOREIGN = {
     "reads": {"tick": "ticks"},
     "shifts": {"hour": "hours"},
     "visits": {"day": "days"},
+    "events": {"order_id": "orders"},
 }
 TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
 TYPES |= {"weight": "FLOAT", "width": "DOUBLE", "account_id": "BIGINT"}
 TYPES |= {"price": "DECIMAL(12,2)", "tick": "TIMESTAMP_NS", "hour": "TIMESTAMPTZ"}
-TYPES["day"] = "DATE"
+TYPES |= {"day": "DATE", "event_id": "BIGINT"}
 
 
 @pytest.fixture(scope="module")
@@ -90,6 +92,8 @@ def shop() -> tuple[Any, OBQCValidator]:
         CREATE TABLE days (day DATE PRIMARY KEY, amount INT);
         INSERT INTO days VALUES ('2011-12-30', 10), ('2011-12-31', 20);
         CREATE TABLE visits AS SELECT row_number() OVER () AS visit_id, day FROM days;
+        CREATE TABLE events (event_id BIGINT PRIMARY KEY, order_id INT);
+        INSERT INTO events VALUES (9007199254740992, 1), (9007199254740993, 1);
         """)
     tables = []
     for table, columns in COLUMNS.items():
@@ -1234,6 +1238,17 @@ def test_a_number_added_to_a_float_may_make_one_of_two(
         ("SELECT UNNEST(ARRAY(SELECT 1 WHERE FALSE)) LIMIT 1", "blocks"),
         ("SELECT UNNEST([x FOR x IN [1] IF x > 9]) LIMIT 1", "blocks"),
         ("SELECT UNNEST([1]) LIMIT 1 OFFSET 1", "blocks"),
+        # A list that is not of the size asked for is NULL.
+        ("SELECT UNNEST(TRY_CAST([1] AS INT[2])) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(TRY_CAST([1, 2] AS INT[2])) LIMIT 1", "passes"),
+        ("SELECT UNNEST(TRY_CAST([1] AS INT[])) LIMIT 1", "passes"),
+        ("SELECT UNNEST(ARRAY((SELECT 1) LIMIT 0)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY((SELECT 1) OFFSET 1)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY(VALUES (1), (2))) LIMIT 1", "passes"),
+        ("SELECT UNNEST(range(1, 0, -1)) LIMIT 1", "passes"),
+        ("SELECT UNNEST(generate_series(1, 1, -1)) LIMIT 1", "passes"),
+        ("SELECT UNNEST(range(1, 1, -1)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(range(0, 1, -1)) LIMIT 1", "blocks"),
     ],
 )
 def test_a_list_written_to_hold_a_value_makes_a_row(
@@ -1247,3 +1262,52 @@ def test_a_list_written_to_hold_a_value_makes_a_row(
 def test_the_time_it_is_is_no_aggregate(shop: tuple[Any, OBQCValidator]) -> None:
     join = f"JOIN (SELECT order_id, now() AS read FROM main.lines) i ON {_ON}"
     assert _judge(shop, join) == (True, "blocks")
+
+
+@pytest.mark.parametrize("other", ["0", "0.5", "0e0"])
+def test_a_coalesce_with_a_double_is_one(
+    shop: tuple[Any, OBQCValidator], other: str
+) -> None:
+    """Of the type of both: 2^53 and 2^53 + 1 are one DOUBLE."""
+    join = (
+        "JOIN (SELECT order_id, event_id FROM main.events GROUP BY 1, 2) i "
+        f"ON {_ON} AND COALESCE(i.event_id, {other}) = 9007199254740992"
+    )
+    repeated, said = _judge(shop, join)
+    assert repeated is (other == "0e0") and (said == "passes") is not repeated
+
+
+@pytest.mark.parametrize("text", ["CAST({} AS VARCHAR)", "{} || ''"])
+@pytest.mark.parametrize(
+    ("other", "repeats"),
+    [("CAST(o.k AS FLOAT)", True), ("CAST(o.k AS VARCHAR)", False)],
+)
+def test_a_double_written_as_a_text_is_rounded_beside_a_float(
+    shop: tuple[Any, OBQCValidator], text: str, other: str, repeats: bool
+) -> None:
+    connection, validator = shop
+    key = "CAST(1 AS DOUBLE) + {} * 1e-15"
+    lines = f"(SELECT {key.format('order_id')} AS k FROM main.lines)"
+    joined = (
+        f"FROM (SELECT *, {key.format('order_id')} AS k FROM main.orders) o "
+        f"JOIN (SELECT {text.format('z.k')} AS k FROM {lines} z GROUP BY 1) i "
+        f"ON i.k = {other}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
+    assert (rows > 2) is repeats and bool(result.fan_trap_findings) is repeats
+
+
+def test_the_text_of_a_double_read_as_a_float_is_rounded(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    connection, validator = shop
+    key = "CAST(1 AS DOUBLE) + {} * 1e-15"
+    joined = (
+        f"FROM (SELECT *, {key.format('order_id')} AS k FROM main.orders) o "
+        f"JOIN (SELECT {key.format('order_id')} AS k FROM main.lines GROUP BY 1) i "
+        "ON CAST(i.k AS VARCHAR) = CAST(o.k AS FLOAT)"
+    )
+    assert connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0] > 2
+    result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
+    assert result.fan_trap_findings
