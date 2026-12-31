@@ -1195,9 +1195,15 @@ _NAMED_GENERATORS = frozenset(
 
 
 def _name_generators(tree: exp.Expr) -> None:
-    """Write each generator sqlglot does not know as one it does, but in FROM."""
+    """Write each generator sqlglot does not know as one it does, but in FROM.
+
+    And ``now()``.
+    """
     for node in list(tree.find_all(exp.Anonymous)):
-        if node.name.lower() in _NAMED_GENERATORS and not isinstance(
+        if node.name.lower() == "now" and not node.expressions:
+            # Not known either, it might be an aggregate.
+            node.replace(exp.CurrentTimestamp())
+        elif node.name.lower() in _NAMED_GENERATORS and not isinstance(
             node.parent, (exp.From, exp.Join, exp.Lateral, exp.Table)
         ):
             node.replace(exp.Explode(this=exp.Tuple(expressions=node.expressions)))
