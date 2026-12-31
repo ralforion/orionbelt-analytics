@@ -433,11 +433,14 @@ def _judge(shop: tuple[Any, OBQCValidator], join: str) -> tuple[bool, str]:
     sql = f"SELECT SUM(o.total) FROM main.orders o {join}"
     result = validator.validate(sql, "duckdb")
     if not result.is_valid:
+        # For the fan-out, not for SQL that does not parse.
+        assert result.fan_trap_blocking, [issue.message for issue in result.issues]
         return repeats, "blocks"
     return repeats, "warns" if result.fan_trap_findings else "passes"
 
 
 _ON = "i.order_id = o.order_id"
+_UUID = "a0000000-0000-0000-0000-000000000000"
 _NTH = "ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY qty)"
 _NUMBERED = f"(SELECT order_id, {_NTH} AS n FROM main.lines)"
 _TWICE = "SELECT order_id FROM main.orders{} UNION ALL SELECT order_id FROM main.orders"
@@ -1243,8 +1246,16 @@ def test_a_number_added_to_a_float_may_make_one_of_two(
         ("SELECT UNNEST(TRY_CAST([1, 2] AS INT[2])) LIMIT 1", "passes"),
         ("SELECT UNNEST(TRY_CAST([1] AS INT[])) LIMIT 1", "passes"),
         ("SELECT UNNEST(ARRAY((SELECT 1) LIMIT 0)) LIMIT 1", "blocks"),
-        ("SELECT UNNEST(ARRAY((SELECT 1) OFFSET 1)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY(((SELECT 1) OFFSET 1))) LIMIT 1", "blocks"),
         ("SELECT UNNEST(ARRAY(VALUES (1), (2))) LIMIT 1", "passes"),
+        ("SELECT UNNEST(ARRAY((SELECT 1) LIMIT 1)) LIMIT 1", "passes"),
+        ("SELECT UNNEST(ARRAY(SELECT 1 UNION SELECT 2)) LIMIT 1", "passes"),
+        ("SELECT UNNEST(ARRAY(SELECT 1 EXCEPT SELECT 1)) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY(SELECT UNNEST([]::INT[]))) LIMIT 1", "blocks"),
+        ("SELECT UNNEST(ARRAY(SELECT MAX(qty) FROM lines)) LIMIT 1", "passes"),
+        ("SELECT UNNEST(TRY_CAST(range(1, 34) AS BIGINT[])) LIMIT 1", "passes"),
+        ("SELECT UNNEST(TRY_CAST(range(1, 34) AS BIGINT[33])) LIMIT 1", "passes"),
+        ("SELECT UNNEST(TRY_CAST(range(1, 34) AS BIGINT[34])) LIMIT 1", "blocks"),
         ("SELECT UNNEST(range(1, 0, -1)) LIMIT 1", "passes"),
         ("SELECT UNNEST(generate_series(1, 1, -1)) LIMIT 1", "passes"),
         ("SELECT UNNEST(range(1, 1, -1)) LIMIT 1", "blocks"),
@@ -1311,3 +1322,33 @@ def test_the_text_of_a_double_read_as_a_float_is_rounded(
     assert connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0] > 2
     result = validator.validate(f"SELECT SUM(o.total) {joined}", "duckdb")
     assert result.fan_trap_findings
+
+
+@pytest.mark.parametrize(
+    ("tags", "test", "said"),
+    [
+        (("S", "s"), "i.tag = o.status COLLATE NOCASE", "warns"),
+        (("S", "s"), "i.tag = LOWER(o.status COLLATE NOCASE)", "warns"),
+        (("S", "s"), "i.tag = (SELECT o.status COLLATE NOCASE)", "warns"),
+        (("S", "s"), 'i.tag = o.status COLLATE "C"', "passes"),
+        (("S", "s"), "i.tag = LOWER(o.status)", "passes"),
+        # Read as what it is compared with.
+        (("true", "1"), "i.tag = TRUE", "warns"),
+        (("1 month", "30 days"), "i.tag = INTERVAL 1 MONTH", "warns"),
+        ((_UUID, _UUID.upper()), f"i.tag = CAST('{_UUID}' AS UUID)", "warns"),
+        (("1", "01"), "i.tag = LENGTH(o.status)", "warns"),
+        (("1", "01"), "i.tag = MONTH(DATE '2024-01-01')", "warns"),
+        (("1", "01"), "i.tag = EXTRACT(month FROM DATE '2024-01-01')", "warns"),
+        (("1", "01"), "i.tag = (SELECT COUNT(*) FROM products LIMIT 1) - 1", "warns"),
+        (("1", "01"), "i.tag = CAST(LENGTH(o.status) AS VARCHAR)", "passes"),
+    ],
+)
+def test_a_text_read_as_another_type_or_case_may_be_one_of_two(
+    shop: tuple[Any, OBQCValidator], tags: tuple[str, str], test: str, said: str
+) -> None:
+    tag = f"CASE WHEN line_id = 1 THEN '{tags[0]}' ELSE '{tags[1]}' END"
+    join = (
+        f"JOIN (SELECT order_id, {tag} AS tag FROM main.lines GROUP BY 1, 2) i "
+        f"ON {_ON} AND {test}"
+    )
+    assert _judge(shop, join) == (said == "warns", said)
