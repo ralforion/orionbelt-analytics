@@ -26,6 +26,7 @@ from rdflib.term import Node
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from .constant_values import kind_of
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
     DOUBLED,
@@ -480,6 +481,22 @@ def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
     else:
         kind = _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
     return "" if kind == "text" and dialect in _TEXT_KEYS_MERGE else kind
+
+
+def _sized_kind(column: "ColumnSchema", dialect: str) -> str:
+    """:func:`_value_kind`, "float" or "double" for an approximate number.
+
+    As *dialect* reads the type: ``FLOAT`` has 24 bits in DuckDB, 53 in
+    PostgreSQL. "approx" where the ontology does not state it.
+    """
+    kind = _value_kind(column)
+    if kind != "approx" or not (column.sql_type_declared and column.sql_data_type):
+        return kind
+    try:
+        to = exp.DataType.build(column.sql_data_type, dialect=dialect)
+    except ParseError:
+        return kind
+    return kind_of(exp.Cast(this=exp.Null(), to=to)) or kind
 
 
 # Comparison operators that can relate two tables. A join condition is not
@@ -3858,7 +3875,7 @@ class OBQCValidator:
             return TableKeys(
                 tuple(unique),
                 primary | frozenset(naming.get(name, set())),
-                kinds={n: _value_kind(c) for n, c in table.columns.items()},
+                kinds={n: _sized_kind(c, dialect) for n, c in table.columns.items()},
                 small=frozenset(n for n in table.columns if n in narrow),
                 present=primary,
             )
