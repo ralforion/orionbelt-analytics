@@ -1082,6 +1082,14 @@ def _owner(column: exp.Column, top: exp.Select, catalog: Catalog) -> str | None:
     """
     name = column.name.lower()
     node = column.find_ancestor(exp.Select)
+    order = column.find_ancestor(exp.Order, exp.Select)
+    if (
+        not column.table
+        and node is not None
+        and order is node.args.get("order")
+        and name in map(str.lower, node.named_selects)
+    ):
+        return "inner"  # An output, whose own columns are read where it is.
     while isinstance(node, exp.Select):
         sources = _sources(node, catalog)
         if column.table:
@@ -1355,6 +1363,13 @@ def _equalities(
         dialect,
     )
     for index, join in enumerate(select.args.get("joins") or []):
+        if only_tests(join, dialect) and (join.kind or "").upper() == "SEMI":
+            # What its ON asks of the rows before it alone, each row kept has.
+            tested = join.this.alias_or_name.lower()
+            for test in _conjuncts(join.args.get("on")):
+                of = {column.table.lower() for column in test.find_all(exp.Column)}
+                if not of & {"", tested}:
+                    read(test, None, "")
         if _is_lookup(join):
             continue
         if (join.args.get("method") or "").upper() not in ("", "NATURAL"):
