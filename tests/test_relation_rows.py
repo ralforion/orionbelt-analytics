@@ -26,15 +26,19 @@ COLUMNS = {
     "loads": ["load_id", "scale_id"],
     "accounts": ["account_id", "funds"],
     "entries": ["entry_id", "account_id"],
+    "prices": ["price", "amount"],
+    "sales": ["sale_id", "price"],
 }
 FOREIGN = {
     "orders": {"customer_id": "customers"},
     "lines": {"order_id": "orders", "product_id": "products"},
     "loads": {"scale_id": "scales"},
     "entries": {"account_id": "accounts"},
+    "sales": {"price": "prices"},
 }
 TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
 TYPES |= {"weight": "FLOAT", "width": "DOUBLE", "account_id": "BIGINT"}
+TYPES["price"] = "DECIMAL(12,2)"
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +64,10 @@ def shop() -> tuple[Any, OBQCValidator]:
         INSERT INTO accounts VALUES (9007199254740992, 30), (9007199254740993, 30);
         CREATE TABLE entries (entry_id INT PRIMARY KEY, account_id BIGINT);
         INSERT INTO entries VALUES (1, 9007199254740992), (2, 9007199254740993);
+        CREATE TABLE prices (price DECIMAL(12,2) PRIMARY KEY, amount INT);
+        INSERT INTO prices VALUES (1.01, 10), (1.02, 20);
+        CREATE TABLE sales (sale_id INT PRIMARY KEY, price DECIMAL(12,2));
+        INSERT INTO sales VALUES (1, 1.01), (2, 1.02);
         """)
     tables = []
     for table, columns in COLUMNS.items():
@@ -773,3 +781,133 @@ def test_a_scalar_subquery_that_picks_one_row_of_a_relation_passes(
     last = f"SELECT MAX(z.line_id) {_OF_ORDER}{also}"
     join = f"JOIN ({relation}) i ON {_ON} AND i.line_id = ({last})"
     assert _judge(shop, join) == (False, "passes")
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "repeats"),
+    [
+        ("CAST(i.price AS DECIMAL(12,1))", "CAST(p.price AS DECIMAL(12,1))", True),
+        ("CAST(i.price AS DECIMAL(9))", "CAST(p.price AS DECIMAL(9))", True),
+        ("CAST(i.price AS INT)", "CAST(p.price AS INT)", True),
+        ("CAST(i.price AS VARCHAR)", "CAST(p.price AS DECIMAL(12,1))", True),
+        ("CAST(i.price AS DECIMAL(12,2))", "p.price", False),
+        ("CAST(i.price AS DECIMAL(12,3))", "p.price", False),
+        ("CAST(i.price AS DECIMAL)", "p.price", False),
+        ("CAST(i.price AS VARCHAR)", "p.price", False),
+    ],
+)
+def test_a_decimal_cast_to_fewer_places_is_rounded(
+    shop: tuple[Any, OBQCValidator], key: str, value: str, repeats: bool
+) -> None:
+    """1.01 and 1.02 are both 1.0."""
+    connection, validator = shop
+    joined = (
+        "FROM prices p JOIN (SELECT price FROM sales GROUP BY price) i "
+        f"ON {key} = {value}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(p.amount) {joined}", "duckdb")
+    clean = result.is_valid and not result.fan_trap_findings
+    assert (rows > 2) is repeats and clean is not repeats
+
+
+@pytest.mark.parametrize(
+    ("more", "said"), [("0.00000001", "warns"), ("1", "passes"), ("1.0", "passes")]
+)
+def test_only_a_whole_number_is_exact_as_a_double(
+    shop: tuple[Any, OBQCValidator], more: str, said: str
+) -> None:
+    """1000000000 and 1000000000.00000001 are one DOUBLE."""
+    value = f"CASE WHEN line_id = 1 THEN 1000000000 ELSE 1000000000 + {more} END"
+    join = (
+        f"JOIN (SELECT {value} AS k FROM main.lines GROUP BY 1) i "
+        "ON i.k = CAST(o.order_id + 999999999 AS DOUBLE)"
+    )
+    assert _judge(shop, join) == (said == "warns", said)
+
+
+@pytest.mark.parametrize(
+    "tested",
+    [
+        "SEMI JOIN customers x ON x.customer_id = o.customer_id",
+        "SEMI JOIN customers x USING (customer_id)",
+        "SEMI JOIN customers X ON X.customer_id = o.customer_id AND EXISTS "
+        "(SELECT 1 FROM products p WHERE p.product_id = x.customer_id)",
+        "ANTI JOIN customers x ON x.customer_id = o.customer_id + 9",
+    ],
+)
+@pytest.mark.parametrize("last", [False, True])
+def test_a_name_a_semi_or_anti_join_used_may_be_used_again(
+    shop: tuple[Any, OBQCValidator], tested: str, last: bool
+) -> None:
+    connection, validator = shop
+    for relation, repeats in (
+        ("SELECT order_id FROM main.lines", True),
+        ("SELECT order_id FROM main.lines GROUP BY order_id", False),
+    ):
+        joins = [tested, "JOIN lines x ON x.order_id = o.order_id"]
+        joined = " ".join(reversed(joins) if last else joins)
+        with_ = f"WITH lines AS ({relation}) SELECT"
+        rows = connection.execute(
+            f"{with_} COUNT(*) FROM orders o {joined}"
+        ).fetchone()[0]
+        sql = f"{with_} SUM(o.total) FROM orders o {joined}"
+        assert (rows > 2) is repeats, sql
+        assert validator.validate(sql, "duckdb").is_valid is not repeats, sql
+
+
+@pytest.mark.parametrize(
+    ("rest", "said"),
+    [
+        ("WHERE p.product_id IS NOT NULL", "passes"),
+        ("WHERE p.label = 'p' AND o.total > 0", "passes"),
+        ("JOIN customers c ON c.customer_id = p.product_id", "passes"),
+        (
+            "LEFT JOIN customers c ON c.customer_id = p.product_id "
+            "WHERE c.name IS NOT NULL",
+            "passes",
+        ),
+        ("WHERE p.product_id > 0 OR o.total > 0", "blocks"),
+        ("WHERE COALESCE(p.product_id, 1) = 1", "blocks"),
+        ("WHERE p.label IS DISTINCT FROM 'p'", "blocks"),
+    ],
+)
+def test_a_left_join_the_query_requires_is_an_inner_one(
+    shop: tuple[Any, OBQCValidator], rest: str, said: str
+) -> None:
+    join = (
+        "LEFT JOIN (SELECT l.order_id, l.line_id FROM main.lines l "
+        f"JOIN main.orders b ON b.order_id = l.order_id) i ON {_ON} "
+        "LEFT JOIN products p ON p.product_id = i.line_id "
+        f"AND p.product_id = o.customer_id {rest}"
+    )
+    assert _judge(shop, join) == (said == "blocks", said)
+
+
+@pytest.mark.parametrize(
+    ("test", "said"),
+    [
+        ("i.n <> ALL ((SELECT 8))", "blocks"),
+        ("i.n = ANY (SELECT product_id FROM products)", "blocks"),
+        ("i.n = SOME ((SELECT product_id FROM products))", "blocks"),
+        ("i.n = ALL (SELECT 1 WHERE FALSE)", "blocks"),
+        ("i.n = ALL ((SELECT 1))", "passes"),
+        ("i.n = ANY (SELECT MAX(product_id) FROM products)", "passes"),
+        ("i.n <= ANY ((SELECT 1))", "passes"),
+    ],
+)
+def test_any_and_all_compare_with_each_value_of_a_query(
+    shop: tuple[Any, OBQCValidator], test: str, said: str
+) -> None:
+    join = f"JOIN {_NUMBERED} i ON {_ON} AND {test}"
+    assert _judge(shop, join) == (said == "blocks", said)
+
+
+def test_a_quantified_comparison_keeps_its_query(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    """One line per order, whatever it is compared with."""
+    relation = "SELECT order_id, MAX(line_id) AS n FROM main.lines GROUP BY 1"
+    for test in ("i.n <> ALL ((SELECT 8))", "i.n <> ALL (SELECT 8)"):
+        join = f"JOIN ({relation}) i ON {_ON} AND {test}"
+        assert _judge(shop, join) == (False, "passes")
