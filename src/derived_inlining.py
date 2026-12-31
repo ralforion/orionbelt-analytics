@@ -65,6 +65,7 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.schema import MappingSchema, normalize_name
 
 from .constant_values import (
+    DOUBLE_NUMBER,
     UNKNOWN,
     Held,
     any_of,
@@ -629,7 +630,7 @@ def _loosen_relations(
     """
     found: list[Missing] = []
     search_cases(tree)
-    _write_doubles(tree, dialect)
+    _mark_doubles(tree, dialect)
     mark_lossy(tree, keys_of)
     telling = telling_names(tree)
     for select in list(tree.find_all(exp.Select)):
@@ -651,17 +652,15 @@ def _loosen_relations(
     return found
 
 
-def _write_doubles(tree: exp.Expr, dialect: str) -> None:
-    """Cast the numbers of *tree* that *dialect* reads as a DOUBLE to one.
+def _mark_doubles(tree: exp.Expr, dialect: str) -> None:
+    """Mark the numbers of *tree* that *dialect* reads as a DOUBLE.
 
     ``9007199254740992.000000000000000000000000`` looks like a decimal, but in
     DuckDB two BIGINTs equal it.
     """
-    for number in list(tree.find_all(exp.Literal)):
-        if is_double(number, dialect) and not isinstance(
-            number.parent, (exp.Cast, exp.Limit, exp.Offset, exp.TableSample)
-        ):
-            number.replace(exp.cast(number.copy(), exp.DataType.Type.DOUBLE))
+    for number in tree.find_all(exp.Literal):
+        if is_double(number, dialect):
+            number.meta[DOUBLE_NUMBER] = True
 
 
 def _loosen_read(
