@@ -1074,11 +1074,29 @@ def _rules(select: exp.Select, anchor: str | None = None) -> list[_Rule]:
     return found + _rules_of(everywhere)
 
 
+#: On a SELECT while the rows its aggregates and windows read are judged: those
+#: QUALIFY leaves out are still among them.
+_ADDING_UP = "oba_adding_up"
+
+
+@contextmanager
+def adding_up(select: exp.Select) -> Iterator[None]:
+    """Judge the rows the aggregates of *select* read, not those it returns."""
+    select.meta[_ADDING_UP] = True
+    try:
+        yield
+    finally:
+        select.meta.pop(_ADDING_UP, None)
+
+
 def _of_groups(select: exp.Select) -> list[exp.Expr]:
-    """What HAVING and QUALIFY require of the columns, not of an aggregate."""
+    """What HAVING and QUALIFY require of the columns, not of an aggregate.
+
+    Of what aggregates and windows read, only HAVING does (:data:`_ADDING_UP`).
+    """
     outputs = {p.alias_or_name.lower(): p.unalias() for p in select.selects}
     found = []
-    for clause in ("having", "qualify"):
+    for clause in ("having",) if select.meta.get(_ADDING_UP) else ("having", "qualify"):
         for test in _conjuncts(select.args.get(clause)):
             held = exp.paren(test.copy())
             for column in list(held.find_all(exp.Column)):
@@ -2208,13 +2226,17 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
     """
     keys = group_keys(select)
     found: dict[Any, Reading] = {}
+    telling = _computed_or_tested(select.root())
+
+    def plain(name: str) -> bool:
+        return telling is not None and name not in telling
 
     def add(node: exp.Expr, reading: Reading) -> None:
-        # A hundred alike, or by other constants, are judged once.
+        # A hundred alike, as those of a pivot, are judged once.
         same = (
             tuple(sorted(tuple(sorted(refs)) for refs in reading.each)),
             tuple(reading.keys),
-            tuple(map(_shape, reading.where)),
+            tuple(_shape(test, plain) for test in reading.where),
         )
         if same not in found and len(found) >= _MOST_FILTERS and reading.where:
             # As if of all rows, which no more than blocks what may be right.
@@ -2262,19 +2284,58 @@ def _counts_distinct(node: exp.Expr) -> bool:
     return isinstance(node, exp.Count) and is_distinct(node)
 
 
-def _shape(test: exp.Expr) -> exp.Expr:
-    """*test* with any constant a column equals as one: = 1 fixes it as = 2 does."""
-    if isinstance(test, exp.EQ) and isinstance(test.expression, exp.Literal):
+def _shape(test: exp.Expr, plain: Callable[[str], bool]) -> exp.Expr:
+    """*test* with the constant a *plain* column equals as any one.
+
+    ``p.id = 1`` leaves as many rows as ``p.id = 2``, but ``p.n = 1`` of
+    ``COUNT(*) AS n`` tells how many there are.
+    """
+    if (
+        isinstance(test, exp.EQ)
+        and isinstance(test.this, exp.Column)
+        and isinstance(test.expression, exp.Literal)
+        and plain(test.this.name.lower())
+    ):
         test = test.copy()
         test.expression.set("this", "0")
     return test
 
 
+def _computed_or_tested(tree: exp.Expr) -> set[str] | None:
+    """The names in *tree* of which one value may tell more than another.
+
+    Of what an output computes, and what is tested outside the aggregates: in
+    ``ON p.id = 1 OR p.line = 1`` one id fixes the line. None if it is any.
+    """
+    if tree.find(exp.SetOperation) is not None:
+        return None  # Its outputs have the names of the first query only.
+    found = {
+        name.name.lower()
+        for alias in tree.find_all(exp.TableAlias)
+        for name in alias.args.get("columns") or []
+    }
+    for select in tree.find_all(exp.Select):
+        for output in select.selects:
+            value = output.unalias()
+            name = output.alias_or_name.lower()
+            if not isinstance(value, exp.Column) or value.name.lower() != name:
+                found.add(name)
+        clauses = [select.args.get(arg) for arg in ("where", "having", "qualify")]
+        for join in select.args.get("joins") or []:
+            clauses.append(join.args.get("on"))
+            clauses.append(join.args.get("match_condition"))
+            found |= {name.name.lower() for name in join.args.get("using") or []}
+        for clause in clauses:
+            if isinstance(clause, exp.Expr):
+                found |= {c.name.lower() for c in clause.find_all(exp.Column)}
+    return found
+
+
 def _required_by(node: exp.Expr) -> list[exp.Expr]:
     """What is true of each row aggregate *node* adds something up of.
 
-    Its FILTER, and the one condition of ``SUM(CASE WHEN p.id = 1 THEN o.total
-    ELSE 0 END)``. Not what is asked of an aggregate or a window.
+    Its FILTER, and the condition of ``SUM(CASE WHEN p.id = 1 THEN o.total ELSE
+    0 END)``. Not what is asked of an aggregate or a window.
     """
     found: list[exp.Expr] = []
     held, parent = node, node.parent
@@ -2282,26 +2343,50 @@ def _required_by(node: exp.Expr) -> list[exp.Expr]:
         if isinstance(parent, exp.Filter):
             found += _conjuncts(parent.expression)
         held, parent = parent, parent.parent
-    value = node.this
-    while isinstance(value, (exp.Paren, exp.Cast)):
-        value = value.this
-    test: exp.Expr | None = None
-    otherwise: exp.Expr | None = None
-    if isinstance(value, exp.Case) and value.this is None:
-        if len(value.args["ifs"]) == 1:
-            test, otherwise = value.args["ifs"][0].this, value.args.get("default")
-    elif isinstance(value, exp.If):
-        test, otherwise = value.this, value.args.get("false")
-    if otherwise is not None:
-        constant = value_of(otherwise)
-        nothing = constant is None or (isinstance(node, exp.Sum) and constant == 0)
-        test = test if nothing else None
-    found += _conjuncts(test)
+    for test in _to_count(node.this, isinstance(node, exp.Sum)):
+        found += _conjuncts(test)
     return [
         part.expression if isinstance(part, exp.Where) else part
         for part in found
         if part.find(exp.AggFunc, exp.Window) is None
     ]
+
+
+def _to_count(value: exp.Expr | None, summed: bool) -> list[exp.Expr]:
+    """What is true where *value* is no NULL, nor zero if it is *summed*."""
+
+    def is_nothing(part: exp.Expr | None) -> bool:
+        constant = None if part is None else value_of(part)
+        return constant is None or (summed and constant is not UNKNOWN and not constant)
+
+    if isinstance(value, (exp.Paren, exp.Neg)):
+        return _to_count(value.this, summed)
+    if isinstance(value, exp.Cast):
+        held = value.this.unnest()
+        return (
+            [held] if summed and isinstance(held, _TESTS) else _to_count(held, summed)
+        )
+    if isinstance(value, exp.Mul):
+        return [
+            test
+            for factor in (value.this, value.expression)
+            for test in _to_count(factor, summed)
+        ]
+    if isinstance(value, exp.Coalesce) and all(map(is_nothing, value.expressions)):
+        return _to_count(value.this, summed)
+    if isinstance(value, exp.If):
+        ifs, otherwise = [value], value.args.get("false")
+    elif isinstance(value, exp.Case):
+        ifs, otherwise = value.args["ifs"], value.args.get("default")
+    else:
+        return []
+    returning = [branch for branch in ifs if not is_nothing(branch.args.get("true"))]
+    if len(returning) != 1 or not is_nothing(otherwise):
+        return []
+    test = returning[0].this
+    if isinstance(value, exp.Case) and value.this is not None:
+        test = exp.EQ(this=value.this.copy(), expression=test.copy())
+    return [test, *_to_count(returning[0].args.get("true"), summed)]
 
 
 @contextmanager
