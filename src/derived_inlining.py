@@ -103,6 +103,7 @@ from .group_grain import (
 from .null_logic import may_hold, opened, quantifier_of
 from .relation_rows import (
     REPEATS_NONE,
+    UNMATCHED,
     KeysOf,
     Missing,
     Reading,
@@ -110,13 +111,13 @@ from .relation_rows import (
     doubled,
     group_keys,
     is_picked,
-    is_repeated,
     left_open,
     loosen,
     mark_lossy,
     matches_one,
     measured,
     readings,
+    repeated_by,
     returns_one_row,
     tests,
 )
@@ -633,6 +634,7 @@ def _loosen_relations(
                 right = (join.side or "").upper() == "RIGHT"
                 for relation in before if right else [join.this]:
                     relation.meta[REPEATS_NONE] = True
+                    relation.meta[UNMATCHED] = True
         counting = readings(select, keys_of)
         if counting:
             _loosen_read(select, {}, counting, keys_of, found, sure)
@@ -657,15 +659,21 @@ def _loosen_read(
     outside = tests(select)
     repeated = any(_is_mark(join) for join in select.args.get("joins") or [])
     for relation in _relation_holders_read(select):
-        if not isinstance(relation, exp.Subquery) or relation.meta.get(REPEATS_NONE):
+        if not isinstance(relation, exp.Subquery) or relation.meta.get(UNMATCHED):
             continue
         name = relation.alias_or_name.lower()
         left, fixed = _left_open_of(
             select, relation, given.get(name, set()), counting, keys_of
         )
-        own = any(is_repeated(select, relation, r, keys_of) for r in counting)
-        if own:
-            left = Missing(certain=True)
+        if relation.meta.get(REPEATS_NONE):
+            left = Missing()
+        own = Missing()
+        for reading in counting:
+            by = repeated_by(select, relation, reading, keys_of)
+            own.columns |= by.columns
+            own.certain |= by.certain
+        if own and not (left and left.certain):
+            left = own
         if left is None:
             continue
         if repeated:
@@ -681,7 +689,16 @@ def _loosen_read(
         }
         counted = {ref for reading in counting for ref in reading.counted}
         left.doubled = doubled(select, relation, left, counted)
-        loosen(relation, read, is_picked(relation, outside), own)
+        loosen(relation, read, is_picked(relation, outside), bool(own))
+        if (
+            own
+            and isinstance(relation.parent, exp.Join)
+            and matches_one(relation.parent)
+        ):
+            # Its rows are repeated, whichever the join picks: as an ordinary
+            # one, a relation of several tables can be written in.
+            for arg in ("method", "kind", "side"):
+                relation.parent.set(arg, None)
         found.append(left)
         inner = relation.this
         if isinstance(inner, exp.Select):
