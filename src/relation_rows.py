@@ -39,7 +39,14 @@ from typing import Any
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
-from .constant_values import UNKNOWN, is_volatile, kind_of, row_limit, value_of
+from .constant_values import (
+    UNKNOWN,
+    is_volatile,
+    kind_of,
+    row_limit,
+    span,
+    value_of,
+)
 from .group_grain import ONE_READ, ROW_GENERATORS
 from .null_logic import opened, quantifier_of, stating
 from .relation_uses import settling
@@ -113,20 +120,23 @@ def _bare(node: exp.Expr) -> exp.Expr:
     return node
 
 
-#: On a cast or a COALESCE, that two values of what it is given may be one.
+#: On a cast, a COALESCE or a sum, that two values of what it is given may be one.
 _LOSSY = "oba_lossy"
 
 
 def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
     """Mark what of *tree* may make one value of two: ``order_id::FLOAT``."""
-    for node in tree.find_all(exp.Cast, exp.Coalesce):
+    for node in tree.find_all(exp.Cast, exp.Coalesce, exp.Add, exp.Sub):
         if _is_lossy(node, keys_of):
             node.meta[_LOSSY] = True
     for test in tree.find_all(*_EQUATING):
         # One of a range too: a >= b beside a <= b is a = b.
         ranges = isinstance(test, (exp.GTE, exp.LTE))
-        pairs = [(test.this, test.expression)] if ranges else _equated(test)
-        sides = [side for pair in pairs for side in pair]
+        if ranges:
+            compared = _one_compared(test.this), _one_compared(test.expression)
+            sides = [side for side in compared if side is not None]
+        else:
+            sides = [side for pair in _equated(test) for side in pair]
         for own, other in zip(sides, sides[1:] + sides[:1], strict=True):
             failing = (
                 isinstance(test, exp.NullSafeEQ)
@@ -149,7 +159,7 @@ _ROUNDS = "oba_rounds"
 def _unshifted(node: exp.Expr) -> exp.Expr:
     """*node* without a whole number added: ``month + 1`` is another per month."""
     node = _bare(node)
-    while isinstance(node, (exp.Add, exp.Sub)):
+    while isinstance(node, (exp.Add, exp.Sub)) and not node.meta.get(_LOSSY):
         if _is_whole_number(node.expression):
             node = _bare(node.this)
         elif isinstance(node, exp.Add) and _is_whole_number(node.this):
@@ -297,6 +307,9 @@ _KEEP_KIND = (
 
 def _values_of(node: exp.Expr) -> list[exp.Expr]:
     """What *node* may return, or works its value out of: not its conditions."""
+    if isinstance(node, exp.SetOperation):
+        legs = (node.this.unnest(), node.expression.unnest())
+        return [value for leg in legs for value in _values_of(leg)]
     if isinstance(node, exp.Query):
         return [output.unalias() for output in node.selects[:1]]
     if isinstance(node, exp.Case):
@@ -304,12 +317,19 @@ def _values_of(node: exp.Expr) -> list[exp.Expr]:
         values.append(node.args.get("default"))
     elif isinstance(node, exp.If):
         values = [node.args.get("true"), node.args.get("false")]
+    elif isinstance(node, exp.Nullif):
+        values = [node.this]  # The other is only compared with it.
     else:
         values = list(node.iter_expressions())
     return [value for value in values if isinstance(value, exp.Expr)]
 
 
 def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
+    if isinstance(node, (exp.Add, exp.Sub)):
+        # 1e-8 + 1 and 2e-8 + 1 are one FLOAT, '1' + 1 and '01' + 1 one number.
+        whole = _is_whole_number(node.expression)
+        added_to = _held(node.this if whole else node.expression, keys_of)
+        return added_to in ("float", "double", "approx", "text", "")
     column = _stored(node.this, keys_of)
     held, name = column if column is not None else (None, "")
     if isinstance(node, exp.Coalesce):
@@ -940,7 +960,8 @@ def returns_one_row(query: exp.Expr) -> bool:
     query = opened(query)
     if not isinstance(query, exp.Select) or not _is_single(query):
         return False
-    if any(output.find(*ROW_GENERATORS) for output in query.selects):
+    made = [node for output in query.selects for node in _generators(output)]
+    if made and not any(map(_makes_a_row, made)):
         return False  # UNNEST([]) returns none.
     allowed = {"expressions", "kind"}
     if aggregates(query):
@@ -1103,10 +1124,46 @@ def _generates(node: exp.Expr) -> bool:
 
     Not one in a query inside.
     """
-    return any(
-        isinstance(part, ROW_GENERATORS) and not part.meta.get(ONE_READ)
+    return any(not part.meta.get(ONE_READ) for part in _generators(node))
+
+
+def _generators(node: exp.Expr) -> list[exp.Expr]:
+    """The row generators of *node*, not those in a query inside."""
+    return [
+        part
         for part in node.walk(prune=lambda n: isinstance(n, exp.Query))
-    )
+        if isinstance(part, ROW_GENERATORS)
+    ]
+
+
+def _makes_a_row(generator: exp.Expr) -> bool:
+    """Whether *generator* is written to make a row: ``UNNEST([a, b])``."""
+    if isinstance(generator, exp.ExplodingGenerateSeries):
+        ends = span(generator)
+        return ends is not None and ends[0] <= ends[1]
+    if isinstance(generator, exp.Explode) and not generator.expressions:
+        held = generator.this
+    elif isinstance(generator, exp.Unnest) and len(generator.expressions) == 1:
+        held = generator.expressions[0]
+    else:
+        return False
+    while isinstance(held, (exp.Paren, exp.Cast)):
+        held = held.this
+    if isinstance(held, exp.Array):
+        # Not ARRAY(SELECT ...), nor [[]], of which PostgreSQL makes none.
+        several = (exp.Comprehension, exp.Star, exp.Columns, exp.Array)
+        return any(
+            not isinstance(element, exp.Query) and element.find(*several) is None
+            for element in held.expressions
+        )
+    if isinstance(held, exp.GenerateSeries) and held.args.get("step"):
+        step = value_of(held.args["step"])
+        if not isinstance(step, Decimal) or step <= 0:
+            return False
+        held = held.copy()
+        held.set("step", None)
+    ends = span(held)
+    return ends is not None and ends[0] <= ends[1]
 
 
 def _missing(
