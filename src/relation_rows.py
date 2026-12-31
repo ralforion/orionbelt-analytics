@@ -156,13 +156,53 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
         return False
     by = _held(other, keys_of)
     of = _held(own, keys_of)
+    of = _KINDS.get(of, of) if of not in ("float", "double") else of
     if by in ("float", "approx"):
         return of not in ("float", "double", "approx")
     if by == "double":
-        column = _stored(own, keys_of)
-        small = column is not None and column[1] in column[0].small
-        return of == "text" or (of.startswith("exact") and not small)
+        exact = of in ("float", "double", "approx") or _is_small(own, keys_of)
+        return not exact
     return of == "text" and (by == "decimal" or by.startswith(("int", "exact")))
+
+
+def _is_small(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
+    """Whether *node* is an integer a DOUBLE holds, whichever it is."""
+    node = node.unnest()
+    if depth > _MAX_DEPTH:
+        return False
+    if isinstance(node, exp.Column):
+        column = _stored(node, keys_of)
+        if column is not None:
+            return column[1] in column[0].small
+        read = _outputs_read(node)
+        return bool(read) and all(_is_small(n, keys_of, depth + 1) for n in read)
+    if isinstance(node, exp.Cast):
+        return node.to.this in _SMALL_TYPES or (
+            kind_of(node) == "int" and _is_small(node.this, keys_of, depth + 1)
+        )
+    if isinstance(node, (exp.Count, exp.RowNumber, exp.Rank, exp.DenseRank)):
+        return True
+    if isinstance(node, exp.Literal):
+        value = value_of(node)
+        return isinstance(value, Decimal) and abs(value) < 2**31
+    if isinstance(node, (exp.Add, exp.Sub, *_KEEP_KIND)):
+        parts = _values_of(node)
+        return bool(parts) and all(_is_small(n, keys_of, depth + 1) for n in parts)
+    return False
+
+
+#: Integer types of 32 bits at most, whatever a database calls them.
+_SMALL_TYPES = frozenset(
+    {
+        exp.DataType.Type.INT,
+        exp.DataType.Type.UINT,
+        exp.DataType.Type.MEDIUMINT,
+        exp.DataType.Type.SMALLINT,
+        exp.DataType.Type.USMALLINT,
+        exp.DataType.Type.TINYINT,
+        exp.DataType.Type.UTINYINT,
+    }
+)
 
 
 def _held(node: exp.Expr, keys_of: KeysOf) -> str:
@@ -180,6 +220,9 @@ def _held(node: exp.Expr, keys_of: KeysOf) -> str:
     if isinstance(node, _APPROXIMATE):
         return "double"
     kinds = [_held(part, keys_of) for part in _values_of(node)]
+    if isinstance(node, exp.Div) and not node.args.get("typed"):
+        # A quotient of two integers is no integer, but where / divides them so.
+        return "float" if "float" in kinds and "double" not in kinds else "double"
     # A FLOAT beside a DOUBLE is made one; a call may return either.
     merges = isinstance(node, (exp.Binary, exp.Case, exp.If, exp.Coalesce))
     order = ("double", "approx", "float") if merges else ("float", "approx", "double")
@@ -237,8 +280,9 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     if to == "float":
         return True
     if to == "double":
-        small = held is not None and name in held.small
-        return of == "text" or (of.startswith("exact") and not small)
+        return of not in ("approx", "boolean", "date") and not _is_small(
+            node.this, keys_of
+        )
     if to in ("int", "decimal"):
         # 1.01 and 1.02 are one integer, '1' and '01' one number.
         return of in ("text", "approx") or (to == "int" and "," in of)
@@ -1239,6 +1283,8 @@ def _apart(
     a, b = _constant(one.expression, kind), _constant(two.expression, kind)
     if a is None or b is None:
         return []
+    if a != b and _as_compared(a, kind) == _as_compared(b, kind):
+        return []  # One value to some databases, two to others.
     holds = _HOLDS[type(one)], _HOLDS[type(two)]
     # Below the lower, at it, between them, at the higher, above it.
     if a == b:
@@ -1253,18 +1299,25 @@ def _apart(
 
 
 def _constant(node: exp.Expr, kind: str) -> Any:
-    """The constant *node* as a column of *kind* is compared with it, or None."""
+    """The constant *node* if a column of *kind* is compared with it as such."""
     value = value_of(node)
-    if kind == "text" and isinstance(value, str):
-        return value.strip().casefold()
-    if kind == "date" and isinstance(value, str):
-        return value if _ISO_DAY.fullmatch(value) else None
+    if isinstance(value, str):
+        iso = kind == "date" and _ISO_DAY.fullmatch(value)
+        return value if kind == "text" or iso else None
     if not isinstance(value, Decimal) or kind_of(node) not in ("int", "decimal"):
         return None
-    if kind.startswith("exact"):
-        return value
-    # As a FLOAT, two numbers may be one.
-    return _as_float(value) if kind in ("float", "double", "approx") else None
+    numbers = kind.startswith("exact") or kind in ("float", "double", "approx")
+    return value if numbers else None
+
+
+def _as_compared(value: Any, kind: str) -> Any:
+    """What constant *value* may be beside a column of *kind*, at its coarsest.
+
+    A collation may ignore case and spaces, and a FLOAT has 24 bits.
+    """
+    if isinstance(value, str):
+        return value.strip().casefold() if kind == "text" else value
+    return value if kind.startswith("exact") else _as_float(value)
 
 
 _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
