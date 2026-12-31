@@ -1257,7 +1257,8 @@ def _equalities(
     A column equal to a scalar subquery is one value per value of the outer
     column the subquery reads, and a constant when it reads none: the latest
     payment of an order, ``p.id = (SELECT MAX(p2.id) ... WHERE p2.order_id =
-    o.id)``, is one payment per order.
+    o.id)``, is one payment per order. When it reads several columns of one
+    table, it is one value per key of that table.
 
     A value fixes a column only when it is of the column's own kind. Any
     other is cast, and a cast can make two keys equal to one value: '1' and
@@ -1309,8 +1310,15 @@ def _equalities(
                 value_kind = _value_kind(value.parent, catalog, dialect)
             else:
                 continue
-            if sources is None or len(sources) > 1:
+            if sources is None:
                 return
+            if len(sources) > 1:
+                # Several columns of one row: its key fixes them all.
+                of = {alias for alias, _ in sources}
+                own_key = names.tables[sources[0][0]][1].primary_key
+                if len(of) > 1 or len(own_key) != 1:
+                    return
+                sources = [(sources[0][0], column) for column in own_key]
             if not common_kind({kind(ref), value_kind}):
                 return
             # The outer column a subquery reads fixes its value only if equal

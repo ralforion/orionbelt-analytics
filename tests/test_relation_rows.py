@@ -22,16 +22,19 @@ COLUMNS = {
     "products": ["product_id", "label"],
     "orders": ["order_id", "customer_id", "status", "total"],
     "lines": ["line_id", "order_id", "product_id", "qty"],
-    "scales": ["scale_id", "weight", "amount"],
+    "scales": ["scale_id", "weight", "amount", "width"],
     "loads": ["load_id", "scale_id"],
+    "accounts": ["account_id", "funds"],
+    "entries": ["entry_id", "account_id"],
 }
 FOREIGN = {
     "orders": {"customer_id": "customers"},
     "lines": {"order_id": "orders", "product_id": "products"},
     "loads": {"scale_id": "scales"},
+    "entries": {"account_id": "accounts"},
 }
 TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
-TYPES["weight"] = "FLOAT"
+TYPES |= {"weight": "FLOAT", "width": "DOUBLE", "account_id": "BIGINT"}
 
 
 @pytest.fixture(scope="module")
@@ -49,8 +52,14 @@ def shop() -> tuple[Any, OBQCValidator]:
         CREATE TABLE lines (line_id INT PRIMARY KEY, order_id INT, product_id INT,
                             qty INT);
         INSERT INTO lines VALUES (1, 1, 1, 1), (2, 1, 2, 1), (3, 1, 2, 2), (4, 2, 1, 1);
-        CREATE TABLE scales (scale_id INT PRIMARY KEY, weight FLOAT, amount INT);
+        CREATE TABLE scales (scale_id INT PRIMARY KEY, weight FLOAT, amount INT,
+                             width DOUBLE);
+        INSERT INTO scales VALUES (1, 1, 10, 16777217);
         CREATE TABLE loads (load_id INT PRIMARY KEY, scale_id INT);
+        CREATE TABLE accounts (account_id BIGINT PRIMARY KEY, funds INT);
+        INSERT INTO accounts VALUES (9007199254740992, 30), (9007199254740993, 30);
+        CREATE TABLE entries (entry_id INT PRIMARY KEY, account_id BIGINT);
+        INSERT INTO entries VALUES (1, 9007199254740992), (2, 9007199254740993);
         """)
     tables = []
     for table, columns in COLUMNS.items():
@@ -627,15 +636,140 @@ def test_a_relation_of_joins_is_judged_beside_a_scalar_subquery(
     assert said == verdict and repeats is (verdict == "blocks")
 
 
+_OF_ORDER = "FROM main.lines z WHERE z.order_id = o.order_id"
+
+
+@pytest.mark.parametrize("outputs", ["", "DISTINCT "])
+@pytest.mark.parametrize(
+    "test",
+    [
+        "i.qty = 1",
+        "i.qty = (SELECT 1)",
+        "i.qty = (SELECT MIN(product_id) FROM main.products)",
+        "i.qty <= (SELECT 2)",
+        f"i.line_id >= (SELECT MIN(z.line_id) {_OF_ORDER})",
+        f"i.line_id <> (SELECT MIN(z.line_id) {_OF_ORDER} AND o.total > 0)",
+        "i.line_id IN (SELECT line_id FROM main.lines)",
+        "EXISTS (SELECT 1 FROM main.lines l WHERE l.line_id = i.line_id)",
+        # The subquery's l is not the relation's.
+        "i.line_id = (SELECT MAX(l.line_id) FROM main.lines l "
+        "WHERE l.line_id = i.line_id)",
+        "EXISTS (SELECT 1 FROM (SELECT l.line_id FROM main.lines l) l "
+        "WHERE l.line_id = i.line_id)",
+    ],
+)
+def test_a_subquery_in_a_condition_hides_no_relation_of_joins(
+    shop: tuple[Any, OBQCValidator], outputs: str, test: str
+) -> None:
+    relation = (
+        f"SELECT {outputs}l.order_id, l.line_id, l.qty FROM main.lines l "
+        "JOIN main.orders b ON b.order_id = l.order_id"
+    )
+    join = f"JOIN ({relation}) i ON {_ON} AND {test}"
+    assert _judge(shop, join) == (True, "blocks")
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "repeats"),
+    [
+        ("status = 's'", "status <> 'S'", True),
+        ("status = 's'", "status <> ' s '", True),
+        ("status = 's'", "status <> 's'", False),
+        ("status = 's'", "status = 't'", False),
+    ],
+)
+def test_a_union_split_by_a_text_is_split_by_it_as_written(
+    shop: tuple[Any, OBQCValidator], one: str, other: str, repeats: bool
+) -> None:
+    """Whether a database ignores case or not."""
+    sides = [f"SELECT order_id FROM main.orders WHERE {t}" for t in (one, other)]
+    repeated, said = _judge(shop, _union(*sides, " ALL"))
+    assert repeated is repeats and (said == "passes") is not repeats
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "repeats"),
+    [
+        ("width < 16777218", "width >= 16777217", True),
+        ("width <= 16777217", "width > 16777216", True),
+        ("width < 16777217", "width >= 16777217", False),
+        ("width < 5", "width >= 5", False),
+    ],
+)
+def test_a_union_split_by_a_double_is_split_as_a_double(
+    shop: tuple[Any, OBQCValidator], one: str, other: str, repeats: bool
+) -> None:
+    connection, validator = shop
+    sides = [f"SELECT scale_id FROM main.scales WHERE {t}" for t in (one, other)]
+    union = " UNION ALL ".join(sides)
+    joined = f"FROM scales w JOIN ({union}) i ON i.scale_id = w.scale_id"
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(w.amount) {joined}", "duckdb")
+    clean = result.is_valid and not result.fan_trap_findings
+    assert (rows > 1) is repeats and clean is not repeats
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "repeats"),
+    [
+        ("account_id", "a.account_id", False),
+        ("account_id", "a.account_id + 0", False),
+        ("account_id", "a.account_id / 1", True),
+        ("account_id", "a.account_id::DOUBLE", True),
+        ("CAST(account_id AS BIGINT)", "a.account_id::DOUBLE", True),
+        ("account_id + 0", "a.account_id / 1", True),
+        ("MAX(account_id)", "a.account_id / 1", True),
+    ],
+)
+def test_a_long_key_compared_with_a_double_warns(
+    shop: tuple[Any, OBQCValidator], key: str, value: str, repeats: bool
+) -> None:
+    """2^53 and 2^53 + 1 are one DOUBLE."""
+    connection, validator = shop
+    joined = (
+        f"FROM accounts a JOIN (SELECT {key} AS k FROM entries GROUP BY "
+        f"{'account_id' if 'MAX' in key else 1}) i ON i.k = {value}"
+    )
+    rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+    result = validator.validate(f"SELECT SUM(a.funds) {joined}", "duckdb")
+    clean = result.is_valid and not result.fan_trap_findings
+    assert (rows > 2) is repeats and clean is not repeats
+
+
+@pytest.mark.parametrize("kind", ["JOIN", "LEFT JOIN"])
+@pytest.mark.parametrize("output", ["", ", MAX(p.label)", ", MAX(j.line_id)"])
+def test_what_a_left_join_compares_narrows_no_relation_before_it(
+    shop: tuple[Any, OBQCValidator], kind: str, output: str
+) -> None:
+    """One line per order has its customer's number: the others stay as well."""
+    connection, validator = shop
+    relation = (
+        "(SELECT l.order_id, l.line_id FROM main.lines l "
+        "JOIN main.orders b ON b.order_id = l.order_id)"
+    )
+    second = f"{relation} j" if "j." in output else "products p"
+    key = "j.line_id" if "j." in output else "p.product_id"
+    for shown in {output, ""}:
+        joined = (
+            f"FROM orders o {kind} {relation} i ON {_ON} LEFT JOIN {second} "
+            f"ON {key} = i.line_id AND {key} = o.customer_id"
+        )
+        rows = connection.execute(f"SELECT COUNT(*) {joined}").fetchone()[0]
+        assert rows == 4
+        sql = f"SELECT SUM(o.total){shown} {joined}"
+        assert not validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize("also", ["", " AND o.total > 0 AND o.customer_id > 0"])
 @pytest.mark.parametrize("where", ["", " WHERE l.qty > 0"])
 def test_a_scalar_subquery_that_picks_one_row_of_a_relation_passes(
-    shop: tuple[Any, OBQCValidator], where: str
+    shop: tuple[Any, OBQCValidator], where: str, also: str
 ) -> None:
     """The last line of each order, read through a relation of joins."""
     relation = (
         "SELECT l.order_id, l.line_id FROM main.lines l "
         f"JOIN main.orders b ON b.order_id = l.order_id{where}"
     )
-    last = "SELECT MAX(z.line_id) FROM main.lines z WHERE z.order_id = o.order_id"
+    last = f"SELECT MAX(z.line_id) {_OF_ORDER}{also}"
     join = f"JOIN ({relation}) i ON {_ON} AND i.line_id = ({last})"
     assert _judge(shop, join) == (False, "passes")

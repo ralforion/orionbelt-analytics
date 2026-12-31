@@ -266,14 +266,15 @@ def inlined(
             continue
         try:
             _expand_ctes(tree)
+            _plain_scalars(tree)
+            _names_apart(tree, dialect)
             these: list[exp.Expr] = []
 
             def judged(variant: exp.Expr, these: list[exp.Expr] = these) -> None:
                 written_in = _written_in(variant, dialect)
                 these.append(written_in)
                 inner = _outer_joins_inner(written_in, dialect, required)
-                if inner is not None:
-                    these.append(_written_in(inner, dialect))
+                these += [_written_in(each, dialect) for each in inner]
                 if keys_of is not None:
                     these += _loosened(written_in, dialect, kinds, required, keys_of)
 
@@ -290,13 +291,10 @@ def inlined(
                 _union_variants(tree, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
                 # As it is as well: what a scalar subquery joins is judged there.
-                for read in (variant, _without_scalars(variant)):
-                    if read is None:
-                        continue
-                    plain = _without_compared_scalars(read)
-                    judged(read)
-                    if plain is not None:
-                        judged(plain)
+                without = _without_scalars(variant)
+                judged(variant)
+                if without is not None:
+                    judged(without)
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -349,63 +347,64 @@ def _loosened(
     return sure + _marked_open(every, open_)
 
 
-def _without_compared_scalars(tree: exp.Expr) -> exp.Expr | None:
-    """A copy of *tree* without the scalar subqueries its joins compare with.
+#: What reads a query in brackets as rows, not as one value.
+_NOT_SCALAR = (
+    exp.From,
+    exp.Join,
+    exp.SetOperation,
+    exp.Subquery,
+    exp.In,
+    exp.Any,
+    exp.All,
+    exp.Exists,
+    exp.Lateral,
+    exp.CTE,
+)
 
-    None if none is compared with a column of a relation of joins and reads
-    one outside it. ``i.order_id = (SELECT o.order_id)`` joins as ``i.order_id
-    = o.order_id`` does, but sqlglot writes no such relation in beside a query
-    in ``ON``. Any other is a value of the columns it reads: the column stands
-    for it, or arithmetic of several. A table's own is left: ``p.id = (SELECT MAX(q.id)
-    ...)`` may keep one row of it.
-    """
 
-    def compared(of: exp.Expr) -> list[tuple[exp.Subquery, list[exp.Column]]]:
-        found = []
-        for join in of.find_all(exp.Join):
-            select = join.find_ancestor(exp.Select)
-            joined = {
-                relation.alias_or_name.lower()
-                for relation in (
-                    _relation_holders_read(select) if select is not None else []
-                )
-                if isinstance(relation, exp.Subquery)
-                and any(q.args.get("joins") for q in relation.find_all(exp.Select))
-            }
-            for test in conjuncts(join.args.get("on")):
-                if not isinstance(test, exp.EQ):
-                    continue
-                for side, other in (
-                    (test.this, test.expression),
-                    (test.expression, test.this),
-                ):
-                    if isinstance(side, exp.Subquery) and any(
-                        column.table.lower() in joined
-                        for column in other.find_all(exp.Column)
-                    ):
-                        columns = columns_read(side)
-                        if columns:
-                            found.append((side, columns))
-        return found
-
-    if not compared(tree):
-        return None
-    copied = tree.copy()
-    for query, columns in compared(copied):
+def _plain_scalars(tree: exp.Expr) -> None:
+    """Write ``(SELECT o.order_id)`` in *tree* as o.order_id."""
+    for query in list(tree.find_all(exp.Subquery)):
         select = query.unnest()
         if (
             isinstance(select, exp.Select)
+            and query.is_wrapper
+            and not isinstance(query.parent, _NOT_SCALAR)
             and {arg for arg, v in select.args.items() if v} <= {"expressions", "kind"}
             and len(select.selects) == 1
+            and select.selects[0].find(
+                exp.AggFunc, exp.Window, exp.Query, *ROW_GENERATORS
+            )
+            is None
+            and query.parent is not None
         ):
             query.replace(exp.paren(select.selects[0].unalias().copy()))
-            continue
-        value: exp.Expr = columns[0].copy()
-        for column in columns[1:]:
-            if column != columns[0]:
-                value = exp.Mod(this=value, expression=column.copy())
-        query.replace(exp.paren(value, copy=False))
-    return copied
+
+
+def _names_apart(tree: exp.Expr, dialect: str) -> None:
+    """Free the names a relation brings along in its reader's conditions.
+
+    ``i.line_id = (SELECT MAX(l.line_id) FROM lines l WHERE l.line_id =
+    i.line_id)``: with i written in as its own ``lines l``, sqlglot would let
+    the subquery read its own line for the relation's.
+    """
+    for select in tree.find_all(exp.Select):
+        joins = select.args.get("joins") or []
+        from_ = _arg(select, "from")
+        read = [from_.this] if from_ is not None else []
+        read += [join.this for join in joins]
+        brought = {
+            relation.alias_or_name.lower()
+            for derived in read
+            if isinstance(derived, exp.Subquery)
+            for relation in derived.this.find_all(exp.Table, exp.Subquery)
+            if relation.alias_or_name
+        }
+        where = select.args.get("where")
+        for condition in (where, *(join.args.get("on") for join in joins)):
+            if condition is not None and condition.find(exp.Query) is not None:
+                for name in sorted(brought):
+                    _free_alias(condition, name, dialect)
 
 
 def _reads_union_all(tree: exp.Expr) -> bool:
@@ -459,15 +458,13 @@ def _loosened_by(
             certain |= any(one.certain for one in left)
             twice |= {one.doubled for one in left if one.doubled}
             open_ |= {c for one in left if not one.certain for c in one.columns}
-            changed = _without_compared_scalars(changed) or changed
             for each in islice(
                 _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
                 written = _written_in(each, dialect)
                 loosened.append(written)
                 inner = _outer_joins_inner(written, dialect, required)
-                if inner is not None:
-                    loosened.append(_written_in(inner, dialect))
+                loosened += [_written_in(each, dialect) for each in inner]
         if not loosened:
             break
         judged = loosened[:MAX_VARIANTS]
@@ -707,8 +704,8 @@ def _show_pairing(tree: exp.Expr) -> None:
 
 def _outer_joins_inner(
     tree: exp.Expr, dialect: str = "", required: Required | None = None
-) -> exp.Expr | None:
-    """A copy of *tree* whose outer joins beside a relation of joins are inner.
+) -> list[exp.Expr]:
+    """Copies of *tree* whose outer joins beside a relation of joins are inner.
 
     sqlglot writes no relation in across an outer join -- one joined
     ``LEFT``, or in ``FROM`` before a ``RIGHT`` or ``FULL`` join -- and one
@@ -720,8 +717,14 @@ def _outer_joins_inner(
     so the query with those outer joins inner repeats a table's rows where
     the query does: it is judged too. Only a relation that keeps its rows
     and joins tables counts (:func:`_joins_tables`), and no join
-    the query keeps only the unmatched rows of (:func:`_anti_join`). None
+    the query keeps only the unmatched rows of (:func:`_anti_join`). Empty
     where no SELECT has one.
+
+    What a ``LEFT`` join compares narrows no row before it, and inner it
+    would: ``LEFT JOIN products p ON p.id = i.line_id AND p.id = o.item``
+    looked like one line per order. So in further copies the other ``LEFT``
+    joins stay as they are; and those after a relation, if nothing else reads
+    them, are left out, one relation of joins after another.
     """
 
     def flipped(select: exp.Select) -> list[exp.Join]:
@@ -747,14 +750,59 @@ def _outer_joins_inner(
             return False
         return required(table, column)
 
-    if not any(flipped(select) for select in tree.find_all(exp.Select)):
-        return None
-    copy = tree.copy()
-    for select in list(copy.find_all(exp.Select)):
-        for join in flipped(select):
-            join.set("side", None)
-            join.set("kind", None)
-    return copy
+    def relation_of_joins(join: exp.Join) -> bool:
+        return isinstance(join.this, exp.Subquery) and _joins_tables(join.this.this)
+
+    def copy_with(only_relations: bool, last: int | None = None) -> exp.Expr:
+        copy = tree.copy()
+        for select in list(copy.find_all(exp.Select)):
+            outer = flipped(select)
+            if all((join.side or "").upper() == "LEFT" for join in outer):
+                if last is not None:
+                    _drop_left_joins(select, outer, relation_of_joins, last)
+                if only_relations:
+                    outer = [join for join in outer if relation_of_joins(join)]
+            for join in outer:
+                join.set("side", None)
+                join.set("kind", None)
+        return copy
+
+    found = [flipped(select) for select in tree.find_all(exp.Select)]
+    if not any(found):
+        return []
+    copies = [copy_with(False)]
+    if any(len(outer) > 1 for outer in found):
+        copies.append(copy_with(True))
+        most = max(sum(map(relation_of_joins, outer)) for outer in found)
+        copies += [copy_with(True, n) for n in range(1, min(most, _MAX_LOOSENED))]
+    return copies
+
+
+def _drop_left_joins(
+    select: exp.Select,
+    outer: list[exp.Join],
+    counts: Callable[[exp.Join], bool],
+    last: int,
+) -> None:
+    """Leave out *outer* after the *last*-th that *counts*, where nothing reads them.
+
+    A LEFT join only adds rows: those before it repeat what they repeat.
+    """
+    counted = [join for join in outer if counts(join)]
+    if len(counted) <= last:
+        return
+    joins = list(select.args.get("joins") or [])
+    after = next(n for n, join in enumerate(joins) if join is counted[last - 1])
+    for join in reversed(joins[after + 1 :]):
+        name = join.alias_or_name.lower()
+        if not any(join is other for other in outer) or not name:
+            continue
+        own = {id(column) for column in join.find_all(exp.Column)}
+        if not any(
+            column.table.lower() in (name, "") and id(column) not in own
+            for column in select.find_all(exp.Column)
+        ):
+            join.pop()
 
 
 def _anti_join(
@@ -5167,13 +5215,9 @@ def _derived_to_from(select: exp.Select) -> None:
             stated += list(on.flatten()) if isinstance(on, exp.And) else [on]
     reads: list[set[str]] = []
     for conjunct in stated:
-        columns = list(conjunct.find_all(exp.Column))
-        read = {c.table.lower() for c in columns}
-        if (
-            any(not c.table for c in columns)
-            or not read <= set(names)
-            or next(conjunct.find_all(exp.Query), None) is not None
-        ):
+        # Of a query in it, what it reads from outside.
+        read = {column.table.lower() for column in columns_read(conjunct)}
+        if not read <= set(names):
             return
         reads.append(read)
     order = [position, *(i for i in range(len(relations)) if i != position)]
