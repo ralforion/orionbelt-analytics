@@ -112,6 +112,7 @@ from .relation_rows import (
     doubled,
     group_keys,
     is_picked,
+    leave_out,
     left_open,
     loosen,
     mark_lossy,
@@ -650,6 +651,7 @@ def _loosen_relations(
         counting = readings(select, keys_of)
         if counting:
             _loosen_read(select, {}, counting, keys_of, found, sure)
+            leave_out(counting)
     return found
 
 
@@ -674,20 +676,28 @@ def _loosen_read(
         if not isinstance(relation, exp.Subquery) or relation.meta.get(UNMATCHED):
             continue
         name = relation.alias_or_name.lower()
-        left, fixed = _left_open_of(
-            select, relation, given.get(name, set()), counting, keys_of
-        )
-        if relation.meta.get(REPEATS_NONE):
-            left = Missing()
-        own = Missing()
+        left, fixed = Missing(), None
+        own, unknown = Missing(), False
         for reading in counting:
-            by = repeated_by(select, relation, reading, keys_of)
-            own.columns |= by.columns
-            own.certain |= by.certain
-        if own and not (left and left.certain):
-            left = own
-        if left is None:
+            if not reading.each and reading.nodes:
+                continue  # It counts no row twice, however often it is there.
+            by, known = left_open(
+                select, relation, given.get(name, set()), reading, keys_of
+            )
+            fixed = known if fixed is None else fixed & known
+            if by is None:
+                unknown = reading.open = True
+            if by is None or relation.meta.get(REPEATS_NONE):
+                by = Missing()
+            again = repeated_by(select, relation, reading, keys_of)
+            left.add(by)
+            own.add(again)
+            certain = by.certain or again.certain or repeated
+            reading.open |= certain or (not sure and bool(by or again))
+        fixed = fixed or set()
+        if unknown and not left and not own and not relation.meta.get(REPEATS_NONE):
             continue
+        left.add(own)
         if repeated:
             left.certain = True
         if not left or (sure and not left.certain):
@@ -699,7 +709,9 @@ def _loosen_read(
             for column in clause.find_all(exp.Column)
             if column.table.lower() == name
         }
-        counted = {ref for reading in counting for ref in reading.counted}
+        counted = {
+            ref for reading in counting if reading.open for ref in reading.counted
+        }
         left.doubled = doubled(select, relation, left, counted)
         loosen(relation, read, is_picked(relation, outside), bool(own))
         if (
@@ -727,27 +739,6 @@ def _loosen_read(
             within = measured(inner, outputs=of) if of else set()
             read_on = [Reading(within, group_keys(inner), [])]
             _loosen_read(inner, passed, read_on, keys_of, found, sure)
-
-
-def _left_open_of(
-    select: exp.Select,
-    relation: exp.Subquery,
-    given: set[str],
-    counting: list[Reading],
-    keys_of: KeysOf,
-) -> tuple[Missing | None, set[str]]:
-    """:func:`src.relation_rows.left_open` of any of *counting*."""
-    found, fixed = Missing(), None
-    unknown = False
-    for reading in counting:
-        left, by = left_open(select, relation, given, reading, keys_of)
-        fixed = by if fixed is None else fixed & by
-        if left is None:
-            unknown = True
-            continue
-        found.columns |= left.columns
-        found.certain |= left.certain
-    return (None if unknown and not found else found), fixed or set()
 
 
 def _without_scalars(tree: exp.Expr) -> exp.Expr | None:
