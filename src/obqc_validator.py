@@ -74,7 +74,7 @@ from .name_suggestions import (
 )
 from .null_logic import BESIDE, KEY, VALUE, may_hold, may_hold_apart, stated
 from .personal_data import enabled as personal_data_enabled
-from .relation_rows import KeysOf, TableKeys, time_kind
+from .relation_rows import KeysOf, TableKeys, time_kind, value_columns
 from .relationship_validation import (
     STATUS_CONFIRMED,
     STATUS_PARTIAL,
@@ -4189,8 +4189,8 @@ class OBQCValidator:
             and not isinstance(agg.this, exp.Distinct)
         ]
 
-    @classmethod
-    def _value_columns(cls, expr: exp.Expr | None) -> list[exp.Column]:
+    @staticmethod
+    def _value_columns(expr: exp.Expr | None) -> list[exp.Column]:
         """Columns that contribute to *expr*'s value, not to a condition in it.
 
         A conditional aggregate reads its measure from the branches, never from
@@ -4204,31 +4204,7 @@ class OBQCValidator:
         Returns:
             The value-producing column references, in source order.
         """
-        if expr is None:
-            return []
-
-        if isinstance(expr, exp.Column):
-            return [expr]
-
-        if isinstance(expr, exp.Case):
-            # CASE <operand> WHEN ... : the operand is half of a comparison,
-            # so it is a condition like the WHEN tests are.
-            columns: list[exp.Column] = []
-            for branch in expr.args.get("ifs") or []:
-                columns += cls._value_columns(branch.args.get("true"))
-            return columns + cls._value_columns(expr.args.get("default"))
-
-        if isinstance(expr, exp.If):
-            return cls._value_columns(expr.args.get("true")) + cls._value_columns(
-                expr.args.get("false")
-            )
-
-        columns = []
-        for value in expr.args.values():
-            for item in value if isinstance(value, list) else [value]:
-                if isinstance(item, exp.Expression):
-                    columns += cls._value_columns(item)
-        return columns
+        return value_columns(expr)
 
     @classmethod
     def _condition_comparisons(cls, agg: exp.Expr) -> list[exp.Column]:
