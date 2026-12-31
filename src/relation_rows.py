@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from math import ceil, floor
 from typing import Any
@@ -122,12 +122,23 @@ def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
     for node in tree.find_all(exp.Cast, exp.Coalesce):
         if _is_lossy(node, keys_of):
             node.meta[_LOSSY] = True
-    for test in tree.find_all(exp.EQ, exp.NullSafeEQ, exp.In, exp.Between):
-        sides = [side for pair in _equated(test) for side in pair]
+    for test in tree.find_all(*_EQUATING):
+        # One of a range too: a >= b beside a <= b is a = b.
+        ranges = isinstance(test, (exp.GTE, exp.LTE))
+        pairs = [(test.this, test.expression)] if ranges else _equated(test)
+        sides = [side for pair in pairs for side in pair]
         for own, other in zip(sides, sides[1:] + sides[:1], strict=True):
-            failing = isinstance(test, exp.NullSafeEQ) and _may_fail(own, keys_of)
+            failing = (
+                isinstance(test, exp.NullSafeEQ)
+                and _may_be_null(other, keys_of)
+                and _may_fail(own, keys_of)
+            )
             if len(sides) == 2 and (failing or _rounds(own, other, keys_of)):
                 other.meta[_ROUNDS] = True
+
+
+#: The tests :func:`_equated` reads an equality in.
+_EQUATING = (exp.EQ, exp.NullSafeEQ, exp.In, exp.Between, exp.GTE, exp.LTE)
 
 
 #: On what a column is compared with, that two of its values may equal it:
@@ -173,11 +184,14 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     if not isinstance(own, exp.Column):
         return False
     of = _held(own, keys_of)
-    times = _time_of(own, keys_of), _time_of(other, keys_of)
-    if times[1] is not None:
-        # Read as a time of the zone the clock may skip an hour of.
-        zoned = times[1].zoned and times[0] is not None and times[0].digits >= 0
-        return of == "text" or (zoned and not (times[0] and times[0].zoned))
+    time, beside = _time_of(own, keys_of), _time_of(other, keys_of)
+    if beside is not None:
+        # Beside a time of a zone, read as one: the clock may skip an hour of
+        # it, or the calendar a day.
+        return of == "text" or (beside.zoned and not (time and time.zoned))
+    if time is not None and not time.zoned and not time.other:
+        # What is not known may be of a zone.
+        return by == "" and not isinstance(other.unnest(), _GIVEN)
     of = _KINDS.get(of, of) if of not in ("float", "double") else of
     if by in ("float", "approx"):
         return of not in ("float", "double", "approx")
@@ -185,6 +199,10 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
         exact = of in ("float", "double", "approx") or _is_small(own, keys_of)
         return not exact
     return of == "text" and (by == "decimal" or by.startswith(("int", "exact")))
+
+
+#: What takes the type of what it is compared with.
+_GIVEN = (exp.Literal, exp.Null, exp.Placeholder, exp.Parameter)
 
 
 def _is_small(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
@@ -382,16 +400,65 @@ def time_kind(sql_type: str, dialect: str = "") -> str:
 _TIME = "time "
 
 
-def _time_of(node: exp.Expr, keys_of: KeysOf) -> _Time | None:
+def _time_of(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> _Time | None:
     """What date or time *node* is, None if it is none or that is not known."""
-    if isinstance(node.unnest(), exp.Cast):
-        return _time_as(node.unnest().args["to"])
-    held = _held(node, keys_of)
-    if held == "date":
-        return _Time(-1, False)
-    if not held.startswith(_TIME):
+    node = node.unnest()
+    if depth > _MAX_DEPTH:
         return None
-    digits, zoned, other = held[len(_TIME) :].split(" ", 2)
+    if isinstance(node, exp.Cast):
+        return _time_as(node.args["to"])
+    if isinstance(node, exp.CurrentDate):
+        return _Time(-1, False)
+    now = isinstance(node, exp.Anonymous) and node.name.lower() == "now"
+    if now or isinstance(node, exp.CurrentTimestamp):
+        return _Time(6, True)
+    if isinstance(node, exp.Column):
+        column = _stored(node, keys_of)
+        if column is not None:
+            return _named_time(column[0].kinds.get(column[1], ""))
+        parts = _outputs_read(node)
+    elif isinstance(node, _SHIFTED):
+        # By a number or an interval: a day may be an hour of it then.
+        of = _time_of(node.this, keys_of, depth + 1)
+        if of is None and isinstance(node, exp.Add):
+            of = _time_of(node.expression, keys_of, depth + 1)
+        return replace(of, digits=max(of.digits, 6)) if of is not None else None
+    elif isinstance(node, _KEEP_KIND):
+        parts = [part for part in _values_of(node) if not isinstance(part, _GIVEN)]
+    else:
+        return None
+    each = [_time_of(part, keys_of, depth + 1) for part in parts]
+    known = [time for time in each if time is not None]
+    if not known or len(known) < len(each):
+        return None
+    if len(set(known)) == 1:
+        return known[0]
+    # Of several types, the one that holds each.
+    if any(time.other for time in known):
+        return None
+    return _Time(max(t.digits for t in known), any(t.zoned for t in known))
+
+
+#: What returns a time of the type it is given, or of an hour of a day given.
+_SHIFTED = (
+    exp.Add,
+    exp.Sub,
+    exp.DateAdd,
+    exp.DateSub,
+    exp.TimestampAdd,
+    exp.TimestampSub,
+    exp.DateTrunc,
+    exp.TimestampTrunc,
+)
+
+
+def _named_time(kind: str) -> _Time | None:
+    """The time a column's *kind* names (:func:`time_kind`)."""
+    if kind == "date":
+        return _Time(-1, False)
+    if not kind.startswith(_TIME):
+        return None
+    digits, zoned, other = kind[len(_TIME) :].split(" ", 2)
     return _Time(int(digits), bool(zoned), other)
 
 
@@ -399,13 +466,14 @@ def _keeps_time(of: _Time | None, into: _Time | None) -> bool:
     """Whether two times of *of* are two of *into* as well.
 
     Out of or into a time zone, two are one where its clock is set back or
-    forward; two days never are.
+    forward, and two days where its calendar skipped one: 30 December 2011 in
+    Samoa.
     """
     if of is None or into is None:
         return False
     if of.other or into.other:
         return of == into
-    return of.digits <= into.digits and (of.digits < 0 or of.zoned == into.zoned)
+    return of.digits <= into.digits and of.zoned == into.zoned
 
 
 def _may_fail(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
@@ -425,6 +493,26 @@ def _may_fail(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
     return False
 
 
+def _may_be_null(node: exp.Expr, keys_of: KeysOf) -> bool:
+    """Whether *node* may be NULL: not a constant, nor a key an outer join keeps."""
+    node = node.unnest()
+    while isinstance(node, exp.Cast) and not isinstance(node, exp.TryCast):
+        node = node.this.unnest()
+    if isinstance(node, (exp.Literal, exp.Boolean)):
+        return False
+    relation = _relation_of(node) if isinstance(node, exp.Column) else None
+    if not isinstance(relation, exp.Table):
+        return True
+    keys, select = keys_of(relation), relation.find_ancestor(exp.Select)
+    if keys is None or node.name.lower() not in keys.present or select is None:
+        return True
+    return any(
+        (join.side or "").upper() in ("RIGHT", "FULL")
+        or (join.side and join.this is relation)
+        for join in select.args.get("joins") or []
+    )
+
+
 def _always_fits(node: exp.TryCast, keys_of: KeysOf) -> bool:
     """Whether no value is too large for the type *node* casts it to."""
     of, to = _held(node.this, keys_of), kind_of(node)
@@ -437,13 +525,39 @@ def _always_fits(node: exp.TryCast, keys_of: KeysOf) -> bool:
         return of.startswith("exact") or of == to
     if to not in ("int", "decimal") or not of.startswith("exact"):
         return False
-    small = _is_small(node.this, keys_of)
     if to == "int":
-        return small and node.to.this in _LONG_TYPES
-    whole = re.match(r"exact\((\d+),", of)
+        return node.to.this in _LONG_TYPES and _is_small(node.this, keys_of)
+    whole = _whole_digits(node.this, keys_of)
     given = [int(p.name) for p in node.to.expressions if p.name.isdigit()]
     most = given[0] - (given[1] if len(given) > 1 else 0) if given else 0
-    return most >= (int(whole[1]) if whole is not None else 10 if small else 20)
+    return whole is not None and most >= whole
+
+
+def _whole_digits(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> int | None:
+    """How many digits number *node* has before its point at most, if known."""
+    node = node.unnest()
+    if depth > _MAX_DEPTH:
+        return None
+    if isinstance(node, exp.Literal):
+        value = value_of(node)
+        return len(str(abs(int(value)))) if isinstance(value, Decimal) else None
+    if isinstance(node, (exp.Add, exp.Sub)):
+        # 99 + 1 has a digit more.
+        each = [
+            _whole_digits(n, keys_of, depth + 1) for n in (node.this, node.expression)
+        ]
+        known = [digits for digits in each if digits is not None]
+        return max(known) + 1 if len(known) == 2 else None
+    column = _stored(node, keys_of)
+    if column is None:
+        return None
+    kind = column[0].kinds.get(column[1], "")
+    digits = re.match(r"exact\((\d+),", kind)
+    if digits is not None:
+        return int(digits[1])
+    if kind != "exact":
+        return None
+    return 10 if _is_small(node, keys_of) else 20
 
 
 #: Integer types that hold every integer of 32 bits, signed or not.
@@ -826,6 +940,8 @@ def returns_one_row(query: exp.Expr) -> bool:
     query = opened(query)
     if not isinstance(query, exp.Select) or not _is_single(query):
         return False
+    if any(output.find(*ROW_GENERATORS) for output in query.selects):
+        return False  # UNNEST([]) returns none.
     allowed = {"expressions", "kind"}
     if aggregates(query):
         allowed |= {"from", "from_", "joins", "where"}
