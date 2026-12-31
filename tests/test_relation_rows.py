@@ -2239,3 +2239,14 @@ def test_a_number_with_a_point_is_what_the_dialect_reads(
     sql = f"{_DISTINCT_EVENTS}SELECT SUM(CASE WHEN i.event_id = {constant} "
     sql += f"THEN o.total END) {_TO_ORDERS}"
     assert _verdict(validator, sql, dialect) == verdict
+
+
+def test_a_double_among_defaults_blocks_nothing(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    connection, validator = shop
+    sql = "WITH i AS (SELECT DISTINCT order_id AS k FROM main.lines) "
+    sql += "SELECT SUM(o.total) FROM main.orders o "
+    sql += "JOIN i ON COALESCE(i.k, 0, 0e0) = o.order_id"
+    assert connection.execute(sql).fetchone()[0] == 30
+    assert _verdict(validator, sql) == "warns"
