@@ -523,9 +523,15 @@ def _sized_kind(column: "ColumnSchema", dialect: str) -> str:
     """:func:`_value_kind`, "float" or "double" for an approximate number.
 
     As *dialect* reads the type: ``FLOAT`` has 24 bits in DuckDB, 53 in
-    PostgreSQL. "approx" where the ontology does not state it.
+    PostgreSQL. "approx" where the ontology does not state it. And
+    "exact(38,?)" for a decimal it states no digits of.
     """
     kind = _value_kind(column)
+    if kind == "exact":
+        stated = column.sql_type_declared and column.sql_data_type
+        written = str(stated or column.xsd_type or "").rsplit("#", 1)[-1].lower()
+        whole = written not in _DECIMAL_NAMES
+        return kind if whole else "exact(38,?)"
     if kind != "approx" or not (column.sql_type_declared and column.sql_data_type):
         return kind
     try:
