@@ -22,12 +22,16 @@ COLUMNS = {
     "products": ["product_id", "label"],
     "orders": ["order_id", "customer_id", "status", "total"],
     "lines": ["line_id", "order_id", "product_id", "qty"],
+    "scales": ["scale_id", "weight", "amount"],
+    "loads": ["load_id", "scale_id"],
 }
 FOREIGN = {
     "orders": {"customer_id": "customers"},
     "lines": {"order_id": "orders", "product_id": "products"},
+    "loads": {"scale_id": "scales"},
 }
-TEXT = {"name", "region", "label", "status"}
+TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
+TYPES["weight"] = "FLOAT"
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +48,9 @@ def shop() -> tuple[Any, OBQCValidator]:
         INSERT INTO orders VALUES (1, 1, 's', 10), (2, 2, 's', 20);
         CREATE TABLE lines (line_id INT PRIMARY KEY, order_id INT, product_id INT,
                             qty INT);
-        INSERT INTO lines VALUES (1, 1, 1, 1), (2, 1, 2, 1), (3, 1, 2, 2), (4, 2, 1, 1)
+        INSERT INTO lines VALUES (1, 1, 1, 1), (2, 1, 2, 1), (3, 1, 2, 2), (4, 2, 1, 1);
+        CREATE TABLE scales (scale_id INT PRIMARY KEY, weight FLOAT, amount INT);
+        CREATE TABLE loads (load_id INT PRIMARY KEY, scale_id INT);
         """)
     tables = []
     for table, columns in COLUMNS.items():
@@ -52,7 +58,7 @@ def shop() -> tuple[Any, OBQCValidator]:
         infos = [
             ColumnInfo(
                 c,
-                "VARCHAR" if c in TEXT else "INTEGER",
+                TYPES.get(c, "INTEGER"),
                 True,
                 c == key,
                 c in FOREIGN.get(table, {}),
@@ -155,6 +161,8 @@ ONE = [
     "SELECT DISTINCT l.order_id, b.total FROM lines l "
     "JOIN orders b ON b.order_id = l.order_id",
     "SELECT order_id FROM orders LIMIT 100",
+    # The prior period's row, one for each.
+    "SELECT order_id + 1 AS order_id, SUM(qty) AS q FROM lines GROUP BY order_id",
     "SELECT order_id, 'a' AS s FROM lines UNION SELECT order_id, 'a' FROM lines",
     # One row per order before the window picks of them, or by HAVING.
     "SELECT order_id, SUM(qty) AS q FROM lines GROUP BY order_id "
@@ -485,6 +493,54 @@ def _union(one: str, other: str, all_: str = "") -> str:
             "passes",
         ),
         (f"LEFT JOIN ({_TWICE.format('')}) i ON {_ON}", "blocks"),
+        # What another join finds no row for says nothing of this one.
+        (
+            f"JOIN ({_TWICE.format('')}) i ON {_ON} ANTI JOIN products p ON FALSE",
+            "blocks",
+        ),
+        # Only a constant added keeps two values apart.
+        (
+            "JOIN (SELECT DISTINCT order_id, line_id, qty FROM main.lines) i "
+            f"ON {_ON} AND i.line_id - CAST(i.qty AS INT) = 1",
+            "blocks",
+        ),
+        (
+            "JOIN (SELECT DISTINCT order_id, line_id, qty FROM main.lines) i "
+            f"ON {_ON} AND i.line_id - 1 = 1",
+            "passes",
+        ),
+        # DuckDB compares with '1.9' as with 2.
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n <= '1.9'", "blocks"),
+        (f"JOIN {_NUMBERED} i ON {_ON} AND i.n = (SELECT 1)", "passes"),
+        (
+            f"JOIN {_NUMBERED} i ON {_ON} "
+            "AND i.n = (SELECT MIN(product_id) FROM products)",
+            "passes",
+        ),
+        (
+            f"JOIN {_NUMBERED} i ON {_ON} "
+            "AND i.n IN (SELECT product_id FROM products)",
+            "blocks",
+        ),
+        # Two orders under one key, and one order by two spellings of it.
+        (
+            "JOIN (SELECT order_id FROM main.orders WHERE order_id < 2 UNION ALL "
+            "SELECT order_id - 1 FROM main.orders WHERE order_id >= 2) i "
+            f"ON {_ON}",
+            "warns",
+        ),
+        (
+            f"JOIN ({_TWICE.format(' WHERE order_id = 1')} WHERE order_id = 1.0) i "
+            f"ON {_ON}",
+            "warns",
+        ),
+        (
+            _union(
+                "SELECT order_id, 'a' AS s FROM main.orders WHERE order_id = '1'",
+                "SELECT order_id, 'b' FROM main.orders WHERE order_id = '01'",
+            ),
+            "warns",
+        ),
     ],
 )
 def test_what_a_join_to_a_relation_repeats(
@@ -505,3 +561,81 @@ def test_a_key_compared_with_a_rounded_measure_side_warns(
     relation = "SELECT order_id FROM main.lines GROUP BY order_id"
     _, said = _judge(shop, f"JOIN ({relation}) i ON {condition}")
     assert said == "warns"
+
+
+@pytest.mark.parametrize("kind", ["RIGHT", "LEFT"])
+def test_an_anti_join_repeats_nothing_from_either_side(
+    shop: tuple[Any, OBQCValidator], kind: str
+) -> None:
+    _, validator = shop
+    twice = f"({_TWICE.format('')}) i"
+    sides = [twice, "main.orders o"] if kind == "RIGHT" else ["main.orders o", twice]
+    joined = f"SELECT SUM(o.total) FROM {sides[0]} {kind} JOIN {sides[1]} ON {_ON}"
+    assert not validator.validate(joined, "duckdb").is_valid
+    unmatched = f"{joined} WHERE i.order_id IS NULL"
+    result = validator.validate(unmatched, "duckdb")
+    assert result.is_valid and not result.fan_trap_findings
+
+
+@pytest.mark.parametrize(
+    ("value", "warns"),
+    [
+        ("w.weight", True),
+        ("ROUND(w.weight)", True),
+        ("GREATEST(w.weight, 1)", True),
+        ("(SELECT w.weight)", True),
+        ("CASE WHEN w.amount > 1 THEN w.scale_id ELSE w.weight END", True),
+        ("CASE WHEN w.weight > 1 THEN w.scale_id ELSE w.amount END", False),
+        ("ROUND(w.scale_id)", False),
+        ("CAST(w.scale_id AS DOUBLE)", False),
+    ],
+)
+def test_a_key_compared_with_what_holds_a_float_warns(
+    shop: tuple[Any, OBQCValidator], value: str, warns: bool
+) -> None:
+    """16777216 and 16777217 are one FLOAT."""
+    _, validator = shop
+    sql = (
+        "SELECT SUM(w.amount) FROM scales w JOIN (SELECT scale_id FROM loads "
+        f"GROUP BY scale_id) i ON i.scale_id = {value}"
+    )
+    result = validator.validate(sql, "duckdb")
+    assert result.is_valid and bool(result.fan_trap_findings) is warns, sql
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "(SELECT o.order_id)",
+        "(SELECT MAX(y.order_id) FROM main.orders y WHERE y.order_id = o.order_id)",
+    ],
+)
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        ("l.order_id, l.product_id FROM {} GROUP BY 1, 2", "blocks"),
+        ("l.order_id, l.product_id FROM {}", "blocks"),
+        ("l.order_id, SUM(l.qty) AS q FROM {} GROUP BY 1", "passes"),
+    ],
+)
+def test_a_relation_of_joins_is_judged_beside_a_scalar_subquery(
+    shop: tuple[Any, OBQCValidator], key: str, outputs: str, verdict: str
+) -> None:
+    joined = "main.lines l JOIN main.orders b ON b.order_id = l.order_id"
+    relation = f"SELECT {outputs.format(joined)}"
+    repeats, said = _judge(shop, f"JOIN ({relation}) i ON i.order_id = {key}")
+    assert said == verdict and repeats is (verdict == "blocks")
+
+
+@pytest.mark.parametrize("where", ["", " WHERE l.qty > 0"])
+def test_a_scalar_subquery_that_picks_one_row_of_a_relation_passes(
+    shop: tuple[Any, OBQCValidator], where: str
+) -> None:
+    """The last line of each order, read through a relation of joins."""
+    relation = (
+        "SELECT l.order_id, l.line_id FROM main.lines l "
+        f"JOIN main.orders b ON b.order_id = l.order_id{where}"
+    )
+    last = "SELECT MAX(z.line_id) FROM main.lines z WHERE z.order_id = o.order_id"
+    join = f"JOIN ({relation}) i ON {_ON} AND i.line_id = ({last})"
+    assert _judge(shop, join) == (False, "passes")

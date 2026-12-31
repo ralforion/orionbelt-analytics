@@ -104,6 +104,7 @@ from .relation_rows import (
     KeysOf,
     Missing,
     aggregates,
+    columns_read,
     doubled,
     is_picked,
     left_open,
@@ -274,13 +275,20 @@ def inlined(
             for variant in islice(
                 _union_variants(tree, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
-                written_in = _written_in(variant, dialect)
-                these.append(written_in)
-                inner = _outer_joins_inner(written_in, dialect, required)
-                if inner is not None:
-                    these.append(_written_in(inner, dialect))
-                if keys_of is not None:
-                    these += _loosened(written_in, dialect, kinds, required, keys_of)
+                # As it is as well: what a scalar subquery joins is judged there.
+                plain = _without_compared_scalars(variant)
+                for read in (variant, plain):
+                    if read is None:
+                        continue
+                    written_in = _written_in(read, dialect)
+                    these.append(written_in)
+                    inner = _outer_joins_inner(written_in, dialect, required)
+                    if inner is not None:
+                        these.append(_written_in(inner, dialect))
+                    if keys_of is not None:
+                        these += _loosened(
+                            written_in, dialect, kinds, required, keys_of
+                        )
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -331,6 +339,65 @@ def _loosened(
     # What is certain by itself, and what is not beside it.
     sure, _, _ = _loosened_by(tree, dialect, kinds, required, keys_of, sure=True)
     return sure + _marked_open(every, open_)
+
+
+def _without_compared_scalars(tree: exp.Expr) -> exp.Expr | None:
+    """A copy of *tree* without the scalar subqueries its joins compare with.
+
+    None if none is compared with a column of a relation of joins and reads
+    one outside it. ``i.order_id = (SELECT o.order_id)`` joins as ``i.order_id
+    = o.order_id`` does, but sqlglot writes no such relation in beside a query
+    in ``ON``. Any other is a value of the columns it reads: the column stands
+    for it, or arithmetic of several. A table's own is left: ``p.id = (SELECT MAX(q.id)
+    ...)`` may keep one row of it.
+    """
+
+    def compared(of: exp.Expr) -> list[tuple[exp.Subquery, list[exp.Column]]]:
+        found = []
+        for join in of.find_all(exp.Join):
+            select = join.find_ancestor(exp.Select)
+            joined = {
+                relation.alias_or_name.lower()
+                for relation in (
+                    _relation_holders_read(select) if select is not None else []
+                )
+                if isinstance(relation, exp.Subquery)
+                and any(q.args.get("joins") for q in relation.find_all(exp.Select))
+            }
+            for test in conjuncts(join.args.get("on")):
+                if not isinstance(test, exp.EQ):
+                    continue
+                for side, other in (
+                    (test.this, test.expression),
+                    (test.expression, test.this),
+                ):
+                    if isinstance(side, exp.Subquery) and any(
+                        column.table.lower() in joined
+                        for column in other.find_all(exp.Column)
+                    ):
+                        columns = columns_read(side)
+                        if columns:
+                            found.append((side, columns))
+        return found
+
+    if not compared(tree):
+        return None
+    copied = tree.copy()
+    for query, columns in compared(copied):
+        select = query.unnest()
+        if (
+            isinstance(select, exp.Select)
+            and {arg for arg, v in select.args.items() if v} <= {"expressions", "kind"}
+            and len(select.selects) == 1
+        ):
+            query.replace(exp.paren(select.selects[0].unalias().copy()))
+            continue
+        value: exp.Expr = columns[0].copy()
+        for column in columns[1:]:
+            if column != columns[0]:
+                value = exp.Mod(this=value, expression=column.copy())
+        query.replace(exp.paren(value, copy=False))
+    return copied
 
 
 def _reads_union_all(tree: exp.Expr) -> bool:
@@ -384,6 +451,7 @@ def _loosened_by(
             certain |= any(one.certain for one in left)
             twice |= {one.doubled for one in left if one.doubled}
             open_ |= {c for one in left if not one.certain for c in one.columns}
+            changed = _without_compared_scalars(changed) or changed
             for each in islice(
                 _union_variants(changed, kinds=kinds, dialect=dialect), MAX_VARIANTS
             ):
@@ -398,6 +466,12 @@ def _loosened_by(
     for variant in judged if twice else []:
         variant.meta[DOUBLED] = sorted(twice)
     return (judged if found else []), open_, certain
+
+
+def _joined_before(select: exp.Select, join: exp.Join) -> list[exp.Expr]:
+    """The relations *select* reads before *join*."""
+    read = _relation_holders_read(select)
+    return read[: next(n for n, r in enumerate(read) if r is join.this)]
 
 
 #: On a relation, that its join repeats no row it is joined to.
@@ -420,10 +494,13 @@ def _loosen_relations(
     for select in list(tree.find_all(exp.Select)):
         for join in select.args.get("joins") or []:
             # Joined to a row once at most, or only where there is none.
-            if matches_one(join) or keeps_unmatched(
-                select, join, None, dialect, required
-            ):
+            if matches_one(join):
                 join.this.meta[_REPEATS_NONE] = True
+            elif keeps_unmatched(select, join, None, dialect, required):
+                before = _joined_before(select, join)
+                right = (join.side or "").upper() == "RIGHT"
+                for relation in before if right else [join.this]:
+                    relation.meta[_REPEATS_NONE] = True
         if aggregates(select):
             _loosen_read(select, {}, measured(select), keys_of, found, sure)
     return found
