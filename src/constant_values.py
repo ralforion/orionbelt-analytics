@@ -761,27 +761,22 @@ def span(argument: exp.Expr) -> tuple[int, int] | None:
     return int(first), int(last) - bool(argument.args.get("is_end_exclusive"))
 
 
-def makes_a_value(argument: exp.Expr) -> bool:
-    """Whether a list or range is written to hold a value: ``[a, b]``."""
-    while isinstance(argument, (exp.Paren, exp.Cast)):
-        if isinstance(argument, exp.TryCast):
-            held = elements(argument)
-            return bool(held) and not any(e.find(exp.Array) for e in held or [])
-        argument = argument.this
-    if isinstance(argument, exp.Array):
-        # Not ARRAY(SELECT ...), nor [[]], of which PostgreSQL makes no row.
-        several = (exp.Comprehension, exp.Star, exp.Columns, exp.Array)
-        return any(
-            isinstance(element, exp.Values)
-            or (
-                isinstance(element, exp.Condition)
-                and not isinstance(element.unnest(), exp.Query)
-                and element.find(*several) is None
-            )
-            for element in argument.expressions
-        )
+def list_size(argument: exp.Expr) -> int | None:
+    """How many values a list or range is written to hold, None if not known.
+
+    Nor for a list TRY_CAST makes NULL of: one of another size than asked for.
+    """
+    if isinstance(argument, exp.Paren):
+        return list_size(argument.this)
+    if isinstance(argument, exp.Cast):
+        size = list_size(argument.this)
+        fixed = argument.to.args.get("values")
+        if size is None or not isinstance(argument, exp.TryCast) or not fixed:
+            return size
+        return size if [value_of(value) for value in fixed] == [size] else None
     if not isinstance(argument, exp.GenerateSeries):
-        return False
+        held = elements(argument)
+        return None if held is None else len(held)
     given = argument.args
     step = value_of(given["step"]) if given.get("step") else Decimal(1)
     start, end = (
@@ -791,12 +786,15 @@ def makes_a_value(argument: exp.Expr) -> bool:
         not isinstance(start, Decimal)
         or not isinstance(end, Decimal)
         or not isinstance(step, Decimal)
+        or not all(map(_is_whole, (start, end, step)))
         or not step
     ):
-        return False
-    if start == end:
-        return not given.get("is_end_exclusive")
-    return start < end if step > 0 else start > end  # range(1, 0, -1) holds 1.
+        return None
+    # range(1, 0, -1) holds 1.
+    along, past = int(end) - int(start), int(step)
+    if given.get("is_end_exclusive"):
+        return max(-(-along // past), 0)
+    return max(along // past + 1, 0)
 
 
 def is_told_apart(series: exp.Expr) -> bool:
@@ -837,8 +835,10 @@ def elements(argument: exp.Expr) -> list[exp.Expr] | None:
         held, to = elements(argument.this), argument.to
         if not held:
             return held
-        if isinstance(argument, exp.TryCast) and not _is_of_size(to, len(held)):
-            return None
+        if isinstance(argument, exp.TryCast) and to.args.get("values"):
+            fixed = [value_of(value) for value in to.args["values"]]
+            if fixed != [len(held)]:
+                return None  # NULL.
         if not to.is_type(exp.DataType.Type.ARRAY) or len(to.expressions) != 1:
             return None
         kind = type(argument)
@@ -854,15 +854,6 @@ def unknown_value(node: exp.Expr | None = None) -> exp.Expr:
     held = node if node is not None else exp.Literal.string("")
     held.meta[_UNKNOWN_VALUE] = True
     return held
-
-
-def _is_of_size(to: exp.DataType, size: int) -> bool:
-    """Whether a list of *size* can be of type *to*: INT[], or INT[2] of two.
-
-    TRY_CAST makes NULL of any other.
-    """
-    fixed = to.args.get("values")
-    return not fixed or [value_of(value) for value in fixed] == [size]
 
 
 def literal(value: int) -> exp.Expr:
