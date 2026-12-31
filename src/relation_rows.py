@@ -43,8 +43,8 @@ from .constant_values import (
     UNKNOWN,
     is_volatile,
     kind_of,
+    makes_a_value,
     row_limit,
-    span,
     value_of,
 )
 from .group_grain import ONE_READ, ROW_GENERATORS
@@ -180,8 +180,13 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     if isinstance(own, exp.Cast) and kind_of(own) == "text":
         # A number as a text is read as a number again.
         of = _held(own.this, keys_of)
-        if by in ("float", "double", "approx"):
-            return _rounds(own.this, other, keys_of)
+        if by in ("float", "approx"):
+            # '1.0000000000000002' is 1 as a FLOAT, unlike the DOUBLE it is of.
+            return of != "float"
+        if by == "double":
+            return of not in ("float", "double", "approx") and not _is_small(
+                own.this, keys_of
+            )
         time = _time_of(other, keys_of)
         if time is not None:
             return not _keeps_time(_time_of(own.this, keys_of), time)
@@ -270,6 +275,8 @@ def _held(node: exp.Expr, keys_of: KeysOf) -> str:
         return kind_of(node) or ""
     if isinstance(node, _APPROXIMATE):
         return "double"
+    if isinstance(node, _TEXTS):
+        return "text"
     kinds = [_held(part, keys_of) for part in _values_of(node)]
     if isinstance(node, exp.Div) and not node.args.get("typed"):
         # A quotient of two integers is no integer, but where / divides them so.
@@ -284,6 +291,25 @@ def _held(node: exp.Expr, keys_of: KeysOf) -> str:
         return next((kind for kind in kinds if kind), "")
     return kind_of(node) or ""
 
+
+#: What returns a text of anything.
+_TEXTS = (
+    exp.Concat,
+    exp.ConcatWs,
+    exp.DPipe,
+    exp.Left,
+    exp.Lower,
+    exp.Pad,
+    exp.RegexpReplace,
+    exp.Replace,
+    exp.Right,
+    exp.SplitPart,
+    exp.Substring,
+    exp.TimeToStr,
+    exp.ToChar,
+    exp.Trim,
+    exp.Upper,
+)
 
 #: What returns a DOUBLE of any number.
 _APPROXIMATE = (exp.Avg, exp.Sqrt, exp.Exp, exp.Ln, exp.Log, exp.Pow, exp.Stddev)
@@ -334,7 +360,13 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     held, name = column if column is not None else (None, "")
     if isinstance(node, exp.Coalesce):
         # NULL and the constant are one.
-        return held is None or name not in held.present
+        if held is None or name not in held.present:
+            return True
+        # Of the type of both: 2^53 and 2^53 + 1 are one DOUBLE.
+        if not any(kind_of(other) in ("float", "double") for other in node.expressions):
+            return False
+        approximate = _held(node.this, keys_of) in ("float", "double", "approx")
+        return not approximate and not _is_small(node.this, keys_of)
     of = _held(node.this, keys_of)
     of = _KINDS.get(of, of)
     to = kind_of(node)
@@ -1139,31 +1171,12 @@ def _generators(node: exp.Expr) -> list[exp.Expr]:
 def _makes_a_row(generator: exp.Expr) -> bool:
     """Whether *generator* is written to make a row: ``UNNEST([a, b])``."""
     if isinstance(generator, exp.ExplodingGenerateSeries):
-        ends = span(generator)
-        return ends is not None and ends[0] <= ends[1]
+        return makes_a_value(generator)
     if isinstance(generator, exp.Explode) and not generator.expressions:
-        held = generator.this
-    elif isinstance(generator, exp.Unnest) and len(generator.expressions) == 1:
-        held = generator.expressions[0]
-    else:
-        return False
-    while isinstance(held, (exp.Paren, exp.Cast)):
-        held = held.this
-    if isinstance(held, exp.Array):
-        # Not ARRAY(SELECT ...), nor [[]], of which PostgreSQL makes none.
-        several = (exp.Comprehension, exp.Star, exp.Columns, exp.Array)
-        return any(
-            not isinstance(element, exp.Query) and element.find(*several) is None
-            for element in held.expressions
-        )
-    if isinstance(held, exp.GenerateSeries) and held.args.get("step"):
-        step = value_of(held.args["step"])
-        if not isinstance(step, Decimal) or step <= 0:
-            return False
-        held = held.copy()
-        held.set("step", None)
-    ends = span(held)
-    return ends is not None and ends[0] <= ends[1]
+        return makes_a_value(generator.this)
+    if isinstance(generator, exp.Unnest) and len(generator.expressions) == 1:
+        return makes_a_value(generator.expressions[0])
+    return False
 
 
 def _missing(
