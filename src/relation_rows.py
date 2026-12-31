@@ -51,7 +51,7 @@ from .constant_values import (
 )
 from .group_grain import ONE_READ, ROW_GENERATORS
 from .null_logic import opened, quantifier_of, stating
-from .relation_uses import settling
+from .relation_uses import is_distinct, settling
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
 Ref = tuple[str, str]
@@ -799,7 +799,8 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
 
     In ``CASE WHEN a.flag THEN b.amount ELSE 0 END`` the value is
     ``b.amount``, and ``a.flag`` only decides whether it is taken; the operand
-    of a CASE is half of a comparison. Nor those an aggregate sorts by.
+    of a CASE is half of a comparison. Nor those an aggregate sorts or filters
+    by, or a window orders its rows by.
     """
     if node is None:
         return []
@@ -810,7 +811,7 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
         values.append(node.args.get("default"))
     elif isinstance(node, exp.If):
         values = [node.args.get("true"), node.args.get("false")]
-    elif isinstance(node, (exp.Order, exp.HavingMax)):
+    elif isinstance(node, (exp.Filter, exp.HavingMax, exp.Order, exp.Window)):
         values = [node.this]
     else:
         values = [
@@ -875,7 +876,12 @@ def _apart_in(node: exp.Expr | None) -> list[set[Ref]]:
             found += [one | other for one in ones for other in by]
         else:
             found.append(_values_read(leaf))
-    return [refs for refs in found if refs]
+    return _each_once(refs for refs in found if refs)
+
+
+def _each_once(found: Iterable[set[Ref]]) -> list[set[Ref]]:
+    """*found* without repeats: a CASE may return one column in 200 branches."""
+    return [set(refs) for refs in dict.fromkeys(map(frozenset, found))]
 
 
 def _added_values(node: exp.Expr | None) -> list[exp.Expr]:
@@ -909,6 +915,7 @@ def _reads_any(node: exp.Expr) -> bool:
 _KEEP_ADDED = (
     exp.Abs,
     exp.Cast,
+    exp.Filter,
     exp.HavingMax,
     exp.IgnoreNulls,
     exp.Neg,
@@ -2144,7 +2151,7 @@ def measured(select: exp.Select, outputs: set[str] | None = None) -> set[Ref]:
     return {
         ref
         for node in _merging(select)
-        if not isinstance(node, _ONCE) and not isinstance(node.this, exp.Distinct)
+        if not isinstance(node, _ONCE) and not is_distinct(node)
         for ref in _counted_by(node)
     }
 
@@ -2168,6 +2175,7 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
     """What the aggregates and the windows of *select* count the repeats of."""
     keys = group_keys(select)
     found = []
+    windows: set[tuple[frozenset[Ref], tuple[exp.Expr, ...]]] = set()
     merging = list(_merging(select))
     counting = [node for node in merging if not isinstance(node, _ONCE)]
     if counting:
@@ -2176,7 +2184,7 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
             for node in counting
             # Of one value a repeat is counted once, but so are two rows of it:
             # SUM(DISTINCT total) is no way out of repeats, COUNT(DISTINCT id) is.
-            if not (isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct))
+            if not (isinstance(node, exp.Count) and is_distinct(node))
             for counted in _counted_apart(node)
         ]
         found.append(Reading(measured(select), keys, each))
@@ -2185,7 +2193,7 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
         if (
             window is None
             or node.find_ancestor(exp.Select) is not select
-            or isinstance(node.this, exp.Distinct)
+            or (isinstance(node, exp.Count) and is_distinct(node))
         ):
             continue
         window = _stated(window, select)
@@ -2198,7 +2206,11 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
             each = [_repeated_by_groups(select, node, keys, keys_of)]
             # A sum of the groups' sums is one of all their rows.
             each += [c for inner in _added_up(node) for c in _counted_apart(inner)]
-        found += [Reading(counted, partition, [counted]) for counted in each if counted]
+        by = tuple(partition)
+        for counted in each:
+            if counted and (frozenset(counted), by) not in windows:
+                windows.add((frozenset(counted), by))
+                found.append(Reading(counted, partition, [counted]))
     return found
 
 
@@ -2212,8 +2224,7 @@ def _added_up(node: exp.Expr) -> list[exp.Expr]:
     return [
         inner
         for inner in _added_values(node.this)
-        if isinstance(inner, (exp.Sum, exp.Count))
-        and not isinstance(inner.this, exp.Distinct)
+        if isinstance(inner, (exp.Sum, exp.Count)) and not is_distinct(inner)
     ]
 
 
@@ -2349,15 +2360,17 @@ def repeated_by(
     if missing(relation, set(), [], keys_of) is None:
         return found  # Of a star or a PIVOT: what it returns is not known.
     name = relation.alias_or_name.lower()
-    for counted in reading.each:
-        if name not in {ref[0] for ref in counted}:
+    # Which columns of a relation it counts makes no difference.
+    each = {frozenset(ref[0] for ref in counted) for counted in reading.each}
+    for of in sorted(each, key=sorted):
+        if name not in of:
             continue
-        left = _repeating(select, relation, counted, reading.keys, keys_of)
+        left = _repeating(select, relation, of, reading.keys, keys_of)
         if not left:
             continue
         with _unmarked(select):
             lenient = _repeating(
-                select, relation, counted, reading.keys, keys_of, lenient=True
+                select, relation, of, reading.keys, keys_of, lenient=True
             )
         # Of keys that may be one, how many are, no key says.
         found.certain |= left.certain and lenient.certain
@@ -2368,14 +2381,13 @@ def repeated_by(
 def _repeating(
     select: exp.Select,
     relation: exp.Subquery,
-    counted: set[Ref],
+    of: frozenset[str],
     keys: list[exp.Expr],
     keys_of: KeysOf,
     lenient: bool = False,
 ) -> Missing:
-    """What has several rows for one row of each relation *counted*."""
+    """What has several rows for one row of each relation named in *of*."""
     name = relation.alias_or_name.lower()
-    of = {ref[0] for ref in counted}
     seeds = {ref for ref in _refs(select) if ref[0] in of}
     seeds |= _keys_fixed(keys, keys_of, lenient)
     known, whole = _known(select, seeds, keys_of, name)
@@ -2391,7 +2403,8 @@ def _repeating(
                 # No key says: its relationships do, once *relation* is
                 # written in. They would tell of joins inside it as well,
                 # unless it is joined by a foreign key of its own.
-                joined = {column for table, column in known if table == alias}
+                joined = _joined_by(select, alias, name)
+                joined |= {column for table, column in known if table == alias}
                 if joined & declared.naming or not _joins(relation):
                     found.certain = True
         elif isinstance(other, exp.Subquery):
@@ -2401,6 +2414,19 @@ def _repeating(
             if left is not None:
                 found.columns |= left.columns
                 found.certain |= left.certain
+    return found
+
+
+def _joined_by(select: exp.Select, alias: str, anchor: str) -> set[str]:
+    """The columns of relation *alias* that a test compares with another's.
+
+    However it does: ``COALESCE(n.order_id, 0) = o.order_id``.
+    """
+    found = set()
+    for test in tests(select, alias, anchor):
+        refs = _refs(test)
+        if any(ref[0] != alias for ref in refs):
+            found |= {ref[1] for ref in refs if ref[0] == alias}
     return found
 
 

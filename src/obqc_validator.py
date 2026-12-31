@@ -75,6 +75,7 @@ from .name_suggestions import (
 from .null_logic import may_hold, stated
 from .personal_data import enabled as personal_data_enabled
 from .relation_rows import KeysOf, TableKeys, time_kind, value_columns
+from .relation_uses import is_distinct
 from .relationship_validation import (
     STATUS_CONFIRMED,
     STATUS_PARTIAL,
@@ -4152,7 +4153,7 @@ class OBQCValidator:
             if isinstance(agg, sensitive)
             # sqlglot models DISTINCT as a node wrapping the argument, not as a
             # flag on the call: COUNT(DISTINCT id) is Count(this=Distinct(...)).
-            and not isinstance(agg.this, exp.Distinct)
+            and not is_distinct(agg)
         ]
 
     @staticmethod
@@ -4366,7 +4367,7 @@ class OBQCValidator:
         for agg in self._own_aggregates(select):
             if not (
                 isinstance(agg, (exp.Sum, exp.Avg))
-                and isinstance(agg.this, exp.Distinct)
+                and is_distinct(agg)
                 and agg.find_ancestor(exp.Window) is None
             ):
                 continue
