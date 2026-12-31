@@ -43,7 +43,7 @@ from .constant_values import (
     UNKNOWN,
     is_volatile,
     kind_of,
-    makes_a_value,
+    list_size,
     row_limit,
     value_of,
 )
@@ -177,9 +177,9 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     """Whether two values of column *own* may equal one value of *other*."""
     by = _held(other, keys_of)
     own = own.unnest()
-    if isinstance(own, exp.Cast) and kind_of(own) == "text":
+    of = _held(own.this, keys_of) if isinstance(own, exp.Cast) else ""
+    if isinstance(own, exp.Cast) and kind_of(own) == "text" and of != "text":
         # A number as a text is read as a number again.
-        of = _held(own.this, keys_of)
         if by in ("float", "approx"):
             # '1.0000000000000002' is 1 as a FLOAT, unlike the DOUBLE it is of.
             return of != "float"
@@ -190,6 +190,8 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
         time = _time_of(other, keys_of)
         if time is not None:
             return not _keeps_time(_time_of(own.this, keys_of), time)
+        if by == "" and (of == "decimal" or of.startswith(("int", "exact"))):
+            return _places(own.this, keys_of) != 0  # It may be of an integer.
         if not (by == "decimal" or by.startswith(("int", "exact"))):
             return False
         if not (of == "decimal" or of.startswith(("int", "exact"))):
@@ -199,11 +201,15 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     if not isinstance(own, exp.Column):
         return False
     of = _held(own, keys_of)
+    if of == "text" and not isinstance(other.unnest(), _UNTYPED):
+        # Read as what it is compared with, 'true' is '1' and '01' is '1'; and
+        # as a text, 'S' may be 's'.
+        return by != "text" or _is_collated(other)
     time, beside = _time_of(own, keys_of), _time_of(other, keys_of)
     if beside is not None:
         # Beside a time of a zone, read as one: the clock may skip an hour of
         # it, or the calendar a day.
-        return of == "text" or (beside.zoned and not (time and time.zoned))
+        return beside.zoned and not (time and time.zoned)
     if time is not None and not time.zoned and not time.other:
         # What is not known may be of a zone.
         return by == "" and not isinstance(other.unnest(), _GIVEN)
@@ -213,8 +219,29 @@ def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     if by == "double":
         exact = of in ("float", "double", "approx") or _is_small(own, keys_of)
         return not exact
-    return of == "text" and (by == "decimal" or by.startswith(("int", "exact")))
+    return False
 
+
+def _is_collated(node: exp.Expr, depth: int = 0) -> bool:
+    """Whether a text equal to *node* may be written otherwise: COLLATE NOCASE."""
+    if depth > _MAX_DEPTH:
+        return True
+    for part in node.find_all(exp.Collate):
+        name = part.expression.sql().strip("'\"`").lower()
+        if name not in _EXACT_COLLATIONS and not name.endswith(("_bin", "_bin2")):
+            return True
+    return any(
+        _is_collated(output, depth + 1)
+        for column in node.find_all(exp.Column)
+        for output in _outputs_read(column)
+    )
+
+
+#: Collations that tell any two texts apart.
+_EXACT_COLLATIONS = frozenset({"binary", "c", "posix", "ucs_basic"})
+
+#: What is of no type of its own.
+_UNTYPED = (exp.Null, exp.Placeholder, exp.Parameter)
 
 #: What takes the type of what it is compared with.
 _GIVEN = (exp.Literal, exp.Null, exp.Placeholder, exp.Parameter)
@@ -277,6 +304,10 @@ def _held(node: exp.Expr, keys_of: KeysOf) -> str:
         return "double"
     if isinstance(node, _TEXTS):
         return "text"
+    if isinstance(node, _WHOLE):
+        return "int"
+    if isinstance(node, exp.Collate):
+        return _held(node.this, keys_of)
     kinds = [_held(part, keys_of) for part in _values_of(node)]
     if isinstance(node, exp.Div) and not node.args.get("typed"):
         # A quotient of two integers is no integer, but where / divides them so.
@@ -309,6 +340,29 @@ _TEXTS = (
     exp.ToChar,
     exp.Trim,
     exp.Upper,
+)
+
+#: What returns an integer of anything.
+_WHOLE = (
+    exp.Ascii,
+    exp.Count,
+    exp.DateDiff,
+    exp.Day,
+    exp.DayOfMonth,
+    exp.DayOfWeek,
+    exp.DayOfYear,
+    exp.DenseRank,
+    exp.Hour,
+    exp.Length,
+    exp.Levenshtein,
+    exp.Minute,
+    exp.Month,
+    exp.Quarter,
+    exp.Rank,
+    exp.RowNumber,
+    exp.StrPosition,
+    exp.Week,
+    exp.Year,
 )
 
 #: What returns a DOUBLE of any number.
@@ -990,7 +1044,20 @@ def _is_single(query: exp.Expr) -> bool:
 def returns_one_row(query: exp.Expr) -> bool:
     """Whether *query* returns one row, no more and no less, whatever it reads."""
     query = opened(query)
-    if not isinstance(query, exp.Select) or not _is_single(query):
+    return isinstance(query, exp.Select) and _is_single(query) and _keeps_a_row(query)
+
+
+def _keeps_a_row(query: exp.Expr) -> bool:
+    """Whether *query* returns a row at least, whatever it reads."""
+    query = opened(query)
+    if isinstance(query, exp.Values):
+        return bool(query.expressions)
+    if isinstance(query, exp.Union):
+        clauses = ("limit", "offset", "with_", "with")
+        return not any(query.args.get(clause) for clause in clauses) and any(
+            map(_keeps_a_row, (query.this, query.expression))
+        )
+    if not isinstance(query, exp.Select):
         return False
     made = [node for output in query.selects for node in _generators(output)]
     if made and not any(map(_makes_a_row, made)):
@@ -1171,12 +1238,34 @@ def _generators(node: exp.Expr) -> list[exp.Expr]:
 def _makes_a_row(generator: exp.Expr) -> bool:
     """Whether *generator* is written to make a row: ``UNNEST([a, b])``."""
     if isinstance(generator, exp.ExplodingGenerateSeries):
-        return makes_a_value(generator)
+        return bool(list_size(generator))
     if isinstance(generator, exp.Explode) and not generator.expressions:
-        return makes_a_value(generator.this)
+        return _holds_a_value(generator.this)
     if isinstance(generator, exp.Unnest) and len(generator.expressions) == 1:
-        return makes_a_value(generator.expressions[0])
+        return _holds_a_value(generator.expressions[0])
     return False
+
+
+def _holds_a_value(argument: exp.Expr) -> bool:
+    """Whether a list or range is written to hold a value: ``[a, b]``."""
+    if list_size(argument):
+        # Not [[]], of which PostgreSQL makes no row.
+        held = argument.find(exp.Array)
+        return held is None or not any(e.find(exp.Array) for e in held.expressions)
+    while isinstance(argument, (exp.Paren, exp.Cast)):
+        if isinstance(argument, exp.TryCast) and argument.to.args.get("values"):
+            return False  # NULL, of another size.
+        argument = argument.this
+    several = (exp.Comprehension, exp.Star, exp.Columns, exp.Array)
+    return isinstance(argument, exp.Array) and any(
+        (
+            _keeps_a_row(element)
+            if isinstance(opened(element), (exp.Query, exp.Values))
+            or not isinstance(element, exp.Condition)
+            else element.find(*several) is None
+        )
+        for element in argument.expressions
+    )
 
 
 def _missing(
