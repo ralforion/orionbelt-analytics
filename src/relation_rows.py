@@ -799,7 +799,7 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
 
     In ``CASE WHEN a.flag THEN b.amount ELSE 0 END`` the value is
     ``b.amount``, and ``a.flag`` only decides whether it is taken; the operand
-    of a CASE is half of a comparison.
+    of a CASE is half of a comparison. Nor those an aggregate sorts by.
     """
     if node is None:
         return []
@@ -810,6 +810,8 @@ def value_columns(node: exp.Expr | None) -> list[exp.Column]:
         values.append(node.args.get("default"))
     elif isinstance(node, exp.If):
         values = [node.args.get("true"), node.args.get("false")]
+    elif isinstance(node, (exp.Order, exp.HavingMax)):
+        values = [node.this]
     else:
         values = [
             item
@@ -826,12 +828,96 @@ def _counted_by(node: exp.Expr) -> set[Ref]:
     Of its value, or where that is a constant, of the conditions: ``SUM(CASE
     WHEN o.total > 5 THEN 1 END)`` counts orders.
     """
-    values = {
+    return _values_read(node) or _refs(node) or _refs_filtered(node)
+
+
+def _values_read(node: exp.Expr) -> set[Ref]:
+    return {
         ref
         for column in value_columns(node)
         if (ref := _ref(column)) and not _is_tested(column, node)
     }
-    return values or _refs(node)
+
+
+def _refs_filtered(node: exp.Expr) -> set[Ref]:
+    """What the FILTER of aggregate *node* reads: ``COUNT(*) FILTER (...)``."""
+    held = node.parent
+    if isinstance(held, exp.Filter) and held.this is node:
+        return _refs(held.expression)
+    return set()
+
+
+def _counted_apart(node: exp.Expr) -> list[set[Ref]]:
+    """:func:`_counted_by`, of each value aggregate *node* adds up alone.
+
+    ``COALESCE(o.total, l.qty)`` is one or the other, and ``o.total - l.off``
+    adds up both: an order's total is repeated by its lines in either. In
+    ``o.total * l.qty`` it is not, which is a value of the line.
+    """
+    return _apart_in(node.this) or [_counted_by(node)]
+
+
+#: How many values :func:`_apart_in` tells apart in a product.
+_MOST_APART = 64
+
+
+def _apart_in(node: exp.Expr | None) -> list[set[Ref]]:
+    found: list[set[Ref]] = []
+    for leaf in _added_values(node):
+        if isinstance(leaf, (exp.Mul, exp.Div)):
+            by = [_values_read(leaf.expression)]
+            if isinstance(leaf, exp.Mul):
+                by = _apart_in(leaf.expression)
+            ones = _apart_in(leaf.this) or [set()]
+            by = by or [set()]
+            if len(ones) * len(by) > _MOST_APART:
+                ones, by = [_values_read(leaf)], [set()]
+            found += [one | other for one in ones for other in by]
+        else:
+            found.append(_values_read(leaf))
+    return [refs for refs in found if refs]
+
+
+def _added_values(node: exp.Expr | None) -> list[exp.Expr]:
+    """The values *node* is one of, or the sum of: of a CASE, what it returns."""
+    if node is None:
+        return []
+    if isinstance(node, (exp.Case, exp.If)):
+        values = _values_of(node)
+    elif isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
+        values = [node.this, *node.expressions]
+    elif isinstance(node, (exp.Add, exp.Sub)):
+        values = [node.this, node.expression]
+    elif isinstance(node, exp.Distinct):
+        values = list(node.expressions)
+    elif isinstance(node, _KEEP_ADDED) or (
+        isinstance(node, (exp.Mul, exp.Div)) and not _reads_any(node.expression)
+    ):
+        values = [node.this]
+    elif isinstance(node, exp.Mul) and not _reads_any(node.this):
+        values = [node.expression]
+    else:
+        return [node]
+    return [leaf for value in values for leaf in _added_values(value)]
+
+
+def _reads_any(node: exp.Expr) -> bool:
+    return node.find(exp.Column, exp.AggFunc) is not None
+
+
+#: What a value is still that value in, for whether it is added up.
+_KEEP_ADDED = (
+    exp.Abs,
+    exp.Cast,
+    exp.HavingMax,
+    exp.IgnoreNulls,
+    exp.Neg,
+    exp.Nullif,
+    exp.Order,
+    exp.Paren,
+    exp.RespectNulls,
+    exp.Round,
+)
 
 
 def _is_tested(column: exp.Column, node: exp.Expr) -> bool:
@@ -1612,6 +1698,26 @@ def _reads(window: exp.Window) -> str:
     return "itself" if _by_rows(window) and start == end == "CURRENT ROW" else ""
 
 
+def _reads_one_row(window: exp.Window) -> bool:
+    """Whether the frame of *window* has one row at most, so repeats none."""
+    spec = window.args.get("spec")
+    if spec is None or not _by_rows(window):
+        return False
+
+    def at(bound: str) -> Any:
+        """How many rows after its own: -1 for ``1 PRECEDING``."""
+        value, side = spec.args.get(bound), spec.args.get(f"{bound}_side")
+        if value is None or value == "CURRENT ROW":
+            return 0 if bound == "end" or value is not None else None
+        rows = value_of(value) if isinstance(value, exp.Expr) else UNKNOWN
+        if not isinstance(rows, Decimal):
+            return None
+        return -rows if str(side).upper() == "PRECEDING" else rows
+
+    start, end = at("start"), at("end")
+    return start is not None and end is not None and end <= start
+
+
 def _by_rows(window: exp.Window) -> bool:
     spec = window.args.get("spec")
     return spec is not None and str(spec.args.get("kind") or "").upper() == "ROWS"
@@ -2066,9 +2172,12 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
     counting = [node for node in merging if not isinstance(node, _ONCE)]
     if counting:
         each = [
-            _counted_by(node)
+            counted
             for node in counting
-            if not isinstance(node.this, exp.Distinct)
+            # Of one value a repeat is counted once, but so are two rows of it:
+            # SUM(DISTINCT total) is no way out of repeats, COUNT(DISTINCT id) is.
+            if not (isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct))
+            for counted in _counted_apart(node)
         ]
         found.append(Reading(measured(select), keys, each))
     for node in select.find_all(exp.Sum, exp.Count, exp.Avg):
@@ -2080,27 +2189,31 @@ def readings(select: exp.Select, keys_of: KeysOf) -> list[Reading]:
         ):
             continue
         window = _stated(window, select)
-        if _reads(window) == "itself":
+        if _reads_one_row(window):
             continue
         partition = list(window.args.get("partition_by") or [])
-        each = [_counted_by(node)]
+        each = _counted_apart(node)
         if merging or select.args.get("group") is not None:
             # It runs over the groups, one of each value of the keys.
             each = [_repeated_by_groups(select, node, keys, keys_of)]
             # A sum of the groups' sums is one of all their rows.
-            each += map(_counted_by, _added_up(node))
+            each += [c for inner in _added_up(node) for c in _counted_apart(inner)]
         found += [Reading(counted, partition, [counted]) for counted in each if counted]
     return found
 
 
 def _added_up(node: exp.Expr) -> list[exp.Expr]:
-    """The sums and counts *node* adds up: that of ``SUM(SUM(x)) OVER ()``."""
+    """The sums and counts *node* adds up: that of ``SUM(SUM(x)) OVER ()``.
+
+    Not one a condition reads, nor a ratio of two.
+    """
     if not isinstance(node, exp.Sum):
         return []
     return [
         inner
-        for inner in node.find_all(exp.Sum, exp.Count)
-        if inner is not node and not isinstance(inner.this, exp.Distinct)
+        for inner in _added_values(node.this)
+        if isinstance(inner, (exp.Sum, exp.Count))
+        and not isinstance(inner.this, exp.Distinct)
     ]
 
 
@@ -2274,10 +2387,13 @@ def _repeating(
         if isinstance(other, exp.Table):
             if whole.get(alias) is False:
                 found.certain = True
-            elif keys_of(other) is not None and not _joins(relation):
+            elif (declared := keys_of(other)) is not None:
                 # No key says: its relationships do, once *relation* is
-                # written in. They would tell of joins inside it as well.
-                found.certain = True
+                # written in. They would tell of joins inside it as well,
+                # unless it is joined by a foreign key of its own.
+                joined = {column for table, column in known if table == alias}
+                if joined & declared.naming or not _joins(relation):
+                    found.certain = True
         elif isinstance(other, exp.Subquery):
             columns = {column for table, column in known if table == alias}
             outside = _told(tests(select, alias, name), alias, known)
