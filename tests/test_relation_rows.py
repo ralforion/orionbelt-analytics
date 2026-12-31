@@ -1743,6 +1743,9 @@ def test_a_relation_of_two_tables_repeated_by_an_asof_join(
         ("SUM(DISTINCT o.total)", "warns", 30),
         ("SUM(DISTINCT l.qty)", "passes", 3),
         ("COUNT(DISTINCT o.order_id)", "passes", 2),
+        ("COUNT(DISTINCT o.order_id ORDER BY o.order_id)", "passes", 2),
+        ("COUNT(o.order_id ORDER BY o.order_id)", "blocks", 4),
+        ("SUM(DISTINCT o.total ORDER BY o.total)", "warns", 30),
         ("COUNT(*) FILTER (WHERE o.total > 0)", "warns", 4),
         ("COUNT(*) FILTER (WHERE l.qty > 0)", "passes", 4),
     ],
@@ -1766,6 +1769,9 @@ def test_what_an_aggregate_adds_up(
         ),
         ("SUM(COALESCE(SUM(o.total), 0)) OVER ()", "blocks"),
         ("SUM(SUM(o.total) * 2) OVER ()", "blocks"),
+        ("SUM(SUM(o.total) FILTER (WHERE o.total > 0)) OVER ()", "blocks"),
+        ("SUM(COALESCE(SUM(o.total) FILTER (WHERE o.total > 0), 0)) OVER ()", "blocks"),
+        ("SUM(MAX(o.total) FILTER (WHERE o.total > 0)) OVER ()", "passes"),
         (
             "SUM(SUM(o.total)) OVER (ORDER BY i.product_id "
             "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)",
@@ -1794,11 +1800,56 @@ def test_what_a_window_adds_up_of_groups(
         "SELECT DISTINCT order_id, total FROM main.orders",
     ],
 )
+@pytest.mark.parametrize(
+    "key",
+    ["n.order_id", "COALESCE(n.order_id, 0)", "ABS(n.order_id)", "n.order_id + 0"],
+)
 def test_a_table_without_a_key_repeats_by_its_foreign_key(
-    shop: tuple[Any, OBQCValidator], measure: str
+    shop: tuple[Any, OBQCValidator], measure: str, key: str
 ) -> None:
     connection, validator = shop
     sql = f"WITH orders AS ({measure}) SELECT SUM(o.total) FROM orders o "
-    sql += "JOIN main.notes n ON n.order_id = o.order_id"
+    sql += f"JOIN main.notes n ON {key} = o.order_id"
     assert connection.execute(sql).fetchone()[0] == 50
     assert _verdict(validator, sql) == "blocks"
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "verdict"),
+    [
+        ("COUNT(DISTINCT o.order_id ORDER BY o.order_id)", "passes"),
+        ("SUM(DISTINCT o.total ORDER BY o.total)", "warns"),
+        ("COUNT(o.order_id ORDER BY o.order_id)", "blocks"),
+    ],
+)
+def test_distinct_values_that_are_sorted_are_distinct(
+    shop: tuple[Any, OBQCValidator], aggregate: str, verdict: str
+) -> None:
+    _, validator = shop
+    sql = f"SELECT {aggregate} FROM main.orders o JOIN main.lines l "
+    sql += "ON l.order_id = o.order_id"
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize("measure", ["o.total", "o.total + l.qty * {}"])
+def test_many_branches_of_one_measure_are_judged_once(
+    shop: tuple[Any, OBQCValidator], monkeypatch: pytest.MonkeyPatch, measure: str
+) -> None:
+    import src.relation_rows as rows
+
+    calls = []
+    plain = rows._repeating
+    monkeypatch.setattr(
+        rows, "_repeating", lambda *a, **k: calls.append(1) or plain(*a, **k)
+    )
+    _, validator = shop
+    seen = []
+    for branches in (2, 64):
+        calls.clear()
+        cases = " ".join(
+            f"WHEN l.qty = {n} THEN {measure.format(n)}" for n in range(branches)
+        )
+        sql = f"{_DISTINCT_ORDERS}SUM(CASE {cases} END) {_WITH_LINES}"
+        assert _verdict(validator, sql) == "blocks"
+        seen.append(len(calls))
+    assert 0 < seen[0] == seen[1]
