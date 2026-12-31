@@ -35,7 +35,10 @@ COLUMNS = {
     "days": ["day", "amount"],
     "events": ["event_id", "order_id"],
     "visits": ["visit_id", "day"],
+    "notes": ["order_id", "note"],
 }
+#: Tables that declare no primary key.
+KEYLESS = {"notes"}
 FOREIGN = {
     "orders": {"customer_id": "customers"},
     "lines": {"order_id": "orders", "product_id": "products"},
@@ -46,8 +49,9 @@ FOREIGN = {
     "shifts": {"hour": "hours"},
     "visits": {"day": "days"},
     "events": {"order_id": "orders"},
+    "notes": {"order_id": "orders"},
 }
-TYPES = dict.fromkeys(("name", "region", "label", "status"), "VARCHAR")
+TYPES = dict.fromkeys(("name", "region", "label", "status", "note"), "VARCHAR")
 TYPES |= {"weight": "FLOAT", "width": "DOUBLE", "account_id": "BIGINT"}
 TYPES |= {"price": "DECIMAL(12,2)", "tick": "TIMESTAMP_NS", "hour": "TIMESTAMPTZ"}
 TYPES |= {"day": "DATE", "event_id": "BIGINT"}
@@ -93,11 +97,12 @@ def shop() -> tuple[Any, OBQCValidator]:
         INSERT INTO days VALUES ('2011-12-30', 10), ('2011-12-31', 20);
         CREATE TABLE visits AS SELECT row_number() OVER () AS visit_id, day FROM days;
         CREATE TABLE events (event_id BIGINT PRIMARY KEY, order_id INT);
+        CREATE TABLE notes AS SELECT order_id, 'n' AS note FROM lines;
         INSERT INTO events VALUES (9007199254740992, 1), (9007199254740993, 1);
         """)
     tables = []
     for table, columns in COLUMNS.items():
-        key = columns[0]
+        key = columns[0] if table not in KEYLESS else ""
         infos = [
             ColumnInfo(
                 c,
@@ -112,7 +117,7 @@ def shop() -> tuple[Any, OBQCValidator]:
             {"column": c, "referenced_table": t, "referenced_column": c}
             for c, t in FOREIGN.get(table, {}).items()
         ]
-        tables.append(TableInfo(table, "main", infos, [key], foreign))
+        tables.append(TableInfo(table, "main", infos, [key] if key else [], foreign))
     generator = OntologyGenerator(base_uri="http://example.com/ontology/")
     generator.generate_from_schema(tables)
     validator = OBQCValidator()
@@ -1713,5 +1718,87 @@ def test_a_relation_of_two_tables_repeated_by_an_asof_join(
         f"WITH m AS ({measure}) SELECT SUM(m.total) FROM main.lines l {kind} m "
         "ON l.order_id = m.order_id AND l.line_id >= m.order_id"
     )
+    assert connection.execute(sql).fetchone()[0] == 50
+    assert _verdict(validator, sql) == "blocks"
+
+
+@pytest.mark.parametrize(
+    ("measure", "verdict", "total"),
+    [
+        # One value or the other, or the sum of both.
+        ("SUM(COALESCE(o.total, l.qty))", "blocks", 50),
+        ("SUM(CASE WHEN l.qty > 1 THEN l.qty ELSE o.total END)", "blocks", 42),
+        ("SUM(GREATEST(o.total, l.qty))", "blocks", 50),
+        ("SUM(o.total + l.qty)", "blocks", 55),
+        ("SUM(COALESCE(o.total, l.qty) * 2)", "blocks", 100),
+        ("SUM(o.total * CASE WHEN l.qty > 0 THEN 1 ELSE 0 END)", "blocks", 50),
+        # A value of the line.
+        ("SUM(o.total * l.qty)", "passes", 60),
+        ("SUM(o.total * COALESCE(l.qty, 1))", "passes", 60),
+        ("SUM(l.qty + 1)", "passes", 9),
+        # What it sorts by is no part of it.
+        ("SUM(o.total ORDER BY l.qty)", "blocks", 50),
+        ("AVG(o.total ORDER BY l.line_id)", "blocks", 12.5),
+        ("SUM(l.qty ORDER BY o.total)", "passes", 5),
+        ("SUM(DISTINCT o.total)", "warns", 30),
+        ("SUM(DISTINCT l.qty)", "passes", 3),
+        ("COUNT(DISTINCT o.order_id)", "passes", 2),
+        ("COUNT(*) FILTER (WHERE o.total > 0)", "warns", 4),
+        ("COUNT(*) FILTER (WHERE l.qty > 0)", "passes", 4),
+    ],
+)
+def test_what_an_aggregate_adds_up(
+    shop: tuple[Any, OBQCValidator], measure: str, verdict: str, total: float
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_ORDERS}{measure} {_WITH_LINES}"
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("output", "verdict"),
+    [
+        ("SUM(CASE WHEN SUM(o.total) > 15 THEN 1 ELSE 0 END) OVER ()", "passes"),
+        (
+            "SUM(CASE WHEN SUM(o.total) > 15 THEN SUM(o.total) ELSE 0 END) OVER ()",
+            "blocks",
+        ),
+        ("SUM(COALESCE(SUM(o.total), 0)) OVER ()", "blocks"),
+        ("SUM(SUM(o.total) * 2) OVER ()", "blocks"),
+        (
+            "SUM(SUM(o.total)) OVER (ORDER BY i.product_id "
+            "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)",
+            "passes",
+        ),
+        ("SUM(SUM(o.total)) OVER (ORDER BY i.product_id ROWS CURRENT ROW)", "passes"),
+        ("SUM(SUM(o.total)) OVER (ORDER BY i.product_id ROWS 1 PRECEDING)", "blocks"),
+        ("SUM(SUM(o.total)) OVER (ORDER BY i.product_id)", "blocks"),
+    ],
+)
+def test_what_a_window_adds_up_of_groups(
+    shop: tuple[Any, OBQCValidator], output: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_LINES}SELECT i.product_id, {output} {_TO_ORDERS} "
+    sql += "GROUP BY i.product_id"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        "SELECT DISTINCT o.order_id, o.total FROM main.orders o "
+        "JOIN main.customers c ON c.customer_id = o.customer_id",
+        "SELECT DISTINCT order_id, total FROM main.orders",
+    ],
+)
+def test_a_table_without_a_key_repeats_by_its_foreign_key(
+    shop: tuple[Any, OBQCValidator], measure: str
+) -> None:
+    connection, validator = shop
+    sql = f"WITH orders AS ({measure}) SELECT SUM(o.total) FROM orders o "
+    sql += "JOIN main.notes n ON n.order_id = o.order_id"
     assert connection.execute(sql).fetchone()[0] == 50
     assert _verdict(validator, sql) == "blocks"
