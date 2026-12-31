@@ -2161,3 +2161,29 @@ def test_the_statement_is_read_once_for_all_its_queries(
         assert _verdict(validator, sql) == "passes"
         seen.append(len(calls))
     assert 0 < seen[0] == seen[1]
+
+
+@pytest.mark.parametrize(
+    ("beside", "verdict"),
+    [
+        ([], "passes"),
+        (["COUNT(*)"], "passes"),
+        (["COUNT(*)", "SUM(DISTINCT i.product_id)", "MAX(o.total)"], "passes"),
+        # It counts each line once with its filter or without.
+        (["SUM(i.product_id) FILTER (WHERE o.total > 5)"], "passes"),
+        (["SUM(o.total)"], "blocks"),
+    ],
+)
+@pytest.mark.parametrize("constant", ["{}", "{}.0", "{} + 0"])
+def test_only_a_filter_that_is_needed_counts_against_their_limit(
+    shop: tuple[Any, OBQCValidator], constant: str, beside: list[str], verdict: str
+) -> None:
+    connection, validator = shop
+    sums = [
+        f"SUM(o.total) FILTER (WHERE i.product_id = {constant.format(n)})"
+        for n in range(1, 31)
+    ]
+    for outputs in (sums + beside, beside + sums):
+        sql = f"{_DISTINCT_LINES}SELECT {', '.join(outputs)} {_TO_ORDERS}"
+        connection.execute(sql)
+        assert _verdict(validator, sql) == verdict, outputs[0]

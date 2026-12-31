@@ -2242,10 +2242,6 @@ class Reading:
     open: bool = False
 
 
-#: How many aggregates of one SELECT are judged by a filter of their own.
-_MOST_FILTERS = 30
-
-
 def readings(
     select: exp.Select, keys_of: KeysOf, telling: set[str] | None
 ) -> list[Reading]:
@@ -2266,10 +2262,6 @@ def readings(
             tuple(reading.keys),
             tuple(_shape(test, telling) for test in reading.where),
         )
-        if same not in found and len(found) >= _MOST_FILTERS and reading.where:
-            # As if of all rows, which no more than blocks what may be right.
-            add(node, replace(reading, where=[], nodes=[]))
-            return
         found.setdefault(same, reading).nodes.append(node)
 
     merging = list(_merging(select))
@@ -2324,7 +2316,7 @@ def _shape(test: exp.Expr, telling: set[str] | None) -> exp.Expr:
         and isinstance(test, exp.EQ)
         and isinstance(test.this, exp.Column)
         and isinstance(test.expression, exp.Literal)
-        and (test.expression.is_string or test.expression.is_int)
+        and (test.expression.is_string or "e" not in test.expression.name.lower())
         and test.this.name.lower() not in telling
         and not any(
             side.meta.get(mark)
@@ -2530,19 +2522,52 @@ def _beside(select: exp.Select, seeds: set[Ref], anchor: str, name: str) -> set[
         known |= more
 
 
-def left_open(
+#: How many aggregates are judged by a filter of their own, for one relation.
+_MOST_FILTERS = 30
+
+
+def repeats_of(
     select: exp.Select,
     relation: exp.Subquery,
     given: set[str],
-    reading: Reading,
+    counting: list[Reading],
     keys_of: KeysOf,
-) -> tuple[Missing | None, set[str]]:
-    """:func:`_open_to`, and if that is any, in the rows *reading* reads alone."""
-    found, fixed = _open_to(select, relation, given, reading, keys_of)
-    if reading.where and (found is None or found):
-        with _narrowed(select, reading.where):
-            found, _ = _open_to(select, relation, given, reading, keys_of)
-    return found, fixed
+) -> Iterator[tuple[Reading, Missing | None, set[str], Missing]]:
+    """What repeats the rows that each of *counting* counts, beside *relation*.
+
+    Yields:
+        Each reading, what *relation* has several rows of for it and the
+        columns that are fixed (:func:`_open_to`), and what repeats the rows
+        of *relation* itself (:func:`_repeated_in`). First of all rows, and
+        only where that is any, of those its filter leaves: another needs
+        none of the :data:`_MOST_FILTERS`. Past those it is as if of all rows,
+        which no more than blocks what may be right.
+    """
+    of_all: dict[Any, tuple[Missing | None, set[str], Missing]] = {}
+    filtered = 0
+    for reading in counting:
+        if not reading.each and reading.nodes:
+            continue  # It counts no row twice, however often it is there.
+        alike = (
+            frozenset(frozenset(refs) for refs in reading.each),
+            frozenset(reading.counted),
+            tuple(reading.keys),
+        )
+        if alike not in of_all:
+            of_all[alike] = (
+                *_open_to(select, relation, given, reading, keys_of),
+                _repeated_in(select, relation, reading, keys_of),
+            )
+        left, fixed, own = of_all[alike]
+        open_ = left is None or bool(left)
+        if reading.where and (open_ or own) and filtered < _MOST_FILTERS:
+            filtered += 1
+            with _narrowed(select, reading.where):
+                if open_:
+                    left, _ = _open_to(select, relation, given, reading, keys_of)
+                if own:
+                    own = _repeated_in(select, relation, reading, keys_of)
+        yield reading, left, fixed, own
 
 
 def _open_to(
@@ -2597,17 +2622,6 @@ def _keys_fixed(keys: list[exp.Expr], keys_of: KeysOf, lenient: bool) -> set[Ref
         if (ref := _ref(_unshifted(key))) is not None
         and (lenient or not _may_fail(key, keys_of))
     }
-
-
-def repeated_by(
-    select: exp.Select, relation: exp.Subquery, reading: Reading, keys_of: KeysOf
-) -> Missing:
-    """:func:`_repeated_in`, and if that is any, in the rows *reading* reads alone."""
-    found = _repeated_in(select, relation, reading, keys_of)
-    if found and reading.where:
-        with _narrowed(select, reading.where):
-            found = _repeated_in(select, relation, reading, keys_of)
-    return found
 
 
 def _repeated_in(
@@ -2777,7 +2791,7 @@ def _left_open(
     joined: bool = False,
     lenient: bool = False,
 ) -> tuple[Missing | None, set[str]]:
-    """:func:`left_open` of one row counted, or with *joined* of one of each
+    """:func:`_open_to` of one row counted, or with *joined* of one of each
     relation an equality joins to it."""
     name, counted = relation.alias_or_name.lower(), reading.counted
     others = {r.alias_or_name.lower() for r in relations(select)} - {name}
@@ -2785,7 +2799,7 @@ def _left_open(
     if not anchors:
         if any(ref[0] == name for ref in counted):
             # Only its own values are counted: it repeats none of them
-            # (:func:`repeated_by`: others may).
+            # (:func:`_repeated_in`: others may).
             return Missing(), given
         anchors = [None]
     keys = _keys_fixed(reading.keys, keys_of, lenient)
