@@ -40,6 +40,7 @@ from sqlglot import exp
 
 from .constant_values import UNKNOWN, is_volatile, kind_of, row_limit, value_of
 from .group_grain import ONE_READ, ROW_GENERATORS
+from .null_logic import quantifier_of
 from .relation_uses import settling
 
 #: A column of a relation in a SELECT: (its alias, the column), lower-cased.
@@ -151,10 +152,21 @@ def _is_whole_number(node: exp.Expr) -> bool:
 
 def _rounds(own: exp.Expr, other: exp.Expr, keys_of: KeysOf) -> bool:
     """Whether two values of column *own* may equal one value of *other*."""
+    by = _held(other, keys_of)
+    own = own.unnest()
+    if isinstance(own, exp.Cast) and kind_of(own) == "text":
+        # A number as a text is read as a number again.
+        of = _held(own.this, keys_of)
+        if by in ("float", "double", "approx"):
+            return _rounds(own.this, other, keys_of)
+        if not (by == "decimal" or by.startswith(("int", "exact"))):
+            return False
+        if not (of == "decimal" or of.startswith(("int", "exact"))):
+            return of != "boolean"
+        return not _fits(_places(own.this, keys_of), _places(other, keys_of))
     own = _unshifted(own)
     if not isinstance(own, exp.Column):
         return False
-    by = _held(other, keys_of)
     of = _held(own, keys_of)
     of = _KINDS.get(of, of) if of not in ("float", "double") else of
     if by in ("float", "approx"):
@@ -184,7 +196,8 @@ def _is_small(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
         return True
     if isinstance(node, exp.Literal):
         value = value_of(node)
-        return isinstance(value, Decimal) and abs(value) < 2**31
+        whole = isinstance(value, Decimal) and value == value.to_integral_value()
+        return whole and abs(value) < 2**31
     if isinstance(node, (exp.Add, exp.Sub, *_KEEP_KIND)):
         parts = _values_of(node)
         return bool(parts) and all(_is_small(n, keys_of, depth + 1) for n in parts)
@@ -284,18 +297,87 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
             node.this, keys_of
         )
     if to in ("int", "decimal"):
-        # 1.01 and 1.02 are one integer, '1' and '01' one number.
-        return of in ("text", "approx") or (to == "int" and "," in of)
+        # 1.01 and 1.02 are one integer and one DECIMAL(9, 1), '1' and '01'
+        # one number.
+        if not of.startswith("exact"):
+            return of not in ("boolean", "date")
+        return not _fits(_places(node.this, keys_of), _places(node, keys_of))
     if to == "text":
         # VARCHAR(3) may cut two texts to one.
         return bool(node.args["to"].expressions) and not of.startswith("exact")
     if to == "bool":
         return of != "boolean"
-    return node.args["to"].this == exp.DataType.Type.DATE and of != "date"
+    if of in ("text", "date"):
+        # '2024-1-1' and '2024-01-01' are one day, 'A0' and 'a0' one UUID.
+        return of == "text"
+    into = node.args["to"]
+    if into.this not in _SHORT_TIMES:
+        return any(p.name.isdigit() and int(p.name) < 6 for p in into.expressions)
+    return True
+
+
+#: Types that keep less of a time than a timestamp's microseconds.
+_SHORT_TIMES = frozenset(
+    {
+        exp.DataType.Type.DATE,
+        exp.DataType.Type.DATE32,
+        exp.DataType.Type.TIME,
+        exp.DataType.Type.TIMETZ,
+        exp.DataType.Type.TIMESTAMP_S,
+        exp.DataType.Type.TIMESTAMP_MS,
+        exp.DataType.Type.SMALLDATETIME,
+        exp.DataType.Type.YEAR,
+    }
+)
 
 
 #: The kinds :mod:`src.constant_values` names, as a table's columns' are.
 _KINDS = {"int": "exact", "decimal": "exact", "float": "approx", "double": "approx"}
+
+
+def _fits(places: int | None, into: int | None) -> bool:
+    """Whether numbers of *places* after the point keep them all in *into*."""
+    return places == 0 or (places is not None and into is not None and places <= into)
+
+
+def _places(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> int | None:
+    """How many digits number *node* has after its point at most, if known."""
+    node = node.unnest()
+    if depth > _MAX_DEPTH:
+        return None
+    if isinstance(node, exp.Column):
+        column = _stored(node, keys_of)
+        if column is not None:
+            kind = column[0].kinds.get(column[1], "")
+            if kind == "exact":
+                return 0
+            digits = re.fullmatch(r"exact\(\d+,(\d+)\)", kind)
+            return int(digits[1]) if digits is not None else None
+        parts = _outputs_read(node)
+    elif isinstance(node, exp.Cast):
+        if kind_of(node) == "int":
+            return 0
+        given = [param.name for param in node.to.expressions]
+        if kind_of(node) != "decimal" or not given or not all(map(str.isdigit, given)):
+            return None
+        return int(given[1]) if len(given) > 1 else 0
+    elif isinstance(node, exp.Literal):
+        value = value_of(node)
+        if not isinstance(value, Decimal):
+            return None
+        exponent = value.as_tuple().exponent
+        return max(-exponent, 0) if isinstance(exponent, int) else None
+    elif isinstance(node, (exp.Count, exp.RowNumber, exp.Rank, exp.DenseRank)):
+        return 0
+    elif isinstance(node, (exp.Add, exp.Sub, exp.Mul, *_KEEP_KIND)):
+        parts = _values_of(node)
+    else:
+        return None
+    each = [_places(part, keys_of, depth + 1) for part in parts]
+    known = [places for places in each if places is not None]
+    if not known or len(known) < len(each):
+        return None
+    return sum(known) if isinstance(node, exp.Mul) else max(known)
 
 
 def _relation_of(column: exp.Column) -> exp.Expr | None:
@@ -413,13 +495,23 @@ def _equated(condition: exp.Expr | None) -> list[tuple[exp.Expr, exp.Expr]]:
                 found += _equated(test)
         return found + [pair for pair in least if pair in most]
     if isinstance(condition, (exp.EQ, exp.NullSafeEQ)):
-        return [(condition.this, condition.expression)]
+        left = _one_compared(condition.this)
+        right = _one_compared(condition.expression)
+        return [(left, right)] if left is not None and right is not None else []
     if isinstance(condition, exp.Between):
         low, high = condition.args["low"], condition.args["high"]
         return [(condition.this, low)] if low == high else []
     if isinstance(condition, exp.In) and len(condition.expressions) == 1:
         return [(condition.this, condition.expressions[0])]
     return []
+
+
+def _one_compared(side: exp.Expr) -> exp.Expr | None:
+    """The one value *side* of an equality is, or None: ``ANY (SELECT ...)``."""
+    if quantifier_of(side) is None:
+        return side
+    one = isinstance(side, exp.Any) and isinstance(side.this, exp.Subquery)
+    return side.this if one and _is_single(side.this) else None
 
 
 #: What fixes a column: it is one value where all of these are.
@@ -599,6 +691,17 @@ def _is_single(query: exp.Expr) -> bool:
     return aggregates(query) or not relations(query)
 
 
+def returns_one_row(query: exp.Expr) -> bool:
+    """Whether *query* returns one row, no more and no less, whatever it reads."""
+    query = query.unnest()
+    if not isinstance(query, exp.Select) or not _is_single(query):
+        return False
+    allowed = {"expressions", "kind"}
+    if aggregates(query):
+        allowed |= {"from", "from_", "joins", "where"}
+    return {arg for arg, value in query.args.items() if value} <= allowed
+
+
 def _numbered(test: exp.Expr, name: str) -> tuple[bool, bool]:
     """Whether one count alone passes *test*, and whether it can only be the 1.
 
@@ -628,7 +731,13 @@ def _numbered(test: exp.Expr, name: str) -> tuple[bool, bool]:
         return _numbered(exp.EQ(this=test.this.copy(), expression=only.copy()), name)
     if not isinstance(test, (exp.EQ, exp.LTE, exp.LT, exp.GT, exp.GTE)):
         return False, False
-    left, right = test.this, test.expression
+    if isinstance(test, exp.EQ):
+        pair = _equated(test)
+        if not pair:
+            return False, False
+        left, right = pair[0]
+    else:
+        left, right = test.this, test.expression
     flipped = _count(left) is not UNKNOWN or (
         name != "" and not any(ref[0] == name for ref in _refs(left))
     )
