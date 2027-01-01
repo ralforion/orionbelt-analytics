@@ -472,7 +472,7 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
         return added_to in ("float", "double", "approx", "text", "")
     if isinstance(node, exp.Coalesce):
         # NULL and the constant are one.
-        if _may_be_null(_bare(node.this), keys_of) or _may_fail(node.this, keys_of):
+        if _may_be_null(node.this, keys_of):
             return True
         return any(_merges_as(node.this, o, keys_of) for o in node.expressions)
     of = _held(node.this, keys_of)
@@ -718,11 +718,17 @@ def _may_fail(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
 def _may_be_null(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
     """Whether *node* may be NULL: not a constant, nor a key no outer join leaves out.
 
-    Nor one that a relation returns, where it is none there.
+    Nor a cast of one that cannot fail, nor what a relation returns where it is
+    none there.
     """
-    node = node.unnest()
-    while isinstance(node, exp.Cast) and not isinstance(node, exp.TryCast):
-        node = node.this.unnest()
+    node = node.unalias().unnest()
+    if isinstance(node, exp.Cast):
+        if isinstance(node, exp.TryCast) and not _always_fits(node, keys_of):
+            return True
+        return _may_be_null(node.this, keys_of, depth)
+    if isinstance(node, exp.Coalesce):
+        parts = (node.this, *node.expressions)
+        return all(_may_be_null(part, keys_of, depth) for part in parts)
     if value_of(node) not in (None, UNKNOWN):
         return False
     relation = _relation_of(node) if isinstance(node, exp.Column) else None
@@ -736,27 +742,35 @@ def _may_be_null(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
     if not isinstance(inner, exp.Select) or _groups_apart(inner):
         return True
     read = [p for p in inner.selects if p.alias_or_name.lower() == name]
-    return len(read) != 1 or _may_be_null(_bare(read[0]), keys_of, depth + 1)
+    return len(read) != 1 or _may_be_null(read[0], keys_of, depth + 1)
 
 
 def _is_left_out(node: exp.Expr, relation: exp.Expr) -> bool:
     """Whether an outer join returns rows without *relation* that *node* reads.
 
-    One of the joins before it, if *node* is in the ON of one.
+    Its own, if that is a LEFT or FULL one, or a RIGHT or FULL one after it. Of
+    the joins before it only, if *node* is in the ON of one.
     """
-    around: list[exp.Expr] = [node]
-    while around[-1].parent is not None:
-        around.append(around[-1].parent)
-    reading = {id(part) for part in around}
+    reading = {id(node)}
+    around = node.parent
+    while around is not None:
+        reading.add(id(around))
+        around = around.parent
     within: exp.Expr | None = None
     holder: exp.Expr | None = relation  # It has joins itself in (a JOIN b).
     while holder is not None:
-        for join in holder.args.get("joins") or []:
+        joins = holder.args.get("joins") or []
+        entered = not any(join is within for join in joins)
+        for join in joins:
             on = join.args.get("on")
             if on is not None and id(on) in reading:
                 break
             side = (join.side or "").upper()
-            if side in ("RIGHT", "FULL") or (side and join is within):
+            if join is within:
+                entered = True
+                if side in ("LEFT", "FULL"):
+                    return True
+            elif entered and side in ("RIGHT", "FULL"):
                 return True
         if isinstance(holder, exp.Select):
             break
