@@ -1280,11 +1280,11 @@ class DatabaseManager:
         return str(name) if name else None
 
     def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
-        """The connected database's 128-bit integer columns, where it reports them.
+        """The connected database's integer columns wider than INTEGER.
 
-        Only DuckDB does (see ``DuckDBDriver.wide_integer_columns``): its
-        reflection once called them INTEGER, and an ontology from then may
-        still. None when the driver cannot say.
+        Of those its reflection calls INTEGER, or once did, as an ontology
+        from then may still. Only DuckDB reports them (see
+        ``DuckDBDriver.wide_integer_columns``). None when the driver cannot say.
         """
         reader = getattr(self._driver, "wide_integer_columns", None)
         if reader is None:

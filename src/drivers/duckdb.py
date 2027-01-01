@@ -10,7 +10,7 @@ import threading
 from dataclasses import replace
 from typing import Any
 
-from sqlalchemy import MetaData, create_engine, event, inspect, text
+from sqlalchemy import MetaData, bindparam, create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DatabaseError, OperationalError, SQLAlchemyError
 from sqlalchemy.pool import NullPool, Pool, StaticPool
@@ -476,6 +476,9 @@ class DuckDBDriver(DatabaseDriver):
     #: integers would read to them as other things).
     _NATIVE_ONLY = frozenset({"HUGEINT", "UHUGEINT"})
 
+    #: Types it reflects as INTEGER that hold numbers an INTEGER does not.
+    _WIDER_THAN_INTEGER = ("HUGEINT", "UHUGEINT", "UBIGINT", "UINTEGER")
+
     def _native_types(self, schema: str) -> dict[tuple[str, str], str]:
         """The columns of *schema* of a type in :attr:`_NATIVE_ONLY`, by
         (table, column), with DuckDB's name for it. Empty when the catalog
@@ -486,29 +489,33 @@ class DuckDBDriver(DatabaseDriver):
             for (in_schema, table, column), sql_type in (
                 self.wide_integer_columns() or {}
             ).items()
-            if in_schema == schema
+            if in_schema == schema and sql_type in self._NATIVE_ONLY
         }
 
     def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
-        """The current database's HUGEINT and UHUGEINT columns.
+        """The current database's columns of :attr:`_WIDER_THAN_INTEGER`.
 
         By (schema, table, column), with DuckDB's name for the type. OBQC asks
-        before judging a query: an ontology built before discovery kept these
-        names -- one restored from a workspace -- calls them INTEGER. None when
-        the catalog cannot be read.
+        before judging a query: the ontology calls a UBIGINT and a UINTEGER
+        INTEGER, and one built before discovery kept the names of the 128-bit
+        types (restored from a workspace) calls those so too. None when the
+        catalog cannot be read.
         """
         if self.engine is None:
             return None
         try:
             with self.engine.connect() as conn:
-                rows = conn.execute(text("""
+                rows = conn.execute(
+                    text("""
                         SELECT schema_name, table_name, column_name, data_type
                         FROM duckdb_columns()
                         WHERE database_name = current_database()
-                          AND data_type IN ('HUGEINT', 'UHUGEINT')
-                    """)).fetchall()
+                          AND data_type IN :types
+                    """).bindparams(bindparam("types", expanding=True)),
+                    {"types": list(self._WIDER_THAN_INTEGER)},
+                ).fetchall()
         except SQLAlchemyError as e:
-            logger.debug(f"DuckDB 128-bit integer columns unavailable: {e}")
+            logger.debug(f"DuckDB wide integer columns unavailable: {e}")
             return None
         return {(str(r[0]), str(r[1]), str(r[2])): str(r[3]) for r in rows}
 

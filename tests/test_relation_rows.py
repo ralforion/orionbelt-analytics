@@ -8,12 +8,13 @@ Each verdict is checked against DuckDB: a relation with several rows per order
 repeats its total, one with a single row does not.
 """
 
+from pathlib import Path
 from typing import Any
 
 import duckdb
 import pytest
 
-from src.database_manager import ColumnInfo, TableInfo
+from src.database_manager import ColumnInfo, DatabaseManager, TableInfo
 from src.obqc_validator import OBQCSeverity, OBQCValidator
 from src.ontology_generator import OntologyGenerator
 
@@ -2462,4 +2463,62 @@ def test_an_outer_join_leaves_out_one_side(
     sql += f"FROM {joined.format(on=on)}) {_TOTAL} WHERE COALESCE(i.pid, 1::INT) = 1"
     total = 40 if verdict == "warns" else 30
     assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "ids", "cast", "total", "verdict"),
+    [
+        # A cast to the type the key has cannot fail.
+        ("INTEGER", (1, 2), "INTEGER", 60, "passes"),
+        ("BIGINT", (2**53, 2**53 + 1), "BIGINT", 60, "passes"),
+        ("BIGINT", (2**53, 2**53 + 1), "INTEGER", 120, "warns"),
+        # DuckDB's reflection calls these INTEGER, too.
+        ("UINTEGER", (2**32 - 2, 2**32 - 1), "INTEGER", 120, "warns"),
+        ("UINTEGER", (2**32 - 2, 2**32 - 1), "BIGINT", 60, "passes"),
+        ("UBIGINT", (2**63, 2**63 + 1), "INTEGER", 120, "warns"),
+        ("UBIGINT", (2**63, 2**63 + 1), "BIGINT", 120, "warns"),
+        ("UBIGINT", (2**63, 2**63 + 1), "DOUBLE", 120, "warns"),
+    ],
+)
+@pytest.mark.parametrize("projected", [False, True])
+def test_a_cast_to_the_type_a_key_has_cannot_fail(
+    tmp_path: Path,
+    sql_type: str,
+    ids: tuple[int, int],
+    cast: str,
+    total: int,
+    verdict: str,
+    projected: bool,
+) -> None:
+    path = str(tmp_path / "shop.duckdb")
+    with duckdb.connect(path) as connection:
+        connection.execute(f"""
+            CREATE TABLE accounts (id {sql_type} PRIMARY KEY, funds INT);
+            CREATE TABLE entries (entry INT PRIMARY KEY,
+                                  id {sql_type} REFERENCES accounts (id));
+            INSERT INTO accounts VALUES ({ids[0]}, 30), ({ids[1]}, 30);
+            INSERT INTO entries VALUES (1, {ids[0]}), (2, {ids[1]});
+            """)
+    manager = DatabaseManager()
+    assert manager.connect_duckdb(path)
+    try:
+        names = ("accounts", "entries")
+        tables = [manager.analyze_table(name, "main") for name in names]
+        wide = manager.wide_integer_columns()
+    finally:
+        manager.disconnect()
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    generator.generate_from_schema([table for table in tables if table])
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    validator.note_wide_integers(wide)
+
+    key = f"TRY_CAST(id AS {cast})"
+    sql = f"WITH a AS (SELECT DISTINCT id, funds, {key} AS k FROM main.accounts), "
+    sql += "i AS (SELECT DISTINCT id FROM main.entries) SELECT SUM(a.funds) FROM a "
+    sql += f"JOIN i ON {'a.k' if projected else key.replace('id', 'a.id')} "
+    sql += f"IS NOT DISTINCT FROM {key.replace('id', 'i.id')}"
+    with duckdb.connect(path) as connection:
+        assert connection.execute(sql).fetchone()[0] == total
     assert _verdict(validator, sql) == verdict
