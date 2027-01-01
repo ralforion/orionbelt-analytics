@@ -2402,3 +2402,64 @@ def test_a_decimal_beside_a_wide_one_loses_its_places(
     sql += f"WHERE COALESCE(i.price, {default}) = {equal}"
     assert connection.execute(sql).fetchone()[0] == total
     assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("key", "total", "verdict"),
+    [
+        # Both ids are too large for an INT: NULL, as the other side's are.
+        ("TRY_CAST(account_id AS INT)", 120, "warns"),
+        ("TRY_CAST(account_id AS INT)::BIGINT", 120, "warns"),
+        ("account_id", None, "passes"),
+        ("TRY_CAST(account_id AS HUGEINT)", None, "passes"),
+    ],
+)
+def test_a_cast_that_fails_in_a_relation_is_null(
+    shop: tuple[Any, OBQCValidator], key: str, total: int | None, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"WITH a AS (SELECT DISTINCT account_id, funds, {key} AS k "
+    sql += "FROM main.accounts), i AS (SELECT DISTINCT account_id FROM main.entries) "
+    sql += "SELECT SUM(a.funds) FROM a JOIN i ON a.k IS NOT DISTINCT FROM "
+    sql += "TRY_CAST(i.account_id AS INT)" if total else "i.account_id"
+    assert connection.execute(sql).fetchone()[0] == (total or 60)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("joined", "verdict"),
+    [
+        ("main.products p LEFT JOIN main.lines l ON {on}", "passes"),
+        ("main.lines l RIGHT JOIN main.products p ON {on}", "passes"),
+        # A table joined after the outer join is not left out by it.
+        (
+            "main.customers c RIGHT JOIN main.lines l ON c.customer_id = l.qty "
+            "JOIN main.products p ON {on}",
+            "passes",
+        ),
+        (
+            "main.customers c FULL JOIN main.lines l ON c.customer_id = l.qty "
+            "JOIN main.products p ON {on}",
+            "passes",
+        ),
+        ("main.products p RIGHT JOIN main.lines l ON {on}", "warns"),
+        ("main.lines l FULL JOIN main.products p ON {on}", "warns"),
+        (
+            "main.customers c JOIN main.products p ON c.customer_id = p.product_id "
+            "RIGHT JOIN main.lines l ON {on}",
+            "warns",
+        ),
+    ],
+)
+def test_an_outer_join_leaves_out_one_side(
+    shop: tuple[Any, OBQCValidator], joined: str, verdict: str
+) -> None:
+    connection, validator = shop
+    on = "p.product_id = l.product_id"
+    if verdict == "warns":
+        on += " AND p.label = 'p'"
+    sql = "WITH i AS (SELECT DISTINCT l.order_id, p.product_id AS pid "
+    sql += f"FROM {joined.format(on=on)}) {_TOTAL} WHERE COALESCE(i.pid, 1::INT) = 1"
+    total = 40 if verdict == "warns" else 30
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
