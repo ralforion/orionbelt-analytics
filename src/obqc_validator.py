@@ -1029,6 +1029,8 @@ class OBQCValidator:
         # INTEGER proves a key on DuckDB. _wide_for is the connection the
         # list came from. See note_wide_integers().
         self._wide_integers: dict[tuple[str, str, str], str] | None = {}
+        # Its UBIGINT and UINTEGER columns, which every ontology calls INTEGER.
+        self._unsigned_integers: dict[tuple[str, str, str], str] = {}
         # The database the ontology's tables are in. See note_catalog().
         self._catalog: str | None = None
         self._wide_for: object = _NOT_ASKED
@@ -3843,16 +3845,29 @@ class OBQCValidator:
         answered already (a lookup that ran beside it), whose answer stands.
 
         Args:
-            columns: The 128-bit integer columns, or None.
+            columns: The 128-bit integer columns, or None. And those of
+                unsigned types, which prove a key but hold numbers that an
+                INTEGER does not.
             connection: What identifies the connection they came from.
         """
         if columns is None:
             if self._wide_for != connection:
                 self._wide_integers = None
+                self._unsigned_integers = {}
             return
-        self._wide_integers = {
+        named = {
             (schema.lower(), table.lower(), column.lower()): sql_type
             for (schema, table, column), sql_type in columns.items()
+        }
+        self._unsigned_integers = {
+            key: sql_type
+            for key, sql_type in named.items()
+            if sql_type.upper() in ("UBIGINT", "UINTEGER")
+        }
+        self._wide_integers = {
+            key: sql_type
+            for key, sql_type in named.items()
+            if key not in self._unsigned_integers
         }
         self._wide_for = connection
 
@@ -3887,6 +3902,7 @@ class OBQCValidator:
                 primary | frozenset(naming.get(name, set())),
                 kinds={n: _sized_kind(c, dialect) for n, c in table.columns.items()},
                 small=frozenset(n for n in table.columns if n in narrow),
+                types=self._integer_types(name, table, dialect),
                 present=primary,
             )
 
@@ -7650,12 +7666,49 @@ class OBQCValidator:
             for db, tables in kinds.items()
         }
 
+    def _integer_types(
+        self, name: str, table: TableSchema, dialect: str
+    ) -> dict[str, exp.DType]:
+        """The type of each integer column of *table*, where that is certain.
+
+        What the ontology calls INTEGER on DuckDB is one only if the database
+        names no wider column of that table and name, in any schema.
+        """
+        wide = self._wide_integers
+        noted = {key[1:] for key in (*(wide or {}), *self._unsigned_integers)}
+        types: dict[str, exp.DType] = {}
+        for column, held in table.columns.items():
+            written = (held.sql_data_type or "").strip()
+            if not held.sql_type_declared or _value_kind(held) != "exact":
+                continue
+            if dialect == "duckdb" and (
+                (name, column) in noted or (wide is None and written == "INTEGER")
+            ):
+                continue
+            try:
+                to = exp.DataType.build(written, dialect=dialect)
+            except ParseError:
+                continue
+            if to.this in exp.DataType.INTEGER_TYPES and not to.expressions:
+                types[column] = to.this
+        return types
+
     def _narrow_integers(self, dialect: str) -> frozenset[str]:
-        """The names whose columns all hold integers of 32 bits at most."""
+        """The names whose columns all hold integers of 32 bits at most.
+
+        On DuckDB not those it says are wider (:meth:`note_wide_integers`).
+        """
         cache = self._schema_cache
         if cache is None or dialect in _WIDE_INTEGERS:
             return frozenset()
         narrow: dict[str, bool] = {}
+        if dialect == "duckdb":
+            noted = {**(self._wide_integers or {}), **self._unsigned_integers}
+            narrow = {
+                column: False
+                for (_, _, column), sql_type in noted.items()
+                if sql_type.upper() != "UINTEGER"
+            }
         for table in cache.tables.values():
             for name, column in table.columns.items():
                 written = (column.sql_data_type or "").strip().lower()

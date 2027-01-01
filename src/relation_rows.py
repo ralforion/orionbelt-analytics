@@ -72,6 +72,8 @@ class TableKeys:
     kinds: Mapping[str, str] = field(default_factory=dict)
     #: Columns of integers of 32 bits at most.
     small: frozenset[str] = frozenset()
+    #: The type of each integer column, where the database's own is known.
+    types: Mapping[str, exp.DType] = field(default_factory=dict)
     #: Columns that are never NULL.
     present: frozenset[str] = frozenset()
 
@@ -789,6 +791,8 @@ def _groups_apart(select: exp.Select) -> bool:
 
 def _always_fits(node: exp.TryCast, keys_of: KeysOf) -> bool:
     """Whether no value is too large for the type *node* casts it to."""
+    if not node.to.expressions and _is_of_type(node.this, node.to.this, keys_of):
+        return True
     of, to = _held(node.this, keys_of), kind_of(node)
     of = _KINDS.get(of, of)
     if to == "text":
@@ -808,6 +812,22 @@ def _always_fits(node: exp.TryCast, keys_of: KeysOf) -> bool:
     given = [int(p.name) for p in node.to.expressions if p.name.isdigit()]
     most = given[0] - (given[1] if len(given) > 1 else 0) if given else 0
     return whole is not None and most >= whole
+
+
+def _is_of_type(node: exp.Expr, to: exp.DType, keys_of: KeysOf, depth: int = 0) -> bool:
+    """Whether *node* is an integer of type *to* already."""
+    node = node.unalias().unnest()
+    if depth > _MAX_DEPTH or to not in exp.DataType.INTEGER_TYPES:
+        return False
+    if isinstance(node, exp.Cast):
+        return bool(node.to.this == to)
+    if not isinstance(node, exp.Column):
+        return False
+    column = _stored(node, keys_of)
+    if column is not None:
+        return column[0].types.get(column[1]) == to
+    read = _outputs_read(node)
+    return bool(read) and all(_is_of_type(n, to, keys_of, depth + 1) for n in read)
 
 
 def _whole_digits(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> int | None:
