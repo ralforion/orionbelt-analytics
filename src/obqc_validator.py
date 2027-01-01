@@ -26,7 +26,7 @@ from rdflib.term import Node
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
-from .constant_values import kind_of
+from .constant_values import Held, kind_of
 from .constants import DB_SQLGLOT_DIALECTS, OBA_NAMESPACE
 from .derived_inlining import (
     DOUBLED,
@@ -86,6 +86,7 @@ from .relationship_validation import (
     why_not_checkable,
 )
 from .result_lineage import Known, result_columns
+from .rounded_joins import rounded_joins
 from .table_families import FamilyIndex
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ class OBQCIssueType(Enum):
     DATE_FORMAT_MISMATCH = "date_format_mismatch"
     CROSS_FAMILY_JOIN = "cross_family_join"
     PERSONAL_DATA = "personal_data"
+    ROUNDED_JOIN_KEY = "rounded_join_key"
 
 
 class OBQCSeverity(Enum):
@@ -418,6 +420,9 @@ _NARROW_INTEGERS = frozenset(
     }
 )
 
+#: The most digits of a number a DOUBLE holds each of.
+_DIGITS_IN_DOUBLE = 15
+
 #: Dialects whose INTEGER is wider: of 64 bits, or of 38 digits.
 _WIDE_INTEGERS = frozenset({"bigquery", "snowflake"})
 
@@ -482,6 +487,37 @@ def _value_kind(column: "ColumnSchema", dialect: str = "") -> str:
     else:
         kind = _XSD_KINDS.get(str(column.xsd_type).rsplit("#", 1)[-1].lower(), "")
     return "" if kind == "text" and dialect in _TEXT_KEYS_MERGE else kind
+
+
+#: Integer types each value of which even a FLOAT holds.
+_SHORT_INTEGERS = frozenset(
+    {"smallint", "usmallint", "int2", "int16", "uint16", "smallserial"}
+    | {"tinyint", "utinyint", "uint8"}
+)
+
+
+def _column_holds(column: "ColumnSchema", dialect: str) -> frozenset[Held] | None:
+    """What *column* may hold, for src.rounded_joins; None if not known."""
+    if not column.sql_type_declared or not column.sql_data_type:
+        return None
+    written = column.sql_data_type.strip().lower()
+    kind = _sql_kind(written)
+    if kind == "text":
+        return frozenset({Held.TEXT})
+    if kind == "approx":
+        try:
+            of = exp.DataType.build(written, dialect=dialect).this
+        except ParseError:
+            return None
+        single = of == exp.DataType.Type.FLOAT
+        return frozenset({Held.FLOAT if single else Held.DOUBLE})
+    if not kind.startswith("exact") or written in _SHORT_INTEGERS:
+        return None
+    digits = re.search(r"\((\d+)", written)
+    small = written in _NARROW_INTEGERS and dialect not in _WIDE_INTEGERS
+    if digits is not None and int(digits[1]) <= _DIGITS_IN_DOUBLE:
+        small = True
+    return frozenset({Held.SMALL if small else Held.EXACT})
 
 
 def _sized_kind(column: "ColumnSchema", dialect: str) -> str:
@@ -1720,6 +1756,7 @@ class OBQCValidator:
             self._validate_qualifiers(result)
             self._validate_joins(parsed, result, cte_refs)
             self._validate_table_families(result)
+            self._validate_rounded_joins(parsed, result, sqlglot_dialect)
             self._validate_personal_data(parsed, result, sqlglot_dialect)
             self._validate_type_compatibility(parsed, result)
             self._validate_date_formats(
@@ -5511,6 +5548,44 @@ class OBQCValidator:
                         related_entities=[join_table] if join_table else [],
                     )
                 )
+
+    def _validate_rounded_joins(
+        self, parsed: exp.Expr, result: OBQCResult, dialect: str
+    ) -> None:
+        """Rule: a join compares whole keys, not what a FLOAT keeps of them.
+
+        ``ON i.order_id = o.order_id::FLOAT`` meets orders 16777216 and
+        16777217 as one, and a total over the join counts both. A warning:
+        whether the table has such keys the ontology does not say
+        (:mod:`src.rounded_joins`).
+        """
+
+        def holds(node: exp.Table, column: str) -> frozenset[Held] | None:
+            table = self._declared_table(node, dialect)
+            found = table.columns.get(column.lower()) if table is not None else None
+            return None if found is None else _column_holds(found, dialect)
+
+        for join in rounded_joins(parsed, holds):
+            limit = "2^24 (16,777,216)" if join.type == "FLOAT" else "2^53"
+            result.issues.append(
+                OBQCIssue(
+                    issue_type=OBQCIssueType.ROUNDED_JOIN_KEY,
+                    severity=OBQCSeverity.WARNING,
+                    message=(
+                        f"{join.key} = {join.other} compares {join.table}."
+                        f"{join.column} as a {join.type}, which rounds numbers past "
+                        f"{limit}: several keys may match one row, and totals over "
+                        "the join count it once for each"
+                    ),
+                    location="JOIN",
+                    suggestion=(
+                        "Compare the keys in the exact type they are stored in: "
+                        f"drop the cast, or cast the other side to that of "
+                        f"{join.table}.{join.column}"
+                    ),
+                    related_entities=[f"{join.table}.{join.column}"],
+                )
+            )
 
     def _validate_table_families(self, result: OBQCResult) -> None:
         """Rule: a join stays within one copy of a schema.
