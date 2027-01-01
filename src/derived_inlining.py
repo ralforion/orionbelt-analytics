@@ -82,6 +82,7 @@ from .constant_values import (
     row_limit,
     same_value,
     span,
+    unknown_value,
     value_of,
 )
 from .group_grain import (
@@ -281,21 +282,32 @@ def inlined(
             _left_joins_required(tree, dialect, required)
             _names_apart(tree, dialect)
             these: list[exp.Expr] = []
-            if keys_of is not None and _reads_union_all(tree):
-                # Its branches together: each may have one row, and all several.
-                these += _loosened(tree, dialect, kinds, required, keys_of)
-            # Taken one at a time: each variant is a copy of the whole query.
-            # Each choice of branches whole: with its outer joins inner too,
-            # so that none goes unjudged for another's (_outer_joins_inner).
-            for variant in islice(
-                _union_variants(tree, kinds=kinds, dialect=dialect), MAX_VARIANTS
-            ):
+
+            def judged(variant: exp.Expr, these: list[exp.Expr] = these) -> None:
                 written_in = _written_in(variant, dialect)
                 these.append(written_in)
                 inner = _outer_joins_inner(written_in, dialect, required)
                 these += [_written_in(each, dialect) for each in inner]
                 if keys_of is not None:
                     these += _loosened(written_in, dialect, kinds, required, keys_of)
+
+            if keys_of is not None and _reads_union_all(tree):
+                # Its branches together: each may have one row, and all several.
+                whole = _without_scalars(tree)
+                for read in (tree, whole):
+                    if read is not None:
+                        these += _loosened(read, dialect, kinds, required, keys_of)
+            # Taken one at a time: each variant is a copy of the whole query.
+            # Each choice of branches whole: with its outer joins inner too,
+            # so that none goes unjudged for another's (_outer_joins_inner).
+            for variant in islice(
+                _union_variants(tree, kinds=kinds, dialect=dialect), MAX_VARIANTS
+            ):
+                # As it is as well: what a scalar subquery joins is judged there.
+                without = _without_scalars(variant)
+                judged(variant)
+                if without is not None:
+                    judged(without)
         except _FAILURES as error:
             logger.debug("Not writing CTEs and derived tables in: %s", error)
             continue
@@ -745,6 +757,68 @@ def _loosen_read(
             within = measured(inner, outputs=of) if of else set()
             read_on = [Reading(within, group_keys(inner), [])]
             _loosen_read(inner, passed, read_on, keys_of, found, sure)
+
+
+def _without_scalars(tree: exp.Expr) -> exp.Expr | None:
+    """A copy of *tree* without the queries in its relations' outputs.
+
+    None if there are none. ``SELECT order_id, (SELECT MAX(day) FROM days) AS
+    day FROM orders`` has a row per order whatever the inner query returns,
+    but sqlglot writes no relation in that has one.
+    """
+    if next(_scalars(tree), None) is None:
+        return None
+    copied = tree.copy()
+    for query in list(_scalars(copied)):
+        _hide_scalar(query)
+    return copied
+
+
+def _scalars(tree: exp.Expr) -> Iterator[exp.Expr]:
+    """The queries in the outputs of *tree*'s relations, none inside another."""
+    for select in tree.find_all(exp.Select):
+        if not is_relation(select):
+            continue
+        for output in select.selects:
+            for query in output.find_all(exp.Query):
+                if query.find_ancestor(exp.Query) is select:
+                    yield query
+
+
+def _hide_scalar(query: exp.Expr) -> None:
+    """Write a query in an output as a value of the outer columns it reads.
+
+    Not known, but one per row of those: as arithmetic, since sqlglot writes
+    no relation in with a call it does not know, nor one that is no NULL
+    where the columns are across an outer join.
+    """
+    whole = query
+    while isinstance(whole.parent, (exp.Subquery, exp.Exists, exp.In, exp.Any)):
+        whole = whole.parent
+    bare = query.unnest()
+    if (
+        isinstance(whole, exp.Query)
+        and isinstance(bare, exp.Select)
+        and len(bare.selects) == 1
+        and not any(v for k, v in bare.args.items() if k not in ("expressions", "kind"))
+        and bare.find(exp.AggFunc, exp.Window, *ROW_GENERATORS) is None
+    ):
+        # (SELECT o.order_id) is o.order_id.
+        whole.replace(exp.paren(bare.selects[0].unalias().copy()))
+        return
+    inside = {
+        relation.alias_or_name.lower()
+        for relation in query.find_all(exp.Table, exp.Subquery, exp.CTE)
+    }
+    outer = {
+        column.sql(): column.copy()
+        for column in whole.find_all(exp.Column)
+        if column.table and column.table.lower() not in inside
+    }
+    value: exp.Expr = unknown_value()
+    for column in outer.values():
+        value = unknown_value(exp.Mod(this=column, expression=value))
+    whole.replace(exp.paren(value, copy=False))
 
 
 def _written_in(variant: exp.Expr, dialect: str) -> exp.Expr:
