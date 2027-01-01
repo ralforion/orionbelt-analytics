@@ -620,6 +620,8 @@ class _Relation(NamedTuple):
     outputs: frozenset[str] | None
     #: The table or CTE it reads, lower-cased; "" for any other relation.
     of: str
+    #: Those of its columns that are certain to go by that name.
+    certain: frozenset[str] | None
 
 
 class _Stray(NamedTuple):
@@ -1943,6 +1945,7 @@ class OBQCValidator:
         alias_refs = self._select_alias_references(parsed, result, dialect)
         scope_cache: dict[Any, tuple[tuple[tuple[str, bool], ...], ...]] = {}
         source_cache: dict[int, tuple[_Source, ...]] = {}
+        table_cache: dict[int, list[exp.Table]] = {}
         sqlglot_dialect = self.DIALECT_MAP.get(dialect.lower(), "postgres")
 
         for column in parsed.find_all(exp.Column):
@@ -1969,7 +1972,7 @@ class OBQCValidator:
             scoped_ref = col_ref
             if column.table:
                 source = self._resolve_qualifier_table(
-                    owner, column.table, column, sqlglot_dialect
+                    owner, column.table, column, sqlglot_dialect, table_cache
                 )
                 if self._is_cte_reference(source, cte_refs):
                     # The qualifier names a CTE here, so its columns come from
@@ -2148,7 +2151,10 @@ class OBQCValidator:
             if (
                 isinstance(node, exp.Subquery)
                 and not node.alias
-                and not isinstance(node.this, exp.Query)
+                and (
+                    isinstance(node.this, exp.Subquery)  # ((SELECT ...) AS a JOIN b)
+                    or not isinstance(node.this, exp.Query)
+                )
             ):
                 # Only parentheses, around a join: what they hold is in sight.
                 pending.append(node.this)
@@ -2164,6 +2170,7 @@ class OBQCValidator:
                 # A plain alias: ClickHouse's ARRAY JOIN arr AS a.
                 ident = alias
             outputs: frozenset[str] | None = None
+            listed: frozenset[str] | None = None
             if isinstance(node, exp.Table) and node.name:
                 ident = ident or node.this
                 if self._is_cte_reference(node, cte_refs):
@@ -2188,18 +2195,22 @@ class OBQCValidator:
                     # The ontology keeps no reliable column order here, so a
                     # list renames some column: either name may be in use.
                     if outputs is not None and columns:
-                        outputs = outputs | frozenset(columns)
+                        listed = frozenset(columns)
+                        outputs = outputs | listed
             elif isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query):
                 ordered = _renamed(self._query_outputs(node.this), columns)
                 outputs = _names(ordered)
             # Anything else (UNNEST, VALUES, a table function): unknown, a
             # column list or not -- it may name only the first of them.
             of = node.name.lower() if isinstance(node, exp.Table) else ""
+            name = written = None
             if isinstance(ident, exp.Identifier) and ident.name:
-                written = ident.sql(dialect=dialect)
-                found.append(_Relation(ident.name.lower(), written, outputs, of))
-            else:
-                found.append(_Relation(None, None, outputs, of))
+                name, written = ident.name.lower(), ident.sql(dialect=dialect)
+            found.append(
+                _Relation(
+                    name, written, outputs, of, outputs if listed is None else listed
+                )
+            )
         return found
 
     def _table_outputs(self, table_key: str) -> frozenset[str] | None:
@@ -2347,17 +2358,18 @@ class OBQCValidator:
         # Every name a suggestion writes is as the query wrote it, quotes and
         # all: a relation by its alias, the column by the reference itself.
         written_column = column.this.sql(dialect=dialect)
-        for _, relation, outputs, of in relations:
+        for _, relation, outputs, of, certain in relations:
             # A column of a relation in sight may be a struct the dotted name
             # reads into -- also of one without a name: (SELECT address ...).
             if outputs is None or key in outputs:
                 return None
-            has = name in outputs or isinstance(column.this, exp.Star)
+            # Not a name that AS u(uid, uname) may have replaced.
+            has = certain is not None and name in certain
             if relation and of == key:
                 aliases.append(relation)
-                if has:
+                if has or isinstance(column.this, exp.Star):
                     hidden.append(f"{relation}.{written_column}")
-            if relation and name in outputs:
+            if relation and has:
                 having.append(f"{relation}.{written_column}")
         # Its table is in sight by an alias, and has the column: that is meant.
         return _Stray(
@@ -2450,7 +2462,10 @@ class OBQCValidator:
             if (
                 isinstance(node, exp.Subquery)
                 and not node.alias
-                and not isinstance(node.this, exp.Query)
+                and (
+                    isinstance(node.this, exp.Subquery)  # ((SELECT ...) AS a JOIN b)
+                    or not isinstance(node.this, exp.Query)
+                )
             ):
                 # Only parentheses, around a join: what they hold is in sight.
                 pending.append(node.this)
@@ -4817,6 +4832,7 @@ class OBQCValidator:
         qualifier: str,
         at: exp.Expr | None = None,
         dialect: str = "",
+        cache: dict[int, list[exp.Table]] | None = None,
     ) -> exp.Table | None:
         """The table node a column's qualifier names.
 
@@ -4832,6 +4848,8 @@ class OBQCValidator:
                 read answer (:meth:`_hidden_relations`).
             dialect: The sqlglot dialect. Without it a table answers to its
                 own name beside an alias, too.
+            cache: The tables of each SELECT looked at so far. For a caller
+                that asks for many columns: each walks the whole query else.
 
         Returns:
             The table node, or None when the qualifier names something else
@@ -4856,14 +4874,13 @@ class OBQCValidator:
                         ),
                         None,
                     )
-            # Stops at the first match: this runs for every qualified column.
             by_name: exp.Table | None = None
-            for table in node.find_all(exp.Table):
-                if not table.name or table.find_ancestor(exp.Select) is not node:
-                    continue
+            for table in self._tables_of(node, cache):
                 if hidden and self._within(table, hidden):
                     continue
-                if key == table.alias_or_name.lower():
+                if key == table.alias_or_name.lower() or (
+                    not dialect and key == table.name.lower()
+                ):
                     return table
                 if by_name is None and key == table.name.lower():
                     by_name = table
@@ -4874,11 +4891,32 @@ class OBQCValidator:
             ):
                 return None
             # An alias hides the name of its table, but on ClickHouse.
-            if by_name is not None and (not dialect or dialect in _READ_HIDDEN_NAMES):
+            if by_name is not None and dialect in _READ_HIDDEN_NAMES:
                 return by_name
             here = node
             node = self._enclosing_select(node)
         return None
+
+    @staticmethod
+    def _tables_of(
+        select: exp.Select, cache: dict[int, list[exp.Table]] | None
+    ) -> Iterable[exp.Table]:
+        """The named tables of *select* itself, none of a SELECT inside it.
+
+        With a *cache* the query is walked once for all who ask; without one,
+        only as far as the caller reads.
+        """
+        if cache is not None and id(select) in cache:
+            return cache[id(select)]
+        tables = (
+            table
+            for table in select.find_all(exp.Table)
+            if table.name and table.find_ancestor(exp.Select) is select
+        )
+        if cache is None:
+            return tables
+        cache[id(select)] = list(tables)
+        return cache[id(select)]
 
     def _relations_named(
         self, select: exp.Select, name: str, hidden: list[exp.Expr]
@@ -5930,6 +5968,8 @@ class OBQCValidator:
             return [(left, right), (right, left)] if left and right else []
 
         seen: set[str] = set()
+        # Once for a column, not once for each value of its IN.
+        schemas: dict[int, ColumnSchema | None] = {}
         for node in parsed.find_all(*COMPARISON_TYPES, exp.Between, exp.In):
             for column, literal in pairs(node):
                 if not isinstance(column, exp.Column) or not isinstance(
@@ -5939,7 +5979,11 @@ class OBQCValidator:
                 select = column.find_ancestor(exp.Select)
                 if select is None:
                     continue
-                schema = self._resolve_column_schema(column, select, cte_refs)
+                if id(column) not in schemas:
+                    schemas[id(column)] = self._resolve_column_schema(
+                        column, select, cte_refs
+                    )
+                schema = schemas[id(column)]
                 fmt = schema.date_format if schema else None
                 if schema is None or not fmt:
                     continue

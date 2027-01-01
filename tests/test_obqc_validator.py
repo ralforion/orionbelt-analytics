@@ -2833,7 +2833,6 @@ class TestPositionalAndAllGrouping(unittest.TestCase):
     def test_group_by_all_beside_a_legacy_grouping_set_is_no_bare_all(self):
         """Older sqlglot kept ROLLUP in an argument beside "all": GROUP BY ALL
         ROLLUP(user_id) is the SQL set quantifier, not every output."""
-        import sqlglot
         from sqlglot import exp
 
         parsed = sqlglot.parse_one(
@@ -2868,7 +2867,6 @@ class TestGroupingSetConstructs(unittest.TestCase):
         separate args of the Group node; from 30.19 they are nodes inside its
         expressions. Both layouts are read, so a sqlglot bump cannot start
         blocking every rollup query again."""
-        import sqlglot
         from sqlglot import exp
 
         from src.obqc_validator import OBQCValidator
@@ -3272,6 +3270,12 @@ class TestQualifiedStar(unittest.TestCase):
             "ON users.quantity = i.quantity) ON o.id = i.order_id"
         )
         self.assertFalse([e for e in self._errors(sql) if "users" in e])
+        for name in ("users", "orders", "d"):
+            sql = (
+                f"SELECT {name}.total FROM ((SELECT 1 AS id, 2 AS total) AS {name} "
+                f"JOIN orders AS o ON {name}.total = o.total) WHERE o.id > 0"
+            )
+            self.assertEqual(self._errors(sql), [], sql)
         # Not before it is joined.
         sql = (
             "SELECT 1 FROM orders o JOIN order_items i ON users.quantity = o.id "
@@ -3279,27 +3283,38 @@ class TestQualifiedStar(unittest.TestCase):
         )
         self.assertEqual(len(self._errors(sql)), 1)
 
-    def test_a_qualifier_is_looked_up_without_reading_the_whole_query(self):
-        # Every qualified column asks; each walked the 2000 values of the IN.
-        values = ", ".join(str(n) for n in range(2000))
-        sql = f"SELECT o.total FROM orders o WHERE o.id IN ({values})"
-        select = sqlglot.parse_one(sql, dialect="duckdb")
-        column = select.selects[0]
-        seen = []
-        walk = exp.Select.find_all
+    def test_the_query_is_not_walked_for_every_column(self):
+        # Each of 100 columns, and each value of an IN, walked all its 2000
+        # values: seconds, in which the server answers no one else.
+        for source, name, dialect in (
+            ("orders o", "o", "duckdb"),
+            ("orders o", "orders", "clickhouse"),
+            ("(SELECT id, total FROM orders) AS d", "d", "duckdb"),
+            ("(SELECT id, total FROM orders) AS users", "users", "duckdb"),
+        ):
+            walks = []
+            walk = exp.Select.find_all
 
-        def counted(node, *types, **kwargs):
-            for found in walk(node, *types, **kwargs):
-                seen.append(found)
-                yield found
-            seen.append("the end")
+            def counted(node, *types, walk=walk, walks=walks, **kwargs):
+                walks.append(types)
+                return walk(node, *types, **kwargs)
 
-        with patch.object(exp.Select, "find_all", counted):
-            table = self.validator._resolve_qualifier_table(
-                select, "o", column, "duckdb"
+            counts = []
+            for columns, values in ((1, "1, 2"), (50, "1, 2"), (1, "1, 2, 3, 4, 5")):
+                outputs = ", ".join(f"{name}.total AS c{n}" for n in range(columns))
+                sql = f"SELECT {outputs} FROM {source} WHERE {name}.id IN ({values})"
+                walks.clear()
+                with patch.object(exp.Select, "find_all", counted):
+                    self.assertEqual(self._errors(sql, dialect), [], sql)
+                counts.append(walks.count((exp.Table,)))
+            self.assertEqual(len(set(counts)), 1, (source, name, counts))
+
+    def test_a_suggestion_is_no_renamed_column(self):
+        for column, names in (("name", []), ("uname", ["u.uname"]), ("*", ["u.*"])):
+            result = self.validator.validate(
+                f"SELECT users.{column} FROM users AS u(uid, uname, addr)", "duckdb"
             )
-        self.assertEqual(table.name, "orders")
-        self.assertEqual(seen, [table])
+            self.assertEqual(result.issues[0].did_you_mean, names, column)
 
     def test_a_suggestion_has_the_column(self):
         joined = "FROM orders o JOIN users u ON u.id = o.user_id"
