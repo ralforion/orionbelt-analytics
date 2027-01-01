@@ -2250,3 +2250,49 @@ def test_a_double_among_defaults_blocks_nothing(
     sql += "JOIN i ON COALESCE(i.k, 0, 0e0) = o.order_id"
     assert connection.execute(sql).fetchone()[0] == 30
     assert _verdict(validator, sql) == "warns"
+
+
+@pytest.mark.parametrize(
+    ("value", "total", "verdict"),
+    [
+        *(
+            (f"COALESCE(i.event_id, {default})", 10, "passes")
+            for default in (
+                "0",
+                "(0)",
+                "-1",
+                "0::BIGINT",
+                "1 + 1",
+                "NULL, -1",
+                "0::DECIMAL(10, 2)",
+            )
+        ),
+        ("COALESCE(COALESCE(i.event_id, -1), 0)", 10, "passes"),
+        ("COALESCE(i.event_id::BIGINT, -1)", 10, "passes"),
+        # Beside a DOUBLE or a FLOAT it is read as one, as two ids are.
+        *(
+            (f"COALESCE(i.event_id, {default})", 20, "warns")
+            for default in ("0e0", "-0e0", "0::DOUBLE", "0::FLOAT", f"-0.{'0' * 40}")
+        ),
+        ("COALESCE(COALESCE(i.event_id, 0e0), 0)", 20, "warns"),
+        ("COALESCE(i.event_id::DOUBLE, -1)", 20, "warns"),
+    ],
+)
+def test_a_default_is_a_constant_however_it_is_written(
+    shop: tuple[Any, OBQCValidator], value: str, total: int, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_EVENTS}SELECT SUM(o.total) {_TO_ORDERS} "
+    sql += f"WHERE {value} = {_BIG}"
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
+
+
+def test_a_cast_that_fails_is_as_good_as_its_default(
+    shop: tuple[Any, OBQCValidator],
+) -> None:
+    connection, validator = shop
+    sql = f"{_DISTINCT_EVENTS}SELECT SUM(o.total) {_TO_ORDERS} "
+    sql += "WHERE COALESCE(TRY_CAST(i.event_id AS INT), -1) = -1"
+    assert connection.execute(sql).fetchone()[0] == 20
+    assert _verdict(validator, sql) != "passes"

@@ -542,8 +542,8 @@ class _Reader:
             if isinstance(case, exp.Case) and case.this is None:
                 branches = case.args.get("ifs") or []
                 default = case.args.get("default")
-                empty = default is None or isinstance(default, exp.Null)
-                zero = isinstance(default, exp.Literal) and default.this == "0"
+                value = None if default is None else value_of(default)
+                empty, zero = value is None, value == 0
                 if len(branches) == 1 and (
                     empty or (zero and isinstance(measure, exp.Sum))
                 ):
