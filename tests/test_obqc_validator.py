@@ -4,6 +4,7 @@
 
 """Tests for OBQC (Ontology-Based Query Check) validator."""
 
+import itertools
 import json
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from rdflib import Graph, Literal, Namespace
 from rdflib.namespace import OWL, RDF, RDFS, XSD
 from sqlglot import exp
 
+from src.database_manager import ColumnInfo, TableInfo
 from src.obqc_validator import (
     OBQCIssue,
     OBQCIssueType,
@@ -20,6 +22,7 @@ from src.obqc_validator import (
     OBQCSeverity,
     OBQCValidator,
 )
+from src.ontology_generator import OntologyGenerator
 
 
 def create_sample_ontology_graph() -> tuple[Graph, str]:
@@ -3357,6 +3360,115 @@ class TestQualifiedStar(unittest.TestCase):
             self._errors("SELECT o.*, o.total, COUNT(*) FROM orders o GROUP BY o.id"),
             ["Column 'total' not in GROUP BY clause"],
         )
+
+
+class TestAliasNamedAsAnotherTable(unittest.TestCase):
+    """What an alias is called changes no verdict, be it the name of a table.
+
+    ``users`` is ``orders`` in ``FROM users u JOIN orders users``. Judged as the
+    table ``users``, SUM(users.user_id) was no sum of a foreign key.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        columns = {
+            "users": {"id": "INTEGER", "name": "VARCHAR"},
+            "orders": {"id": "INTEGER", "user_id": "INTEGER", "total": "DECIMAL"},
+            "items": {"id": "INTEGER", "order_id": "INTEGER", "quantity": "INTEGER"},
+        }
+        foreign = {"user_id": "users", "order_id": "orders"}
+        tables = [
+            TableInfo(
+                table,
+                "main",
+                [
+                    ColumnInfo(name, kind, name != "id", name == "id", name in foreign)
+                    for name, kind in kinds.items()
+                ],
+                ["id"],
+                [
+                    {
+                        "column": name,
+                        "referenced_table": foreign[name],
+                        "referenced_column": "id",
+                    }
+                    for name in kinds
+                    if name in foreign
+                ],
+            )
+            for table, kinds in columns.items()
+        ]
+        generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+        generator.generate_from_schema(tables)
+        cls.validator = OBQCValidator()
+        cls.validator.load_ontology(generator.graph, "http://example.com/ontology/")
+
+    def _judged(self, sql, dialect):
+        result = self.validator.validate(sql, dialect=dialect)
+        found = [(i.severity, i.issue_type) for i in result.issues]
+        return result.is_valid, sorted(found, key=str)
+
+    def test_a_clashing_alias_is_judged_as_any_other(self):
+        sum_of_keys = "SELECT SUM({b}.user_id) FROM users {a} JOIN orders {b}"
+        cases = (
+            # A foreign key added up: blocks.
+            (sum_of_keys + " ON {b}.user_id = {a}.id", False),
+            # A fan-trap: orders repeated by their items.
+            (
+                "SELECT SUM({a}.total) FROM orders {a} "
+                "JOIN items {b} ON {b}.order_id = {a}.id",
+                False,
+            ),
+            # A number compared with text, in ON, WHERE and a subquery: warns.
+            (
+                "SELECT {a}.id FROM users {a} JOIN orders {b} ON {b}.total = {a}.name",
+                True,
+            ),
+            (
+                "SELECT {a}.id FROM users {a} JOIN orders {b} ON {b}.user_id = {a}.id "
+                "WHERE {b}.total = 'abc'",
+                True,
+            ),
+            (
+                "SELECT {a}.id FROM users {a} WHERE EXISTS "
+                "(SELECT 1 FROM orders {b} WHERE {b}.total = {a}.name)",
+                True,
+            ),
+            # A derived table is not the table of its name.
+            (
+                "SELECT {a}.id FROM users {a} "
+                "JOIN (SELECT id, name AS total FROM users) {b} "
+                "ON {b}.total = {a}.name",
+                True,
+            ),
+        )
+        names = ("users", "orders", "items", "u")
+        for sql, valid in cases:
+            for dialect in ("duckdb", "postgres"):
+                plain = self._judged(sql.format(a="a1", b="b1"), dialect)
+                self.assertEqual(plain[0], valid, sql)
+                for first, second in itertools.permutations(names, 2):
+                    clashing = sql.format(a=first, b=second)
+                    self.assertEqual(
+                        self._judged(clashing, dialect), plain, (dialect, clashing)
+                    )
+
+    def test_a_column_an_alias_names_is_known(self):
+        for sql in (
+            "SELECT u.uname FROM users AS u(uid, uname)",
+            "SELECT uname FROM users AS u(uid, uname)",
+            "SELECT u.uid FROM users AS u(uid, uname) "
+            "JOIN orders o ON o.user_id = u.uid",
+        ):
+            result = self.validator.validate(sql, dialect="duckdb")
+            errors = [i.message for i in result.issues if i.severity.value == "error"]
+            self.assertEqual(errors, [], sql)
+        # Its own names may be gone, so none of them is suggested.
+        result = self.validator.validate(
+            "SELECT u.nam FROM users AS u(uid, uname)", dialect="duckdb"
+        )
+        self.assertEqual(result.issues[0].did_you_mean, [])
+        self.assertIn("uid, uname", result.issues[0].suggestion)
 
 
 if __name__ == "__main__":

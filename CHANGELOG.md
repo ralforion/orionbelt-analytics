@@ -305,6 +305,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OBQC no longer takes a derived table for the table it is named after.**
   `SELECT users.quantity FROM (SELECT 1 AS quantity) AS users` was blocked
   for a column the table `users` does not have.
+- **OBQC reads an alias that is the name of another table as the alias.**
+  In `FROM users u JOIN orders users`, `users.total` is a column of
+  `orders`. The joins, types and measures were judged by the table `users`
+  or not, depending on the order of the joins.
+- **OBQC knows the columns an alias names.** `SELECT u.uname FROM users AS
+  u(uid, uname)` was blocked.
 
 ## [2.7.0] - 2026-12-07
 
