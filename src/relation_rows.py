@@ -121,13 +121,24 @@ def _bare(node: exp.Expr) -> exp.Expr:
     """
     while not node.meta.get(_LOSSY) and (
         isinstance(node, (exp.Alias, exp.Cast, exp.Paren))
-        or (
-            isinstance(node, exp.Coalesce)
-            and all(isinstance(other, exp.Literal) for other in node.expressions)
-        )
+        or (isinstance(node, exp.Coalesce) and all(map(_is_constant, node.expressions)))
     ):
         node = node.this
     return node
+
+
+def _is_constant(node: exp.Expr) -> bool:
+    """Whether *node* is one value of a known type: ``0``, ``-1``, ``0::BIGINT``."""
+    if isinstance(node.unnest(), exp.Literal):
+        return True
+    return (
+        kind_of(node) is not None
+        and node.find(
+            exp.Column, exp.Query, exp.AggFunc, exp.Window, exp.Anonymous, exp.Star
+        )
+        is None
+        and not is_volatile(node)
+    )
 
 
 #: On a cast, a COALESCE or a sum, that two values of what it is given may be one.
@@ -161,7 +172,9 @@ def _side(node: exp.Expr) -> exp.Expr:
 
 def mark_lossy(tree: exp.Expr, keys_of: KeysOf) -> None:
     """Mark what of *tree* may make one value of two: ``order_id::FLOAT``."""
-    for node in tree.find_all(exp.Cast, exp.Coalesce, exp.Add, exp.Sub):
+    # Inner ones first: what is around them asks if they are.
+    nodes = list(tree.find_all(exp.Cast, exp.Coalesce, exp.Add, exp.Sub))
+    for node in reversed(nodes):
         if _is_lossy(node, keys_of):
             node.meta[_LOSSY] = True
     for test in tree.find_all(*_EQUATING):
@@ -457,11 +470,14 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
         whole = _is_whole_number(node.expression)
         added_to = _held(node.this if whole else node.expression, keys_of)
         return added_to in ("float", "double", "approx", "text", "")
-    column = _stored(node.this, keys_of)
-    held, name = column if column is not None else (None, "")
     if isinstance(node, exp.Coalesce):
+        column = _stored(_bare(node.this), keys_of)
         # NULL and the constant are one.
-        if held is None or name not in held.present:
+        if column is None or column[1] not in column[0].present:
+            return True
+        if _may_fail(node.this, keys_of):
+            return True
+        if any(_is_of_another(node.this, o, keys_of) for o in node.expressions):
             return True
         # Of the type of both: 2^53 and 2^53 + 1 are one DOUBLE.
         if not any(kind_of(other) in ("float", "double") for other in node.expressions):
@@ -495,6 +511,27 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     if into.this not in exp.DataType.TEMPORAL_TYPES:
         return False
     return not _keeps_time(_time_of(node.this, keys_of), _time_as(into))
+
+
+def _is_of_another(column: exp.Expr, default: exp.Expr, keys_of: KeysOf) -> bool:
+    """Whether *column* is read as another type beside *default*.
+
+    A literal takes the type of the column, and a number stays one beside any
+    other: if it is then rounded, :func:`_is_lossy` tells.
+    """
+    kind = kind_of(default)
+    if isinstance(default.unnest(), exp.Literal) or kind == "null":
+        return False
+    of = _held(column, keys_of)
+    if kind in ("int", "decimal", "float", "double", "bool"):
+        if of == "boolean":
+            return kind != "bool"
+        return of in ("text", "date") or _time_of(column, keys_of) is not None
+    if kind == "text":
+        return of != "text"
+    own, beside = _time_of(column, keys_of), _time_of(default, keys_of)
+    # A day beside a timestamp is one, and a timestamp beside a day stays one.
+    return not (_keeps_time(own, beside) or _keeps_time(beside, own))
 
 
 @dataclass(frozen=True)
@@ -651,7 +688,7 @@ def _may_be_null(node: exp.Expr, keys_of: KeysOf) -> bool:
     node = node.unnest()
     while isinstance(node, exp.Cast) and not isinstance(node, exp.TryCast):
         node = node.this.unnest()
-    if isinstance(node, (exp.Literal, exp.Boolean)):
+    if value_of(node) not in (None, UNKNOWN):
         return False
     relation = _relation_of(node) if isinstance(node, exp.Column) else None
     if not isinstance(relation, exp.Table):
@@ -2341,7 +2378,9 @@ def _shape(test: exp.Expr, telling: set[str] | None) -> exp.Expr:
 
 
 def _uncast(node: exp.Expr) -> exp.Expr:
-    return node.this if isinstance(node, exp.Cast) else node
+    while isinstance(node, (exp.Cast, exp.Neg, exp.Paren)):
+        node = node.this
+    return node
 
 
 def telling_names(tree: exp.Expr) -> set[str] | None:
