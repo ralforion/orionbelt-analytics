@@ -471,19 +471,10 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
         added_to = _held(node.this if whole else node.expression, keys_of)
         return added_to in ("float", "double", "approx", "text", "")
     if isinstance(node, exp.Coalesce):
-        column = _stored(_bare(node.this), keys_of)
         # NULL and the constant are one.
-        if column is None or column[1] not in column[0].present:
+        if _may_be_null(_bare(node.this), keys_of) or _may_fail(node.this, keys_of):
             return True
-        if _may_fail(node.this, keys_of):
-            return True
-        if any(_is_of_another(node.this, o, keys_of) for o in node.expressions):
-            return True
-        # Of the type of both: 2^53 and 2^53 + 1 are one DOUBLE.
-        if not any(kind_of(other) in ("float", "double") for other in node.expressions):
-            return False
-        approximate = _held(node.this, keys_of) in ("float", "double", "approx")
-        return not approximate and not _is_small(node.this, keys_of)
+        return any(_merges_as(node.this, o, keys_of) for o in node.expressions)
     of = _held(node.this, keys_of)
     of = _KINDS.get(of, of)
     to = kind_of(node)
@@ -513,11 +504,52 @@ def _is_lossy(node: exp.Expr, keys_of: KeysOf) -> bool:
     return not _keeps_time(_time_of(node.this, keys_of), _time_as(into))
 
 
+def _merges_as(column: exp.Expr, default: exp.Expr, keys_of: KeysOf) -> bool:
+    """Whether two values of *column* may be one in its type beside *default*."""
+    kind = kind_of(default)
+    if kind in ("float", "double"):
+        # 2^53 and 2^53 + 1 are one DOUBLE, 2^24 and 2^24 + 1 one FLOAT.
+        approximate = _held(column, keys_of) in ("float", "double", "approx")
+        whole = kind == "double" and _is_small(column, keys_of)
+        if not approximate and not whole:
+            return True
+    if kind == "decimal" and _drops_places(column, default, keys_of):
+        return True
+    return _is_of_another(column, default, keys_of)
+
+
+#: The digits of the widest decimal, and before the point of one of no size.
+_MOST_DIGITS = 38
+_WHOLE_DIGITS = 15
+
+
+def _drops_places(column: exp.Expr, default: exp.Expr, keys_of: KeysOf) -> bool:
+    """Whether the decimal of *column* and *default* has no room for all places.
+
+    1.01 and 1.02 of a DECIMAL(12, 2) are both 1 beside a DECIMAL(38, 0): its
+    38 digits before the point leave none after it.
+    """
+    places = _places(column, keys_of)
+    if places == 0:
+        return False
+    node = default.unnest()
+    while isinstance(node, (exp.Neg, exp.Abs)):
+        node = node.this.unnest()
+    if isinstance(node, exp.Literal):
+        whole = len(node.name.partition(".")[0])
+        return places is not None and places + whole > _MOST_DIGITS
+    if not isinstance(node, exp.Cast):
+        return True
+    given = [int(size.name) for size in node.to.expressions if size.name.isdigit()]
+    whole = given[0] - sum(given[1:2]) if given else _WHOLE_DIGITS
+    return places is None or places + whole > _MOST_DIGITS
+
+
 def _is_of_another(column: exp.Expr, default: exp.Expr, keys_of: KeysOf) -> bool:
-    """Whether *column* is read as another type beside *default*.
+    """Whether *column* is read as another kind of type beside *default*.
 
     A literal takes the type of the column, and a number stays one beside any
-    other: if it is then rounded, :func:`_is_lossy` tells.
+    other.
     """
     kind = kind_of(default)
     if isinstance(default.unnest(), exp.Literal) or kind == "null":
@@ -683,23 +715,61 @@ def _may_fail(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
     return False
 
 
-def _may_be_null(node: exp.Expr, keys_of: KeysOf) -> bool:
-    """Whether *node* may be NULL: not a constant, nor a key an outer join keeps."""
+def _may_be_null(node: exp.Expr, keys_of: KeysOf, depth: int = 0) -> bool:
+    """Whether *node* may be NULL: not a constant, nor a key no outer join leaves out.
+
+    Nor one that a relation returns, where it is none there.
+    """
     node = node.unnest()
     while isinstance(node, exp.Cast) and not isinstance(node, exp.TryCast):
         node = node.this.unnest()
     if value_of(node) not in (None, UNKNOWN):
         return False
     relation = _relation_of(node) if isinstance(node, exp.Column) else None
-    if not isinstance(relation, exp.Table):
+    if relation is None or depth > _MAX_DEPTH or _is_left_out(node, relation):
         return True
-    keys, select = keys_of(relation), relation.find_ancestor(exp.Select)
-    if keys is None or node.name.lower() not in keys.present or select is None:
+    name = node.name.lower()
+    if isinstance(relation, exp.Table):
+        keys = keys_of(relation)
+        return keys is None or name not in keys.present
+    inner = relation.this
+    if not isinstance(inner, exp.Select) or _groups_apart(inner):
         return True
-    return any(
-        (join.side or "").upper() in ("RIGHT", "FULL")
-        or (join.side and join.this is relation)
-        for join in select.args.get("joins") or []
+    read = [p for p in inner.selects if p.alias_or_name.lower() == name]
+    return len(read) != 1 or _may_be_null(_bare(read[0]), keys_of, depth + 1)
+
+
+def _is_left_out(node: exp.Expr, relation: exp.Expr) -> bool:
+    """Whether an outer join returns rows without *relation* that *node* reads.
+
+    One of the joins before it, if *node* is in the ON of one.
+    """
+    around: list[exp.Expr] = [node]
+    while around[-1].parent is not None:
+        around.append(around[-1].parent)
+    reading = {id(part) for part in around}
+    within: exp.Expr | None = None
+    holder: exp.Expr | None = relation  # It has joins itself in (a JOIN b).
+    while holder is not None:
+        for join in holder.args.get("joins") or []:
+            on = join.args.get("on")
+            if on is not None and id(on) in reading:
+                break
+            side = (join.side or "").upper()
+            if side in ("RIGHT", "FULL") or (side and join is within):
+                return True
+        if isinstance(holder, exp.Select):
+            break
+        within, holder = holder, holder.parent
+    return bool(relation.args.get("pivots"))
+
+
+def _groups_apart(select: exp.Select) -> bool:
+    """Whether *select* groups by some of its keys at a time, the others NULL."""
+    group = select.args.get("group")
+    return group is not None and (
+        any(group.args.get(a) for a in ("rollup", "cube", "grouping_sets", "totals"))
+        or group.find(exp.Rollup, exp.Cube, exp.GroupingSets) is not None
     )
 
 
