@@ -100,6 +100,14 @@ oba:TableShape a sh:NodeShape ;
         sh:name "bridge between" ;
         sh:message "oba:bridgeBetween names a table a bridge links (xsd:string)."
     ] ;
+    sh:property [
+        sh:path oba:starColumnCount ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 0 ;
+        sh:name "star column count" ;
+        sh:message "oba:starColumnCount, when present, is one count of columns from 0 (xsd:integer)."
+    ] ;
 
     # Semantic enrichment (optional)
     sh:property [

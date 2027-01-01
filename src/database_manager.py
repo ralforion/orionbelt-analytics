@@ -17,7 +17,7 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -63,6 +63,29 @@ class ColumnInfo:
     # format ("%Y%m%d"), when sampling showed one; None when it holds no
     # dates, or they could not be read unambiguously. See date_formats.py.
     date_format: str | None = None
+    # Whether SELECT * returns it: ClickHouse leaves out MATERIALIZED, ALIAS
+    # and EPHEMERAL columns, MySQL and MariaDB INVISIBLE ones. None when that
+    # is not known, which leaves where a star puts each of its table's
+    # columns unknown (oba:columnOrdinal, oba:starColumnCount).
+    in_star: bool | None = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ColumnInfo":
+        """Deserialize a ColumnInfo from a dict (e.g. saved schema JSON).
+
+        Keys it has no field for are dropped: the saved schema also reports
+        what a column's name says (personal_data). A dict that does not say
+        whether SELECT * returns the column was saved before that was
+        recorded, so it is not known.
+
+        Args:
+            data: Dict with keys matching ColumnInfo fields.
+
+        Returns:
+            ColumnInfo instance
+        """
+        known = {f.name for f in fields(cls)}
+        return cls(**{"in_star": None, **{k: v for k, v in data.items() if k in known}})
 
 
 @dataclass
@@ -108,7 +131,7 @@ class ViewInfo:
             if isinstance(col, ColumnInfo):
                 columns.append(col)
             elif isinstance(col, dict):
-                columns.append(ColumnInfo(**col))
+                columns.append(ColumnInfo.from_dict(col))
 
         return cls(
             name=data["name"],
@@ -149,7 +172,7 @@ class TableInfo:
             if isinstance(col, ColumnInfo):
                 columns.append(col)
             elif isinstance(col, dict):
-                columns.append(ColumnInfo(**col))
+                columns.append(ColumnInfo.from_dict(col))
 
         return cls(
             name=data["name"],
@@ -239,6 +262,8 @@ class DatabaseManager:
         self.engine: Engine | None = None
         self.metadata = None
         self.connection_info: dict[str, Any] = {}
+        # What DuckDB calls the connected database. See current_catalog().
+        self._duckdb_catalog: str | None = None
         self._connection_pool_size = 5
         self._max_overflow = 10
         self._dremio_rest_connection: dict[str, Any] | None = None
@@ -1039,6 +1064,7 @@ class DatabaseManager:
             self._dremio_rest_connection = None
             self._sync_engine_from_driver()
 
+            self._duckdb_catalog = self._reported_catalog()
             is_motherduck = database_path.startswith("md:")
             self.connection_info = {
                 "type": "duckdb",
@@ -1217,6 +1243,41 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Schema introspection (delegated to driver)
     # ------------------------------------------------------------------
+
+    def _reported_catalog(self) -> str | None:
+        """The name DuckDB gives the database just connected to.
+
+        Asked, not derived from the file's: ``temp.duckdb`` is ``temp_db``,
+        ``temp`` being the catalog of temporary tables. None if it cannot say.
+        """
+        if self.engine is None:
+            return None
+        try:
+            with self.engine.connect() as connection:
+                name = connection.execute(text("SELECT current_database()")).scalar()
+        except Exception as e:
+            logger.warning(f"DuckDB did not name its database: {type(e).__name__}")
+            return None
+        return name if isinstance(name, str) and name else None
+
+    def current_catalog(self) -> str | None:
+        """The database, catalog or project connected to, as SQL names it.
+
+        None where a table's name states none, or it is not known. DuckDB's
+        is what it said on connecting.
+        """
+        info = self.connection_info or {}
+        kind = info.get("type")
+        if kind == "duckdb":
+            return self._duckdb_catalog
+        key = {
+            "postgresql": "database",
+            "snowflake": "database",
+            "databricks": "catalog",
+            "bigquery": "project_id",
+        }.get(str(kind))
+        name = info.get(key) if key else None
+        return str(name) if name else None
 
     def wide_integer_columns(self) -> dict[tuple[str, str, str], str] | None:
         """The connected database's 128-bit integer columns, where it reports them.

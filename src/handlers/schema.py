@@ -148,10 +148,14 @@ async def reset_cache(
     }
 
 
-def _column_entry(col: Any, personal: str | None = None) -> dict[str, Any]:
+def _column_entry(
+    col: Any, personal: str | None = None, stored: bool = False
+) -> dict[str, Any]:
     """A column as discover_schema and get_table_details report it.
 
-    *personal* is the kind of personal data its name says it holds.
+    *personal* is the kind of personal data its name says it holds. *stored*
+    for the schema file a workspace is restored from, which says whether
+    SELECT * returns every column: restored without it, that is not known.
     """
     entry: dict[str, Any] = {
         "name": col.name,
@@ -167,6 +171,12 @@ def _column_entry(col: Any, personal: str | None = None) -> dict[str, Any]:
     # found one: a query must compare against that form ("20150601").
     if getattr(col, "date_format", None):
         entry["date_format"] = col.date_format
+    # Whether SELECT * returns it (MySQL's INVISIBLE and ClickHouse's
+    # MATERIALIZED columns it does not); reported only where it does not, or
+    # that is not known.
+    in_star = getattr(col, "in_star", True)
+    if stored or in_star is not True:
+        entry["in_star"] = in_star
     if personal:
         entry["personal_data"] = personal
     return entry
@@ -179,10 +189,13 @@ def _personal_columns(table: Any) -> dict[str, str]:
     )
 
 
-def _columns(table: Any) -> list[dict[str, Any]]:
-    """*table*'s columns as discover_schema and get_table_details report them."""
+def _columns(table: Any, stored: bool = False) -> list[dict[str, Any]]:
+    """*table*'s columns as discover_schema and get_table_details report them.
+
+    *stored* for the schema file (:func:`_column_entry`).
+    """
     personal = _personal_columns(table)
-    return [_column_entry(col, personal.get(col.name)) for col in table.columns]
+    return [_column_entry(col, personal.get(col.name), stored) for col in table.columns]
 
 
 #: Tables whose personal data a discover_schema response lists; the rest are
@@ -697,7 +710,7 @@ async def discover_schema(
             table_dict = {
                 "name": table_info.name,
                 "schema": table_info.schema,
-                "columns": _columns(table_info),
+                "columns": _columns(table_info, stored=True),
                 "primary_keys": table_info.primary_keys,
                 "foreign_keys": table_info.foreign_keys,
                 "comment": table_info.comment,

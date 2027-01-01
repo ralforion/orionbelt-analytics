@@ -46,7 +46,8 @@ async def _obqc_validator(
     once per connection: an ontology built before discovery kept their names
     calls them INTEGER, and a HUGEINT and a UHUGEINT compare as DOUBLE. The
     answer is kept only if the session is still on the connection it came
-    from once the lookup returns.
+    from once the lookup returns. On every database it is told which one it
+    is, since a name may state another's table.
 
     Args:
         ctx: FastMCP request context.
@@ -73,6 +74,9 @@ async def _obqc_validator(
         # take the last database's columns for its own.
         if pinned is None or still_connected(services.get_session_data(ctx), pinned):
             validator.note_wide_integers(columns, connection)
+    if validator is not None and hasattr(validator, "note_catalog"):
+        name = getattr(db_manager, "current_catalog", lambda: None)()
+        validator.note_catalog(name if isinstance(name, str) else None)
     return validator
 
 

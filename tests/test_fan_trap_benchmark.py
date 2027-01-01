@@ -206,6 +206,144 @@ def test_a_count_of_a_join_narrowed_to_one_row_per_key_passes(
     assert bench.judge(declared, plain)[0] == bench.WARNED
 
 
+@pytest.mark.parametrize(
+    "reader",
+    [
+        # A key compared in the reader, as the relation's filter was.
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id AND i.id = 1",
+        # Grouped by the line's key: each order's total twice per line.
+        "SELECT i.id, SUM(o.total) FROM orders o "
+        "JOIN order_items i ON i.order_id = o.id GROUP BY i.id",
+    ],
+)
+def test_a_relation_that_repeats_its_rows_proves_no_key_in_its_reader(
+    bench: ModuleType, declared: Any, reader: str
+) -> None:
+    sql = (
+        "WITH order_items AS (SELECT id, order_id, UNNEST([1, 2]) AS tag "
+        f"FROM main.order_items) {reader}"
+    )
+    verdict, _, sketch = bench.judge(declared, sql)
+    assert verdict == "blocked"
+    # The rewrite's own marker is no sketch to hand back.
+    assert sketch is None
+
+
+def test_a_filter_of_a_relation_that_repeats_rows_repeats_them_too(
+    bench: ModuleType, declared: Any
+) -> None:
+    sql = (
+        "WITH expanded AS (SELECT id, order_id, UNNEST([1, 2]) AS tag "
+        "FROM main.order_items), "
+        "order_items AS (SELECT order_id FROM expanded WHERE id = 1) "
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "where", "verdict"),
+    [
+        # DuckDB spreads a struct over columns: the one line, once.
+        ("UNNEST({'val': price, 'item': id})", "id = 1", "passed"),
+        # A list of one element is one row.
+        ("UNNEST([1]) AS tag", "id = 1", "passed"),
+        # Not pinned, each order once per line as across the table.
+        ("UNNEST({'val': price})", "price > 0", "blocked"),
+    ],
+)
+def test_an_unnest_that_yields_one_row_repeats_nothing(
+    bench: ModuleType, declared: Any, output: str, where: str, verdict: str
+) -> None:
+    sql = (
+        "SELECT SUM(o.total) FROM orders o LEFT JOIN "
+        f"(SELECT order_id, {output} FROM main.order_items WHERE {where}) i "
+        "ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        # Expanded level by level, or by a query: more than one row each.
+        "UNNEST([[1, 2]], recursive := true) AS tag",
+        "UNNEST([[1, 2]], max_depth := 2) AS tag",
+        "UNNEST(ARRAY(SELECT id FROM customers WHERE id < 3)) AS tag",
+    ],
+)
+def test_an_unnest_that_may_yield_several_rows_repeats_them(
+    bench: ModuleType, declared: Any, output: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT order_id, {output} FROM main.order_items "
+        "WHERE id = 1) SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id"
+    )
+    assert bench.judge(declared, sql)[0] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "compared", "verdict"),
+    [
+        # The one row's id is the line's price, not its key.
+        ("UNNEST([price]) AS id", "i.id = 10", "blocked"),
+        # ... and here the key, under another name.
+        ("UNNEST([id]) AS line", "i.line = 10", "passed"),
+        # A struct's field is a column DuckDB spreads it into.
+        ("UNNEST({'val': price})", "i.val = 10", "blocked"),
+    ],
+)
+def test_an_unnest_of_one_row_is_read_as_what_it_yields(
+    bench: ModuleType, declared: Any, output: str, compared: str, verdict: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT order_id, {output} FROM main.order_items "
+        "WHERE price > 0) SELECT SUM(o.total) FROM orders o "
+        f"LEFT JOIN order_items i ON i.order_id = o.id AND {compared}"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
+def test_no_sketch_is_promised_where_the_rewrite_dropped_it(
+    bench: ModuleType, declared: Any
+) -> None:
+    from src.obqc_validator import SKETCH_NOTE
+
+    result = declared.validate(
+        "SELECT o.customer_id, SUM(o.total) FROM orders o JOIN "
+        "(SELECT order_id, UNNEST([1, 2]) AS tag FROM main.order_items) i "
+        "ON i.order_id = o.id GROUP BY o.customer_id",
+        dialect="duckdb",
+    )
+    assert not result.is_valid
+    assert not any("example" in f for f in result.fan_trap_findings)
+    assert not any(SKETCH_NOTE in (i.suggestion or "") for i in result.issues)
+
+
+@pytest.mark.parametrize(
+    ("outputs", "verdict"),
+    [
+        # DuckDB names the second price price_1: i.price is the lines' price.
+        ("order_id, price, id AS price", "blocked"),
+        # ... and here the key, the first of the two: one line per order.
+        ("order_id, id AS price, price", "passed"),
+    ],
+)
+def test_of_two_outputs_of_one_name_the_first_keeps_it(
+    bench: ModuleType, declared: Any, outputs: str, verdict: str
+) -> None:
+    sql = (
+        f"WITH order_items AS (SELECT {outputs} FROM main.order_items "
+        "WHERE quantity > 0) "
+        "SELECT SUM(o.total) FROM orders o "
+        "LEFT JOIN order_items i ON i.order_id = o.id AND i.price = 10"
+    )
+    assert bench.judge(declared, sql)[0] == verdict
+
+
 def test_a_join_narrowed_to_one_row_per_key_passes(outcome: dict[str, Any]) -> None:
     """The latest payment of each order, or one line by its key: nothing repeats."""
     by_id = {c["id"]: c for c in outcome["cases"]}

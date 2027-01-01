@@ -31,6 +31,11 @@ from .reflection import column_fk_entries
 logger = logging.getLogger(__name__)
 
 
+def _setting_on(value: object) -> bool:
+    """Whether a Bool setting's value, as the driver returns it, is on."""
+    return str(value).strip().lower() in ("1", "true")
+
+
 class ClickHouseDriver(DatabaseDriver):
     """ClickHouse-specific database operations."""
 
@@ -206,6 +211,57 @@ class ClickHouseDriver(DatabaseDriver):
             logger.error(f"Failed to get views: {e}")
             return {}
 
+    def _star_places(
+        self, conn: Any, table_name: str, schema_name: str | None
+    ) -> dict[str, bool | None] | None:
+        """Whether ``SELECT *`` returns each computed column of a table.
+
+        ClickHouse computes a MATERIALIZED or ALIAS column, and keeps an
+        EPHEMERAL one for defaults only, which the inspector does not tell
+        apart. ``*`` returns no EPHEMERAL column; a MATERIALIZED one in its
+        place where ``asterisk_include_materialized_columns`` is on; an ALIAS
+        one where ``asterisk_include_alias_columns`` is, but after every other
+        column, out of its place -- so its place is not known (None). The
+        settings are read as this connection has them (``getSetting``).
+
+        Returns:
+            Each computed column's answer, by name; a column not listed is a
+            plain one, which ``*`` returns. None when the catalog cannot say.
+        """
+        try:
+            query = text("""
+                SELECT name, default_kind,
+                       getSetting('asterisk_include_materialized_columns'),
+                       getSetting('asterisk_include_alias_columns')
+                FROM system.columns
+                WHERE database = :db_name AND table = :table_name
+                  AND default_kind IN ('MATERIALIZED', 'ALIAS', 'EPHEMERAL')
+            """)
+            result = conn.execute(
+                query,
+                {
+                    "db_name": schema_name or self._current_database or "default",
+                    "table_name": table_name,
+                },
+            )
+            places: dict[str, bool | None] = {}
+            for name, kind, materialized, alias in result.fetchall():
+                if str(kind).upper() == "MATERIALIZED":
+                    places[str(name)] = _setting_on(materialized)
+                elif str(kind).upper() == "ALIAS":
+                    places[str(name)] = None if _setting_on(alias) else False
+                else:
+                    places[str(name)] = False
+            return places
+        except Exception as e:
+            # Any failure, not only SQLAlchemy's: clickhouse-sqlalchemy
+            # raises its own DatabaseException, and a table must not be lost
+            # over what * returns.
+            logger.warning(
+                f"Could not tell which columns of {table_name} * returns: {e}"
+            )
+            return None
+
     def analyze_table(
         self,
         table_name: str,
@@ -276,6 +332,14 @@ class ClickHouseDriver(DatabaseDriver):
                             foreign_key_column=fk_column,
                             comment=col_info.get("comment"),
                         )
+                    )
+
+                # SELECT * may leave out MATERIALIZED, ALIAS and EPHEMERAL
+                # columns.
+                places = self._star_places(conn, table_name, schema_name)
+                for column in columns:
+                    column.in_star = (
+                        None if places is None else places.get(column.name, True)
                     )
 
                 # ClickHouse enrichment: engine, sorting_key, row count
