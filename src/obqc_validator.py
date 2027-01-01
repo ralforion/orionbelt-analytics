@@ -1983,15 +1983,14 @@ class OBQCValidator:
                     seen = self._scope_sources(
                         owner, source_cache, cte_refs, sqlglot_dialect
                     )
-                    relations = self._visible_relations(
-                        owner, cte_refs, sqlglot_dialect, column
-                    )
-                    if any(r.name == column.table.lower() for r in relations):
-                        # A derived table of that name: its columns are not
-                        # those of a table of the ontology that has it too.
+                    if self._names_derived(
+                        owner, column.table.lower(), column, sqlglot_dialect
+                    ):
+                        # Its columns are not those of a table of the
+                        # ontology that has its name.
                         continue
                     stray = self._stray_qualifier(
-                        column, owner, seen, relations, cte_refs, sqlglot_dialect
+                        column, owner, seen, cte_refs, sqlglot_dialect
                     )
                     if stray is not None:
                         # Reported once; not also judged as a column of a
@@ -2072,6 +2071,46 @@ class OBQCValidator:
             here = node
             node = self._enclosing_select(node)
         return found
+
+    def _names_derived(
+        self, select: exp.Select, key: str, at: exp.Column, dialect: str
+    ) -> bool:
+        """Whether *key*, lower-cased, is a derived table *at* can read.
+
+        Any relation that is no table: VALUES, UNNEST, a table function, too.
+        """
+        node: exp.Select | None = select
+        here: exp.Expr = at
+        while node is not None:
+            named = [n for n in self._relation_names(node, set()) if n.name]
+            if any(n.name.lower() == key for n in named):
+                hidden = self._hidden_relations(node, here, dialect)
+                if here is at:
+                    # Not the (a JOIN b ON ...) whose ON it stands in.
+                    hidden = [r for r in hidden if not self._within(at, [r])]
+                if any(
+                    n.name.lower() == key and not self._within(n, hidden) for n in named
+                ):
+                    return True
+            here = node
+            node = self._enclosing_select(node)
+        return False
+
+    def _names_tested(
+        self, select: exp.Select, key: str, at: exp.Column, dialect: str
+    ) -> bool:
+        """Whether *key* is a relation a SEMI or ANTI join hides from *at*."""
+        node: exp.Select | None = select
+        here: exp.Expr = at
+        while node is not None:
+            if any(
+                (relation.alias_or_name or "").lower() == key
+                for relation in self._tested_relations(node, here, dialect)
+            ):
+                return True
+            here = node
+            node = self._enclosing_select(node)
+        return False
 
     def _tested_relations(
         self, select: exp.Select, at: exp.Expr | None, dialect: str
@@ -2247,7 +2286,6 @@ class OBQCValidator:
         column: exp.Column,
         owner: exp.Select,
         seen: tuple[_Source, ...],
-        relations: list[_Relation],
         cte_refs: set[int],
         dialect: str = "postgres",
     ) -> _Stray | None:
@@ -2275,7 +2313,6 @@ class OBQCValidator:
             column: The reference.
             owner: The SELECT it stands in.
             seen: What :meth:`_scope_sources` says *owner* sees.
-            relations: What :meth:`_visible_relations` says *column* sees.
             cte_refs: The references to CTEs.
             dialect: The sqlglot dialect.
 
@@ -2290,8 +2327,7 @@ class OBQCValidator:
             return None
         qualifier = column.table
         key = qualifier.lower()
-        in_scope = self._visible_relations(owner, cte_refs, dialect)
-        tested = any(r.name == key for r in in_scope)
+        tested = self._names_tested(owner, key, column, dialect)
         if not tested and any(source.known_as == key for source in seen):
             return None
         lambda_ = column.find_ancestor(exp.Lambda)
@@ -2300,6 +2336,9 @@ class OBQCValidator:
                 return None
             lambda_ = lambda_.find_ancestor(exp.Lambda)
         if next(column.root().find_all(exp.Pivot), None) is not None:
+            return None
+        relations = self._visible_relations(owner, cte_refs, dialect, column)
+        if any(relation.name == key for relation in relations):
             return None
         having: list[str] = []
         aliases: list[str] = []
@@ -4817,16 +4856,17 @@ class OBQCValidator:
                         ),
                         None,
                     )
-            tables = [
-                table
-                for table in node.find_all(exp.Table)
-                if table.name
-                and table.find_ancestor(exp.Select) is node
-                and not (hidden and self._within(table, hidden))
-            ]
-            for table in tables:
+            # Stops at the first match: this runs for every qualified column.
+            by_name: exp.Table | None = None
+            for table in node.find_all(exp.Table):
+                if not table.name or table.find_ancestor(exp.Select) is not node:
+                    continue
+                if hidden and self._within(table, hidden):
+                    continue
                 if key == table.alias_or_name.lower():
                     return table
+                if by_name is None and key == table.name.lower():
+                    by_name = table
             # A derived table of that name here, before any table further out.
             if any(
                 name.name.lower() == key and not self._within(name, hidden)
@@ -4834,10 +4874,8 @@ class OBQCValidator:
             ):
                 return None
             # An alias hides the name of its table, but on ClickHouse.
-            if not dialect or dialect in _READ_HIDDEN_NAMES:
-                for table in tables:
-                    if key == table.name.lower():
-                        return table
+            if by_name is not None and (not dialect or dialect in _READ_HIDDEN_NAMES):
+                return by_name
             here = node
             node = self._enclosing_select(node)
         return None

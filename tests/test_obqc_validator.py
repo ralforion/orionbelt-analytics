@@ -6,9 +6,12 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
+import sqlglot
 from rdflib import Graph, Literal, Namespace
 from rdflib.namespace import OWL, RDF, RDFS, XSD
+from sqlglot import exp
 
 from src.obqc_validator import (
     OBQCIssue,
@@ -3245,6 +3248,58 @@ class TestQualifiedStar(unittest.TestCase):
             # ClickHouse returns the columns of the row it found.
             left = tested.replace(f"{side} JOIN", f"LEFT {side} JOIN")
             self.assertEqual(self._errors(f"SELECT users.* {left}", "clickhouse"), [])
+
+    def test_a_table_joined_later_is_still_checked(self):
+        sql = (
+            "SELECT o.id FROM orders o "
+            "JOIN users u ON u.id = o.user_id AND order_items.nonexistent > 0 "
+            "JOIN order_items ON order_items.order_id = o.id"
+        )
+        self.assertEqual(
+            self._errors(sql), ["Column 'nonexistent' not found in table 'order_items'"]
+        )
+
+    def test_a_derived_table_is_read_where_it_is_in_sight(self):
+        derived = "(SELECT 1 AS quantity) AS users"
+        sql = (
+            f"SELECT 1 FROM {derived} WHERE EXISTS "
+            "(SELECT 1 FROM orders o WHERE o.id = users.quantity)"
+        )
+        self.assertEqual(self._errors(sql), [])
+        # In the ON of a join in parentheses, which is reported as one without.
+        sql = (
+            f"SELECT 1 FROM orders o JOIN (order_items i JOIN {derived} "
+            "ON users.quantity = i.quantity) ON o.id = i.order_id"
+        )
+        self.assertFalse([e for e in self._errors(sql) if "users" in e])
+        # Not before it is joined.
+        sql = (
+            "SELECT 1 FROM orders o JOIN order_items i ON users.quantity = o.id "
+            f"JOIN {derived} ON users.quantity = o.id"
+        )
+        self.assertEqual(len(self._errors(sql)), 1)
+
+    def test_a_qualifier_is_looked_up_without_reading_the_whole_query(self):
+        # Every qualified column asks; each walked the 2000 values of the IN.
+        values = ", ".join(str(n) for n in range(2000))
+        sql = f"SELECT o.total FROM orders o WHERE o.id IN ({values})"
+        select = sqlglot.parse_one(sql, dialect="duckdb")
+        column = select.selects[0]
+        seen = []
+        walk = exp.Select.find_all
+
+        def counted(node, *types, **kwargs):
+            for found in walk(node, *types, **kwargs):
+                seen.append(found)
+                yield found
+            seen.append("the end")
+
+        with patch.object(exp.Select, "find_all", counted):
+            table = self.validator._resolve_qualifier_table(
+                select, "o", column, "duckdb"
+            )
+        self.assertEqual(table.name, "orders")
+        self.assertEqual(seen, [table])
 
     def test_a_suggestion_has_the_column(self):
         joined = "FROM orders o JOIN users u ON u.id = o.user_id"
