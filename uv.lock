@@ -3192,7 +3192,7 @@ requires-dist = [
     { name = "snowflake-sqlalchemy", specifier = ">=1.8.2" },
     { name = "sqlalchemy", specifier = ">=2.0.46" },
     { name = "sqlalchemy-bigquery", specifier = ">=1.11.0" },
-    { name = "sqlglot", specifier = ">=28.10.1" },
+    { name = "sqlglot", specifier = ">=30.32.0" },
     { name = "tokenizers", specifier = ">=0.20" },
     { name = "wordfreq", specifier = ">=3.1.1" },
 ]

@@ -9,6 +9,7 @@ MySQL 5.7 reached EOL in October 2023 and is not supported.
 """
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -230,7 +231,7 @@ class MySQLDriver(DatabaseDriver):
         if not table_names or self.engine is None:
             return super().analyze_tables(table_names, schema_name)
         try:
-            return reflect_tables(
+            analyzed = reflect_tables(
                 self.engine, table_names, schema_name, schema_name or ""
             )
         except Exception as e:
@@ -238,6 +239,54 @@ class MySQLDriver(DatabaseDriver):
                 f"Schema-wide reflection failed ({e}); reflecting one table at a time"
             )
             return super().analyze_tables(table_names, schema_name)
+        self._mark_star_columns(analyzed.values(), schema_name)
+        return analyzed
+
+    def _mark_star_columns(
+        self,
+        tables: Iterable[TableInfo],
+        schema_name: str | None,
+        table_name: str | None = None,
+    ) -> None:
+        """Record of each column of *tables* whether ``SELECT *`` returns it.
+
+        MySQL 8.0.23 and MariaDB 10.3 leave an INVISIBLE column out of
+        ``*``, which the inspector does not tell apart. Not known (None) of a
+        column the catalog does not list, and of all when it cannot be read.
+
+        Args:
+            tables: The tables, as reflected.
+            schema_name: Their schema, or None for the connection's database.
+            table_name: The one table asked about, or None for the schema.
+        """
+        shown: dict[tuple[str, str], bool] | None = None
+        try:
+            assert self.engine is not None
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    text("""
+                        SELECT TABLE_NAME, COLUMN_NAME, EXTRA
+                        FROM information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = COALESCE(:schema_name, DATABASE())
+                          AND (:table_name IS NULL OR TABLE_NAME = :table_name)
+                    """),
+                    {"schema_name": schema_name, "table_name": table_name},
+                ).fetchall()
+            shown = {
+                (str(table), str(column).lower()): "INVISIBLE"
+                not in str(extra or "").upper()
+                for table, column, extra in rows
+            }
+        except Exception as e:
+            # A table must not be lost over what * returns.
+            logger.warning(f"Could not tell which columns * returns: {e}")
+        for table in tables:
+            for column in table.columns:
+                column.in_star = (
+                    None
+                    if shown is None
+                    else shown.get((table.name, column.name.lower()))
+                )
 
     def analyze_table(
         self, table_name: str, schema_name: str | None = None
@@ -309,7 +358,7 @@ class MySQLDriver(DatabaseDriver):
                         )
                     )
 
-                return TableInfo(
+                table = TableInfo(
                     name=table_name,
                     schema=schema_name or "",
                     columns=columns,
@@ -319,6 +368,8 @@ class MySQLDriver(DatabaseDriver):
                     row_count=None,
                     sample_data=None,
                 )
+                self._mark_star_columns([table], schema_name, table_name)
+                return table
 
         except SQLAlchemyError as e:
             logger.error(f"Failed to analyze table {table_name}: {e}")

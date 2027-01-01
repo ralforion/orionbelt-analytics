@@ -641,5 +641,109 @@ class TestTableInfoDataClass(unittest.TestCase):
         self.assertEqual(table_info.row_count, 100)
 
 
+class TestClickHouseStarColumns(unittest.TestCase):
+    """SELECT * leaves out ClickHouse's MATERIALIZED, ALIAS, EPHEMERAL columns."""
+
+    def _analyzed(self, left_out: object) -> TableInfo:
+        from src.drivers.clickhouse import ClickHouseDriver
+
+        driver = ClickHouseDriver()
+        driver.engine = MagicMock()
+        conn = driver.engine.connect.return_value.__enter__.return_value
+        if isinstance(left_out, Exception):
+            conn.execute.side_effect = left_out
+        else:
+            conn.execute.return_value.fetchall.return_value = left_out
+        inspector = MagicMock()
+        inspector.get_columns.return_value = [
+            {"name": n, "type": "Int32", "nullable": False} for n in ("id", "v", "m")
+        ]
+        inspector.get_pk_constraint.return_value = {"constrained_columns": ["id"]}
+        inspector.get_foreign_keys.return_value = []
+        with patch("src.drivers.clickhouse.inspect", return_value=inspector):
+            table = driver.analyze_table("events")
+        assert table is not None
+        return table
+
+    def test_a_column_star_leaves_out_is_marked(self) -> None:
+        # name, default_kind, and the two settings as this connection has them
+        table = self._analyzed([("m", "MATERIALIZED", "false", "false")])
+        self.assertEqual(
+            [(c.name, c.in_star) for c in table.columns],
+            [("id", True), ("v", True), ("m", False)],
+        )
+
+    def test_what_star_returns_follows_the_connections_settings(self) -> None:
+        """asterisk_include_*_columns put computed columns back into *."""
+        cases = [
+            # MATERIALIZED: back in its place.
+            (("m", "MATERIALIZED", "true", "false"), True),
+            (("m", "MATERIALIZED", 1, 0), True),
+            # ALIAS: back, but after every other column -- no place known.
+            (("m", "ALIAS", "false", "true"), None),
+            (("m", "ALIAS", "true", "false"), False),
+            # EPHEMERAL: never selected.
+            (("m", "EPHEMERAL", "true", "true"), False),
+        ]
+        for row, in_star in cases:
+            table = self._analyzed([row])
+            self.assertEqual(
+                [c.in_star for c in table.columns], [True, True, in_star], row
+            )
+
+    def test_not_known_when_the_catalog_cannot_say(self) -> None:
+        from clickhouse_sqlalchemy.exceptions import DatabaseException
+
+        # The dialect raises its own exception, no SQLAlchemyError; either
+        # way the table is kept, with no column's place known.
+        for error in (
+            SQLAlchemyError("no system.columns"),
+            DatabaseException("HTTP 403: Not enough privileges"),
+        ):
+            table = self._analyzed(error)
+            self.assertEqual(
+                [c.in_star for c in table.columns], [None, None, None], error
+            )
+
+
+class TestMySQLStarColumns(unittest.TestCase):
+    """SELECT * leaves out MySQL's and MariaDB's INVISIBLE columns."""
+
+    def _marked(self, rows: object) -> tuple[list[bool | None], MagicMock]:
+        from src.drivers.mysql import MySQLDriver
+
+        driver = MySQLDriver()
+        driver.engine = MagicMock()
+        conn = driver.engine.connect.return_value.__enter__.return_value
+        if isinstance(rows, Exception):
+            conn.execute.side_effect = rows
+        else:
+            conn.execute.return_value.fetchall.return_value = rows
+        table = TableInfo(
+            "t",
+            "shop",
+            [ColumnInfo(n, "INT", False, n == "id", False) for n in ("id", "H", "x")],
+            ["id"],
+            [],
+        )
+        driver._mark_star_columns([table], "shop", "t")
+        return [c.in_star for c in table.columns], conn
+
+    def test_an_invisible_column_is_marked(self) -> None:
+        marked, conn = self._marked(
+            [("t", "id", ""), ("t", "h", "VIRTUAL GENERATED INVISIBLE")]
+        )
+        # x the catalog did not list: not known.
+        self.assertEqual(marked, [True, False, None])
+        # Names go as bound values, not into the SQL.
+        self.assertEqual(
+            conn.execute.call_args.args[1], {"schema_name": "shop", "table_name": "t"}
+        )
+
+    def test_not_known_when_the_catalog_cannot_say(self) -> None:
+        marked, _ = self._marked(RuntimeError("no information_schema"))
+        self.assertEqual(marked, [None, None, None])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
