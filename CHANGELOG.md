@@ -298,6 +298,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was also reported as ungrouped. `t.*` is now judged as a bare `*` is:
   its qualifier must name a table of the query, and its columns are left
   to the database.
+- **OBQC reports a table name its alias hides.** `SELECT orders.total FROM
+  orders AS o` passed, and the database rejected it. ClickHouse runs it, so
+  it still passes there.
 
 ## [2.7.0] - 2026-12-07
 

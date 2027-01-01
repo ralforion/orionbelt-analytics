@@ -3180,6 +3180,39 @@ class TestQualifiedStar(unittest.TestCase):
             ["'u' in 'u.*' names no table or alias this part of the query reads"],
         )
 
+    def test_an_alias_hides_the_name_of_its_table(self):
+        # DuckDB, PostgreSQL and MySQL reject these; ClickHouse runs them.
+        for sql, name in (
+            ("SELECT orders.* FROM orders AS o", "orders.*"),
+            ("SELECT orders.total FROM orders AS o", "orders.total"),
+            ("SELECT o.total FROM orders o WHERE orders.id > 0", "orders.id"),
+        ):
+            for dialect in ("duckdb", "postgres", "mysql"):
+                self.assertEqual(
+                    self._errors(sql, dialect),
+                    [
+                        f"'orders' in '{name}' names no table or alias this "
+                        "part of the query reads: orders is read as o here"
+                    ],
+                    (dialect, sql),
+                )
+            self.assertEqual(self._errors(sql, "clickhouse"), [], sql)
+
+        # The suggestion is the reference as the database reads it.
+        result = self.validator.validate("SELECT orders.total FROM orders AS o")
+        self.assertEqual(result.issues[0].did_you_mean, ["o.total"])
+
+    def test_a_name_something_in_sight_has_is_not_hidden(self):
+        for sql in (
+            "SELECT orders.* FROM orders AS o JOIN orders ON orders.id = o.id",
+            "SELECT orders.name FROM users AS orders",
+            "SELECT users.total FROM orders AS users "
+            "JOIN users AS u ON u.id = users.user_id",
+            "SELECT users.name FROM users WHERE EXISTS "
+            "(SELECT users.* FROM users u WHERE u.id = users.id)",
+        ):
+            self.assertEqual(self._errors(sql), [], sql)
+
     def test_the_star_hides_no_column_beside_it(self):
         errors = self._errors("SELECT o.*, o.nonexistent FROM orders o")
         self.assertEqual(len(errors), 1, errors)
@@ -3195,6 +3228,14 @@ class TestQualifiedStar(unittest.TestCase):
                 [],
                 star,
             )
+        # DuckDB names the one column EXCLUDE leaves.
+        self.assertEqual(
+            self._errors(
+                "SELECT o.* EXCLUDE (user_id, total, order_date) AS order_id, "
+                "COUNT(*) FROM orders o GROUP BY o.id"
+            ),
+            [],
+        )
         # The columns written beside it still are.
         self.assertEqual(
             self._errors("SELECT o.*, o.total, COUNT(*) FROM orders o GROUP BY o.id"),

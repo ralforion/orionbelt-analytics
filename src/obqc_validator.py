@@ -460,6 +460,10 @@ _BOUNDED_METHODS = frozenset({"ASOF", "POSITIONAL"})
 #: JOIN order_items i`` sums ``o.total``, and refuses it with more.
 _FROM_FIRST = frozenset({"clickhouse"})
 
+#: Dialects that read a table by its own name beside an alias for it:
+#: SELECT orders.total FROM orders AS o.
+_READ_HIDDEN_NAMES = frozenset({"clickhouse"})
+
 #: Dialects that read an unqualified name a USING or NATURAL join folded
 #: into one column as that column, though a later relation has one of that
 #: name too: DuckDB does (``JOIN order_items i ON i.order_id = order_id``
@@ -693,9 +697,10 @@ class OBQCResult:
     parsed_joins: list[dict[str, Any]] = field(default_factory=list)
     # Column references whose qualifier names nothing the reference can see:
     # (the reference as written, its qualifier, its column, what is in sight
-    # that has that column, as the query could write it).
-    stray_qualifiers: list[tuple[str, str, str, tuple[str, ...]]] = field(
-        default_factory=list
+    # that has that column, as the query could write it, the aliases that hide
+    # a table of that name).
+    stray_qualifiers: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]] = (
+        field(default_factory=list)
     )
     # Tables of each SELECT that applies an aggregate, in its own scope. Only
     # these can be multiplied by that SELECT's joins, so fan-trap rules judge
@@ -2184,7 +2189,7 @@ class OBQCValidator:
         seen: tuple[_Source, ...],
         cte_refs: set[int],
         dialect: str = "postgres",
-    ) -> tuple[str, str, str, tuple[str, ...]] | None:
+    ) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...]] | None:
         """The reference, when its qualifier names nothing it can see.
 
         ``SELECT products.category FROM orders``: ``products`` may be a table
@@ -2207,7 +2212,8 @@ class OBQCValidator:
 
         Returns:
             (the reference as written, the qualifier, the column, the names
-            in sight that have the column), or None.
+            in sight that have the column, the aliases that hide a table of
+            that name), or None.
         """
         if (
             column.args.get("db")
@@ -2242,7 +2248,21 @@ class OBQCValidator:
             if relation and name in outputs:
                 having.append(f"{relation}.{written_column}")
         written = column.sql(dialect=dialect)
-        return (written, qualifier, column.name, tuple(dict.fromkeys(having)))
+        # Its table is in sight, by an alias: that is what to write.
+        aliases = [
+            source.short
+            for source in seen
+            if source.table is not None and source.table.lower() == key
+        ]
+        if aliases:
+            having = [f"{alias}.{written_column}" for alias in aliases]
+        return (
+            written,
+            qualifier,
+            column.name,
+            tuple(dict.fromkeys(having)),
+            tuple(dict.fromkeys(aliases)),
+        )
 
     def _scope_sources(
         self,
@@ -4705,7 +4725,8 @@ class OBQCValidator:
             qualifier: The alias or table name written before the dot.
             at: Where the reference stands, so that only the relations it can
                 read answer (:meth:`_hidden_relations`).
-            dialect: The sqlglot dialect.
+            dialect: The sqlglot dialect. Without it a table answers to its
+                own name beside an alias, too.
 
         Returns:
             The table node, or None when the qualifier names something else
@@ -4735,7 +4756,11 @@ class OBQCValidator:
                     continue
                 if hidden and self._within(table, hidden):
                     continue
-                if key in {table.name.lower(), (table.alias or "").lower()}:
+                # An alias hides the name of its table, but on ClickHouse.
+                if key == table.alias_or_name.lower() or (
+                    key == table.name.lower()
+                    and (not dialect or dialect in _READ_HIDDEN_NAMES)
+                ):
                     return table
             here = node
             node = self._enclosing_select(node)
@@ -4848,21 +4873,23 @@ class OBQCValidator:
         """Rule: a column's qualifier names a table or alias the query can see."""
         if self._schema_cache is None:
             return
-        for written, qualifier, column, having in result.stray_qualifiers:
+        for written, qualifier, column, having, aliases in result.stray_qualifiers:
             in_schema = qualifier.lower() in self._schema_cache.tables
+            why = ""
+            if aliases:
+                why = f": {qualifier} is read as {' and '.join(aliases)} here"
+            elif in_schema:
+                why = (
+                    f": {qualifier} is a table of the schema, but not "
+                    "in this SELECT's FROM or joins"
+                )
             result.issues.append(
                 OBQCIssue(
                     issue_type=OBQCIssueType.TABLE_NOT_FOUND,
                     severity=OBQCSeverity.ERROR,
                     message=(
                         f"'{qualifier}' in '{written}' names no table or alias "
-                        "this part of the query reads"
-                        + (
-                            f": {qualifier} is a table of the schema, but not "
-                            "in this SELECT's FROM or joins"
-                            if in_schema
-                            else ""
-                        )
+                        f"this part of the query reads{why}"
                     ),
                     location="Column reference",
                     suggestion=(
@@ -6154,7 +6181,9 @@ class OBQCValidator:
 
                 # t.* is left to the database, as a bare * is: whether its
                 # columns are grouped depends on keys this check does not read.
-                if isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star):
+                # So is t.* EXCLUDE (...) AS name, which DuckDB reads.
+                read = expr.unalias()
+                if isinstance(read, exp.Column) and isinstance(read.this, exp.Star):
                     continue
                 if isinstance(expr, exp.Column):
                     col_name = expr.name
