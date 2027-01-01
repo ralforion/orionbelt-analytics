@@ -2296,3 +2296,109 @@ def test_a_cast_that_fails_is_as_good_as_its_default(
     sql += "WHERE COALESCE(TRY_CAST(i.event_id AS INT), -1) = -1"
     assert connection.execute(sql).fetchone()[0] == 20
     assert _verdict(validator, sql) != "passes"
+
+
+_TOTAL = f"SELECT SUM(o.total) {_TO_ORDERS} "
+
+
+@pytest.mark.parametrize(
+    "products",
+    [
+        "main.lines l LEFT JOIN main.products p ON {on}",
+        "main.products p RIGHT JOIN main.lines l ON {on}",
+        "main.lines l FULL JOIN main.products p ON {on}",
+        "main.lines l LEFT JOIN (SELECT * FROM main.products) p ON {on}",
+    ],
+)
+@pytest.mark.parametrize("default", ["1", "(1)", "1::INT"])
+def test_a_key_an_outer_join_leaves_out_is_null(
+    shop: tuple[Any, OBQCValidator], products: str, default: str
+) -> None:
+    connection, validator = shop
+    read = products.format(on="p.product_id = l.product_id AND p.label = 'p'")
+    inner = f"SELECT DISTINCT l.order_id, p.product_id AS pid FROM {read}"
+    for ctes in (f"i AS ({inner})", f"j AS ({inner}), i AS (SELECT * FROM j)"):
+        sql = f"WITH {ctes} {_TOTAL} WHERE COALESCE(i.pid, {default}) = 1"
+        # Order 1 is there with product 1, and with a product not found.
+        assert connection.execute(sql).fetchone()[0] == 40
+        assert _verdict(validator, sql) == "warns", ctes
+
+
+@pytest.mark.parametrize(
+    ("inner", "where", "verdict"),
+    [
+        # Another relation left out leaves the key as it is.
+        (
+            "SELECT DISTINCT l.order_id, p.product_id AS pid FROM main.lines l "
+            "JOIN main.products p ON p.product_id = l.product_id "
+            "LEFT JOIN main.customers c ON c.customer_id = l.qty",
+            "WHERE COALESCE(i.pid, -1) = 1",
+            "passes",
+        ),
+        (
+            "SELECT l.order_id, p.product_id AS pid FROM main.lines l "
+            "JOIN main.products p ON p.product_id = l.product_id "
+            "GROUP BY ROLLUP (l.order_id, p.product_id)",
+            "WHERE COALESCE(i.pid, 1) = 1",
+            "warns",
+        ),
+    ],
+)
+def test_a_key_is_null_only_where_a_query_makes_it(
+    shop: tuple[Any, OBQCValidator], inner: str, where: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = f"WITH i AS ({inner}) {_TOTAL} {where}"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("default", "verdict"),
+    [
+        ("0::BIGINT", "passes"),
+        ("0::DOUBLE", "passes"),
+        ("0::DECIMAL(38, 0)", "passes"),
+        # 2^24 and 2^24 + 1 are one FLOAT.
+        ("0::FLOAT", "warns"),
+        ("-(0::REAL)", "warns"),
+        ("0, 0::FLOAT", "warns"),
+    ],
+)
+def test_an_integer_beside_a_float_is_rounded(
+    shop: tuple[Any, OBQCValidator], default: str, verdict: str
+) -> None:
+    connection, validator = shop
+    sql = "WITH i AS (SELECT DISTINCT order_id, line_id FROM main.lines) "
+    sql += f"{_TOTAL} WHERE COALESCE(i.line_id, {default}) = 1"
+    connection.execute(sql)
+    assert _verdict(validator, sql) == verdict
+
+
+@pytest.mark.parametrize(
+    ("default", "equal", "total", "verdict"),
+    [
+        ("0", "1.01", 30, "passes"),
+        ("0.00", "1.01", 30, "passes"),
+        ("0::BIGINT", "1.01", 30, "passes"),
+        ("0::DECIMAL", "1.01", 30, "passes"),
+        ("0::DECIMAL(36, 0)", "1.01", 30, "passes"),
+        # 38 digits leave no room for two places behind 37 or 38.
+        ("0::DECIMAL(37, 0)", "1", 60, "warns"),
+        ("0::DECIMAL(38, 0)", "1", 60, "warns"),
+        ("-(0::DECIMAL(38, 0))", "1", 60, "warns"),
+    ],
+)
+def test_a_decimal_beside_a_wide_one_loses_its_places(
+    shop: tuple[Any, OBQCValidator],
+    default: str,
+    equal: str,
+    total: int,
+    verdict: str,
+) -> None:
+    connection, validator = shop
+    sql = "WITH i AS (SELECT DISTINCT l.order_id, p.price FROM main.lines l "
+    sql += f"JOIN main.prices p ON p.amount > l.qty) {_TOTAL} "
+    sql += f"WHERE COALESCE(i.price, {default}) = {equal}"
+    assert connection.execute(sql).fetchone()[0] == total
+    assert _verdict(validator, sql) == verdict
