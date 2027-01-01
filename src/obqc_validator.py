@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import sqlglot
 from rdflib import Graph, Namespace, URIRef
@@ -610,6 +610,33 @@ class _Written:
     sources: tuple[tuple[str, str], ...] = ()
 
 
+class _Relation(NamedTuple):
+    """A relation of a SELECT, as the references of the query see it."""
+
+    #: Its name, lower-cased, and as the query wrote it; None without one.
+    name: str | None
+    written: str | None
+    #: Its columns; None where they are not known.
+    outputs: frozenset[str] | None
+    #: The table or CTE it reads, lower-cased; "" for any other relation.
+    of: str
+
+
+class _Stray(NamedTuple):
+    """A column reference whose qualifier names nothing it can see."""
+
+    #: The reference as the query wrote it, its qualifier and its column.
+    written: str
+    qualifier: str
+    column: str
+    #: What is in sight that has the column, as the query could write it.
+    having: tuple[str, ...]
+    #: The aliases that hide a table of that name.
+    aliases: tuple[str, ...]
+    #: Whether a SEMI or ANTI join tests for a relation of that name.
+    tested: bool
+
+
 @dataclass(frozen=True)
 class _Source:
     """A relation a reference can see, and how it can name it."""
@@ -695,13 +722,8 @@ class OBQCResult:
         tuple[str, tuple[tuple[tuple[str, bool], ...], ...], _Written]
     ] = field(default_factory=list)
     parsed_joins: list[dict[str, Any]] = field(default_factory=list)
-    # Column references whose qualifier names nothing the reference can see:
-    # (the reference as written, its qualifier, its column, what is in sight
-    # that has that column, as the query could write it, the aliases that hide
-    # a table of that name).
-    stray_qualifiers: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]] = (
-        field(default_factory=list)
-    )
+    # Column references whose qualifier names nothing the reference can see.
+    stray_qualifiers: list[_Stray] = field(default_factory=list)
     # Tables of each SELECT that applies an aggregate, in its own scope. Only
     # these can be multiplied by that SELECT's joins, so fan-trap rules judge
     # them rather than every table named anywhere in the query.
@@ -1961,8 +1983,15 @@ class OBQCValidator:
                     seen = self._scope_sources(
                         owner, source_cache, cte_refs, sqlglot_dialect
                     )
+                    relations = self._visible_relations(
+                        owner, cte_refs, sqlglot_dialect, column
+                    )
+                    if any(r.name == column.table.lower() for r in relations):
+                        # A derived table of that name: its columns are not
+                        # those of a table of the ontology that has it too.
+                        continue
                     stray = self._stray_qualifier(
-                        column, owner, seen, cte_refs, sqlglot_dialect
+                        column, owner, seen, relations, cte_refs, sqlglot_dialect
                     )
                     if stray is not None:
                         # Reported once; not also judged as a column of a
@@ -2017,37 +2046,66 @@ class OBQCValidator:
                 result.column_scopes.append(entry)
 
     def _visible_relations(
-        self, select: exp.Select, cte_refs: set[int], dialect: str
-    ) -> list[tuple[str | None, str | None, frozenset[str] | None]]:
+        self,
+        select: exp.Select,
+        cte_refs: set[int],
+        dialect: str,
+        at: exp.Expr | None = None,
+    ) -> list[_Relation]:
         """Every relation a reference in *select* sees, with its outputs.
 
         Its SELECT's FROM, joins and laterals, then those of each SELECT out
-        (:meth:`_enclosing_select`): ``(name, name as the query wrote it,
-        outputs)``, the names lower-cased, a relation without alias having
-        neither. Outputs are a table's columns, a CTE's or derived table's
-        select list -- the CTE the reference binds to, whatever its alias --
-        or an alias's column list; None where they are not known: a star, a
-        table or view OBQC cannot describe, ``UNNEST``, ``VALUES``, a table
-        function, ``LATERAL``.
+        (:meth:`_enclosing_select`), a relation without alias having no name.
+        Outputs are a table's columns, a CTE's or derived table's select list
+        -- the CTE the reference binds to, whatever its alias -- or an alias's
+        column list; None where they are not known: a star, a table or view
+        OBQC cannot describe, ``UNNEST``, ``VALUES``, a table function,
+        ``LATERAL``. Not one a SEMI or ANTI join only tests for, where *at*,
+        the reference, cannot read it.
         """
-        found: list[tuple[str | None, str | None, frozenset[str] | None]] = []
+        found: list[_Relation] = []
         node: exp.Select | None = select
+        here = at
         while node is not None:
-            found += self._own_relations(node, cte_refs, dialect)
+            tested = self._tested_relations(node, here, dialect)
+            found += self._own_relations(node, cte_refs, dialect, tested)
+            here = node
             node = self._enclosing_select(node)
         return found
 
+    def _tested_relations(
+        self, select: exp.Select, at: exp.Expr | None, dialect: str
+    ) -> list[exp.Expr]:
+        """Those :meth:`_hidden_relations` of a SEMI or ANTI join around *at*."""
+        if at is None:
+            return []
+        return [
+            relation
+            for relation in self._hidden_relations(select, at, dialect)
+            if isinstance(relation.parent, exp.Join)
+            and only_tests(relation.parent, dialect)
+            and not self._within(at, [relation])
+        ]
+
     def _own_relations(
-        self, select: exp.Select, cte_refs: set[int], dialect: str
-    ) -> list[tuple[str | None, str | None, frozenset[str] | None]]:
-        """The relations of *select* itself, as :meth:`_visible_relations` lists."""
+        self,
+        select: exp.Select,
+        cte_refs: set[int],
+        dialect: str,
+        but: list[exp.Expr],
+    ) -> list[_Relation]:
+        """The relations of *select* itself *but* some, as
+        :meth:`_visible_relations` lists them.
+        """
         from_ = select.args.get("from_") or select.args.get("from")
         pending: list[exp.Expr] = [from_.this] if from_ is not None else []
         pending += [join.this for join in select.args.get("joins") or []]
         pending += list(select.args.get("laterals") or [])
-        found: list[tuple[str | None, str | None, frozenset[str] | None]] = []
+        found: list[_Relation] = []
         while pending:
             node = pending.pop()
+            if any(node is other for other in but):
+                continue
             if (
                 isinstance(node, exp.Subquery)
                 and not node.alias
@@ -2097,10 +2155,12 @@ class OBQCValidator:
                 outputs = _names(ordered)
             # Anything else (UNNEST, VALUES, a table function): unknown, a
             # column list or not -- it may name only the first of them.
+            of = node.name.lower() if isinstance(node, exp.Table) else ""
             if isinstance(ident, exp.Identifier) and ident.name:
-                found.append((ident.name.lower(), ident.sql(dialect=dialect), outputs))
+                written = ident.sql(dialect=dialect)
+                found.append(_Relation(ident.name.lower(), written, outputs, of))
             else:
-                found.append((None, None, outputs))
+                found.append(_Relation(None, None, outputs, of))
         return found
 
     def _table_outputs(self, table_key: str) -> frozenset[str] | None:
@@ -2187,9 +2247,10 @@ class OBQCValidator:
         column: exp.Column,
         owner: exp.Select,
         seen: tuple[_Source, ...],
+        relations: list[_Relation],
         cte_refs: set[int],
         dialect: str = "postgres",
-    ) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...]] | None:
+    ) -> _Stray | None:
         """The reference, when its qualifier names nothing it can see.
 
         ``SELECT products.category FROM orders``: ``products`` may be a table
@@ -2210,10 +2271,16 @@ class OBQCValidator:
         - the parameter of a lambda around it (``x -> x.price``);
         - a query that pivots, whose aliases name no relation sqlglot lists.
 
+        Args:
+            column: The reference.
+            owner: The SELECT it stands in.
+            seen: What :meth:`_scope_sources` says *owner* sees.
+            relations: What :meth:`_visible_relations` says *column* sees.
+            cte_refs: The references to CTEs.
+            dialect: The sqlglot dialect.
+
         Returns:
-            (the reference as written, the qualifier, the column, the names
-            in sight that have the column, the aliases that hide a table of
-            that name), or None.
+            The reference and what may be written instead, or None.
         """
         if (
             column.args.get("db")
@@ -2223,7 +2290,9 @@ class OBQCValidator:
             return None
         qualifier = column.table
         key = qualifier.lower()
-        if any(source.known_as == key for source in seen):
+        in_scope = self._visible_relations(owner, cte_refs, dialect)
+        tested = any(r.name == key for r in in_scope)
+        if not tested and any(source.known_as == key for source in seen):
             return None
         lambda_ = column.find_ancestor(exp.Lambda)
         while lambda_ is not None:
@@ -2232,36 +2301,33 @@ class OBQCValidator:
             lambda_ = lambda_.find_ancestor(exp.Lambda)
         if next(column.root().find_all(exp.Pivot), None) is not None:
             return None
-        relations = self._visible_relations(owner, cte_refs, dialect)
-        if any(name == key for name, _, _ in relations):
-            return None
         having: list[str] = []
+        aliases: list[str] = []
+        hidden: list[str] = []
         name = column.name.lower()
         # Every name a suggestion writes is as the query wrote it, quotes and
         # all: a relation by its alias, the column by the reference itself.
         written_column = column.this.sql(dialect=dialect)
-        for _, relation, outputs in relations:
+        for _, relation, outputs, of in relations:
             # A column of a relation in sight may be a struct the dotted name
             # reads into -- also of one without a name: (SELECT address ...).
             if outputs is None or key in outputs:
                 return None
+            has = name in outputs or isinstance(column.this, exp.Star)
+            if relation and of == key:
+                aliases.append(relation)
+                if has:
+                    hidden.append(f"{relation}.{written_column}")
             if relation and name in outputs:
                 having.append(f"{relation}.{written_column}")
-        written = column.sql(dialect=dialect)
-        # Its table is in sight, by an alias: that is what to write.
-        aliases = [
-            source.short
-            for source in seen
-            if source.table is not None and source.table.lower() == key
-        ]
-        if aliases:
-            having = [f"{alias}.{written_column}" for alias in aliases]
-        return (
-            written,
+        # Its table is in sight by an alias, and has the column: that is meant.
+        return _Stray(
+            column.sql(dialect=dialect),
             qualifier,
             column.name,
-            tuple(dict.fromkeys(having)),
+            tuple(dict.fromkeys(hidden or having)),
             tuple(dict.fromkeys(aliases)),
+            tested,
         )
 
     def _scope_sources(
@@ -4751,17 +4817,27 @@ class OBQCValidator:
                         ),
                         None,
                     )
-            for table in node.find_all(exp.Table):
-                if not table.name or table.find_ancestor(exp.Select) is not node:
-                    continue
-                if hidden and self._within(table, hidden):
-                    continue
-                # An alias hides the name of its table, but on ClickHouse.
-                if key == table.alias_or_name.lower() or (
-                    key == table.name.lower()
-                    and (not dialect or dialect in _READ_HIDDEN_NAMES)
-                ):
+            tables = [
+                table
+                for table in node.find_all(exp.Table)
+                if table.name
+                and table.find_ancestor(exp.Select) is node
+                and not (hidden and self._within(table, hidden))
+            ]
+            for table in tables:
+                if key == table.alias_or_name.lower():
                     return table
+            # A derived table of that name here, before any table further out.
+            if any(
+                name.name.lower() == key and not self._within(name, hidden)
+                for name in self._relation_names(node, set())
+            ):
+                return None
+            # An alias hides the name of its table, but on ClickHouse.
+            if not dialect or dialect in _READ_HIDDEN_NAMES:
+                for table in tables:
+                    if key == table.name.lower():
+                        return table
             here = node
             node = self._enclosing_select(node)
         return None
@@ -4873,11 +4949,17 @@ class OBQCValidator:
         """Rule: a column's qualifier names a table or alias the query can see."""
         if self._schema_cache is None:
             return
-        for written, qualifier, column, having, aliases in result.stray_qualifiers:
+        for stray in result.stray_qualifiers:
+            written, qualifier, column, having, aliases, tested = stray
             in_schema = qualifier.lower() in self._schema_cache.tables
             why = ""
             if aliases:
                 why = f": {qualifier} is read as {' and '.join(aliases)} here"
+            elif tested:
+                why = (
+                    f": a SEMI or ANTI JOIN only tests for {qualifier}, and "
+                    "returns none of its columns"
+                )
             elif in_schema:
                 why = (
                     f": {qualifier} is a table of the schema, but not "
@@ -4898,7 +4980,7 @@ class OBQCValidator:
                         else (
                             f"Join {qualifier}, or qualify {column} by a table "
                             "of the FROM"
-                            if in_schema
+                            if in_schema and not aliases
                             else f"Qualify {column} by a table of the FROM"
                         )
                     ),

@@ -300,7 +300,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the database.
 - **OBQC reports a table name its alias hides.** `SELECT orders.total FROM
   orders AS o` passed, and the database rejected it. ClickHouse runs it, so
-  it still passes there.
+  it still passes there. So is a column of a table that a `SEMI` or `ANTI`
+  join only tests for.
+- **OBQC no longer takes a derived table for the table it is named after.**
+  `SELECT users.quantity FROM (SELECT 1 AS quantity) AS users` was blocked
+  for a column the table `users` does not have.
 
 ## [2.7.0] - 2026-12-07
 

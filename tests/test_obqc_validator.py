@@ -3213,6 +3213,52 @@ class TestQualifiedStar(unittest.TestCase):
         ):
             self.assertEqual(self._errors(sql), [], sql)
 
+    def test_a_derived_table_is_read_before_a_table_further_out(self):
+        derived = "JOIN (SELECT 10 AS total) AS orders ON orders.total = o.total"
+        for sql in (
+            "SELECT orders.name FROM users AS orders WHERE EXISTS "
+            f"(SELECT 1 FROM orders AS o {derived})",
+            # Nor is it the table of the ontology that has its name.
+            "SELECT users.quantity FROM (SELECT 1 AS quantity) AS users",
+            "SELECT orders.* FROM (SELECT 1 AS quantity) AS orders",
+        ):
+            self.assertEqual(self._errors(sql), [], sql)
+
+    def test_a_relation_only_tested_for_returns_no_column(self):
+        why = "a SEMI or ANTI JOIN only tests for users, and returns none of its"
+        for side in ("SEMI", "ANTI"):
+            tested = f"FROM orders o {side} JOIN users ON o.user_id = users.id"
+            for sql in (
+                f"SELECT users.* {tested}",
+                f"SELECT users.name {tested}",
+                f"SELECT o.id {tested} WHERE users.id > 0",
+            ):
+                errors = self._errors(sql)
+                self.assertEqual(len(errors), 1, sql)
+                self.assertIn(why, errors[0], sql)
+            for sql in (
+                f"SELECT o.* {tested}",
+                # The name is free again for a later join.
+                f"SELECT users.name {tested} JOIN users ON users.id = o.user_id",
+            ):
+                self.assertEqual(self._errors(sql), [], sql)
+            # ClickHouse returns the columns of the row it found.
+            left = tested.replace(f"{side} JOIN", f"LEFT {side} JOIN")
+            self.assertEqual(self._errors(f"SELECT users.* {left}", "clickhouse"), [])
+
+    def test_a_suggestion_has_the_column(self):
+        joined = "FROM orders o JOIN users u ON u.id = o.user_id"
+        for column, names in (
+            ("name", ["u.name"]),
+            ("total", ["o.total"]),
+            ("id", ["o.id"]),  # Both have it; orders is what was written.
+            ("*", ["o.*"]),
+            ("nonexistent", []),
+        ):
+            result = self.validator.validate(f"SELECT orders.{column} {joined}")
+            self.assertEqual(result.issues[0].did_you_mean, names, column)
+            self.assertIn("orders is read as o here", result.issues[0].message)
+
     def test_the_star_hides_no_column_beside_it(self):
         errors = self._errors("SELECT o.*, o.nonexistent FROM orders o")
         self.assertEqual(len(errors), 1, errors)
