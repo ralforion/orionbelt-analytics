@@ -72,7 +72,7 @@ from .name_suggestions import (
     listing,
     sql_name,
 )
-from .null_logic import may_hold, stated
+from .null_logic import BESIDE, KEY, VALUE, may_hold, may_hold_apart, stated
 from .personal_data import enabled as personal_data_enabled
 from .relation_rows import KeysOf, TableKeys, time_kind, value_columns
 from .relation_uses import is_distinct
@@ -881,6 +881,11 @@ _NULLS_MATCH = ("", "")
 def _null_target(table: str) -> tuple[str, str]:
     """As :data:`_NULLS_MATCH`, where only *table*'s column, the key, is NULL."""
     return "", table.lower()
+
+
+def _keys_apart(table: str) -> tuple[str, str]:
+    """As :data:`_NULLS_MATCH`, where a row meets a key of *table* not its own."""
+    return "=", table.lower()
 
 
 def _referenced(rel: "RelationshipInfo") -> str:
@@ -2938,7 +2943,9 @@ class OBQCValidator:
 
         Returns:
             Each as its pair of (table, column) with :data:`_NULLS_MATCH`,
-            or for the latter with :func:`_null_target` of the referenced.
+            or for the latter with :func:`_null_target` of the referenced; and
+            with :func:`_keys_apart` where the condition may hold for two keys
+            that differ: ``ON c.id = o.customer_id OR c.vip``.
         """
         joins = select.args["joins"]
         join = joins[position]
@@ -3085,6 +3092,67 @@ class OBQCValidator:
                 read |= {(member, name) for member in members}
         equal = folds.compared.get(position) or {}
 
+        shared = {
+            (member, name): members
+            for name, (members, _) in folds.read_at().items()
+            for member in members
+        }
+
+        def same(column: tuple[str, str]) -> set[tuple[str, str]]:
+            """*column*, and those USING or NATURAL folded into one with it."""
+            return {column} | {(m, column[1]) for m in shared.get(column, ())}
+
+        pairing = (join.kind or "").upper() in _PAIRING_KINDS and (
+            join.args.get("method") or ""
+        ).upper() not in _BOUNDED_METHODS
+
+        def strays(
+            target: tuple[str, str], source: tuple[str, str], beside: set[str]
+        ) -> bool:
+            """Whether a row may meet a *target* that is not its *source*.
+
+            Only where one test reads both: else the join is by something
+            else, of which this key says nothing. Not where another test
+            fixes the target to a value of the row, or to a constant.
+            """
+            keys, values = same(target), same(source)
+
+            def side(column: exp.Column, at: int | None) -> str | None:
+                if not outer(column):
+                    return None
+                held = ref(column, at)
+                if held in keys:
+                    return KEY
+                if held in values:
+                    return VALUE
+                return BESIDE if held[0] in beside else None
+
+            tests = [(test, at) for c, at in conditions for test in conjuncts(c)]
+            read_both = False
+            for test, at in tests:
+                sides = {side(column, at) for column in test.find_all(exp.Column)}
+                if at in (position, None) and {KEY, VALUE} <= sides:
+                    read_both = True
+                if not isinstance(test, (exp.EQ, exp.NullSafeEQ)):
+                    continue
+                ends = (test.this.unnest(), test.expression.unnest())
+                for key, value in (ends, ends[::-1]):
+                    if (
+                        isinstance(key, exp.Column)
+                        and side(key, at) == KEY
+                        and not value.find(exp.Query)
+                        and {side(c, at) for c in value.find_all(exp.Column)}
+                        <= {VALUE, BESIDE}
+                    ):
+                        return False
+            if not read_both:
+                return False
+            places = {id(c): at for t, at in tests for c in t.find_all(exp.Column)}
+            return may_hold_apart(
+                [test for test, _ in tests],
+                lambda column: side(column, places.get(id(column))),
+            )
+
         met = set()
         for other in within:
             table = visible.get(other)
@@ -3108,6 +3176,9 @@ class OBQCValidator:
                     target, source = (own, its) if one == joined.lower() else (its, own)
                     if kept({target: True, source: False}, kind):
                         met.add(frozenset({*ends.items(), _null_target(one)}))
+                    beside = (within | {alias}) - {target[0]}
+                    if pairing and strays(target, source, beside):
+                        met.add(frozenset({*ends.items(), _keys_apart(one)}))
         return frozenset(met)
 
     def _tie_in_where(
@@ -6421,8 +6492,8 @@ class OBQCValidator:
         """Whether a row may match several rows of the table *rel* references.
 
         Where the data showed its key to repeat, or the join pairs a row with
-        NULL keys (:meth:`_nulls_met`) and its columns may hold NULL: a
-        ``UNIQUE`` one may hold several.
+        keys other than its own (:meth:`_nulls_met`); or with NULL ones, where
+        its columns may hold NULL: a ``UNIQUE`` one may hold several.
         """
         if rel.target_not_unique:
             return True
@@ -6451,6 +6522,8 @@ class OBQCValidator:
                     (rel.to_table.lower(), parent.lower()),
                 }
             )
+            if pair | {_keys_apart(one)} in on_comparisons:
+                return True
             here, there = (child, rel.from_table), (parent, rel.to_table)
             source, target = (there, here) if one == rel.from_table else (here, there)
             if not nullable(target[1], target[0]):
@@ -6942,6 +7015,22 @@ class OBQCValidator:
             "sql": union_all_legs(names, links, dialect, bool(joins[0].get("grouped"))),
         }
 
+    @staticmethod
+    def _matched_loosely(fanning: str, rel: RelationshipInfo) -> bool:
+        """Whether *fanning*, the "one" side of *rel*, repeats rows only for how
+        the join is written: its condition holds for other keys, or for NULL."""
+        return _referenced(rel).lower() == fanning.lower() and not rel.target_not_unique
+
+    @staticmethod
+    def _repeats_because(finding: dict[str, Any], one: str, loose: bool) -> str:
+        """Why the joined table repeats the rows of *one*, after its name."""
+        if loose:
+            return (
+                "whose condition may match more than the one row "
+                f"{finding['relationship']} names, as an OR, a range or two NULLs do"
+            )
+        return f"which the ontology puts on the many side of '{one}'"
+
     def _across_suggestion(
         self, finding: dict[str, Any], via: frozenset[str] | None
     ) -> str:
@@ -7102,6 +7191,7 @@ class OBQCValidator:
                         "assumed": rel.assumed,
                         **({"example": example} if example else {}),
                         "_via": via,
+                        "_loose": self._matched_loosely(other, rel),
                     }
 
         return list(findings.values())
@@ -7122,6 +7212,7 @@ class OBQCValidator:
             result, key="distinct_measure_tables", kind=KIND_DISTINCT_MEASURE
         ):
             finding.pop("_via", None)
+            loose = finding.pop("_loose", False)
             result.fan_trap_risk = True
             result.fan_trap_findings.append(finding)
             measure, fanning = finding["measure_table"], finding["fan_out_table"]
@@ -7137,8 +7228,8 @@ class OBQCValidator:
                     severity=OBQCSeverity.WARNING,
                     message=(
                         f"DISTINCT values of '{measure}' added up across the join "
-                        f"to '{fanning}', which the ontology puts on the many side "
-                        f"of '{measure}'. DISTINCT drops equal values, not the "
+                        f"to '{fanning}', "
+                        f"{self._repeats_because(finding, measure, loose)}. DISTINCT drops equal values, not the "
                         f"repeated {measure} rows: two {measure} rows with the "
                         "same value count once." + inferred
                     ),
@@ -7297,6 +7388,7 @@ class OBQCValidator:
             "relationship": self._describe(rel),
             "assumed": rel.assumed,
         }
+        loose = self._matched_loosely(there, rel)
         result.fan_trap_risk = True
         result.fan_trap_findings.append(finding)
         joined = (join_info.get("table") or "").lower()
@@ -7342,8 +7434,8 @@ class OBQCValidator:
                 severity=OBQCSeverity.WARNING,
                 message=(
                     f"COUNT(*) counts the rows the joins make, not {counted} rows: "
-                    f"the join to '{there}', which the ontology puts on the many "
-                    f"side of '{here}', repeats each {counted} row {times}{added}."
+                    f"the join to '{there}', "
+                    f"{self._repeats_because(finding, here, loose)}, repeats each {counted} row {times}{added}."
                     f"{again} Correct if those rows are what you mean to count, "
                     "inflated if not." + inferred
                 ),
@@ -7760,6 +7852,7 @@ class OBQCValidator:
         if inflated:
             for finding in inflated:
                 via = finding.pop("_via", None)
+                loose = finding.pop("_loose", False)
                 assumed = finding["assumed"]
                 record(finding, blocks=not assumed)
                 measure = anchor = finding["measure_table"]
@@ -7770,13 +7863,20 @@ class OBQCValidator:
                         severity=OBQCSeverity.WARNING if assumed else severity,
                         message=(
                             f"Fan-trap: aggregating '{measure}' across the join to "
-                            f"'{fanning}', which the ontology puts on the many side of "
-                            f"'{anchor}'. Each {anchor} row is repeated once per "
+                            f"'{fanning}', "
+                            f"{self._repeats_because(finding, anchor, loose)}. Each {anchor} row is repeated once per "
                             f"matching {fanning} row, so the total is inflated."
                             + (assumption(finding["relationship"]) if assumed else "")
                         ),
                         location="Query structure",
-                        suggestion=self._across_suggestion(finding, via),
+                        suggestion=(
+                            f"Join {fanning} on {finding['relationship']} in every "
+                            "branch of the condition, other tests beside it with "
+                            "AND. If the wider match is meant: "
+                            if loose
+                            else ""
+                        )
+                        + self._across_suggestion(finding, via),
                         related_entities=sorted({measure, fanning, anchor}),
                     )
                 )
@@ -7892,6 +7992,7 @@ class OBQCValidator:
         )
         for finding in counts:
             finding.pop("_via", None)
+            finding.pop("_loose", None)
             result.fan_trap_risk = True
             result.fan_trap_findings.append(finding)
             counted, fanning = finding["measure_table"], finding["fan_out_table"]

@@ -890,6 +890,35 @@ def test_two_nulls_match_in_a_null_safe_join(
     assert not validator.validate(safe, "duckdb").is_valid
 
 
+@pytest.fixture(scope="module")
+def keyed(typed: tuple[Any, OBQCValidator]) -> tuple[Any, OBQCValidator]:
+    """The same database, its orders referencing codes by primary key."""
+    text = {"code": "VARCHAR"}
+    generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+    generator.generate_from_schema(
+        [
+            _table("codes", ["id", "code", "credit"], "id", text, []),
+            _table("marks", ["mark_id", "code"], "mark_id", text, []),
+            _table(
+                "orders",
+                ["order_id", "code", "total"],
+                "order_id",
+                text,
+                [
+                    {
+                        "column": "order_id",
+                        "referenced_table": "codes",
+                        "referenced_column": "id",
+                    }
+                ],
+            ),
+        ]
+    )
+    validator = OBQCValidator()
+    validator.load_ontology(generator.graph, "http://example.com/ontology/")
+    return typed[0], validator
+
+
 NULL_SAFE = "c.code IS NOT DISTINCT FROM o.code"
 
 
@@ -1366,6 +1395,112 @@ def test_a_number_is_compared_as_the_type_it_has(
     sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN refs c ON {condition}"
     assert bool(_doubled(connection, sql)) is doubled, sql
     assert validator.validate(sql, "duckdb").is_valid is not doubled, sql
+
+
+OWN_KEY = "c.id = o.order_id"
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"{OWN_KEY} OR c.credit > 0",
+        f"({OWN_KEY} AND c.credit > 0) OR c.credit > 5",
+        f"{OWN_KEY} OR c.id = o.total - 28",
+        "c.id >= o.order_id",
+        "c.id <> o.order_id",
+        "c.id BETWEEN o.order_id AND o.order_id + 1",
+        "c.id IN (o.order_id, 3)",
+        f"NOT ({OWN_KEY})",
+        f"CASE WHEN {OWN_KEY} THEN 1 WHEN c.credit > 5 THEN 1 ELSE 0 END = 1",
+        f"({OWN_KEY} OR c.credit > 0) IS TRUE",
+    ],
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "orders o JOIN codes c ON {}",
+        "orders o, codes c WHERE ({})",
+        "orders o LEFT JOIN codes c ON {}",
+        "codes c JOIN orders o ON {}",
+        "orders o JOIN (SELECT * FROM codes WHERE credit > 0) c ON {}",
+    ],
+)
+def test_a_condition_wider_than_the_key_repeats_rows(
+    keyed: tuple[Any, OBQCValidator], source: str, condition: str
+) -> None:
+    """A primary key pairs a row with one other, unless something beside it holds."""
+    connection, validator = keyed
+    sql = "SELECT 1, SUM(o.total) FROM " + source.format(condition)
+    assert _doubled(connection, sql), sql
+    result = validator.validate(sql, "duckdb")
+    assert not result.is_valid and result.fan_trap_findings, sql
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"{OWN_KEY} AND (c.credit > 0 OR o.total > 0)",
+        f"({OWN_KEY} AND c.credit > 5) OR ({OWN_KEY} AND o.total > 0)",
+        f"({OWN_KEY} OR c.credit > 0) AND c.id = 2",
+        f"({OWN_KEY} OR c.credit > 0) AND c.id = o.order_id + 1",
+        f"{OWN_KEY} OR FALSE",
+        "NOT (c.id <> o.order_id)",
+        "c.id >= o.order_id AND c.id <= o.order_id",
+        "c.id BETWEEN o.order_id AND o.order_id",
+        "c.id IN (o.order_id)",
+        "(c.id, 1) = (o.order_id, 1)",
+        "CAST(c.id AS VARCHAR) = CAST(o.order_id AS VARCHAR)",
+        "COALESCE(c.id, 0) = COALESCE(o.order_id, 0)",
+        f"CASE WHEN {OWN_KEY} THEN 1 ELSE 0 END = 1",
+        f"({OWN_KEY}) IS TRUE",
+    ],
+)
+def test_a_condition_no_wider_than_the_key_passes(
+    keyed: tuple[Any, OBQCValidator], condition: str
+) -> None:
+    connection, validator = keyed
+    sql = f"SELECT 1, SUM(o.total) FROM orders o JOIN codes c ON {condition}"
+    assert not _doubled(connection, sql), sql
+    assert validator.validate(sql, "duckdb").is_valid, sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # WHERE narrows it to the key again.
+        "SELECT 1, SUM(o.total) FROM orders o LEFT JOIN codes c "
+        f"ON {OWN_KEY} OR c.credit > 0 WHERE {OWN_KEY}",
+        # A SEMI join repeats nothing.
+        "SELECT 1, SUM(o.total) FROM orders o SEMI JOIN codes c "
+        f"ON {OWN_KEY} OR c.credit > 0",
+        # Joined by another key; the test only filters.
+        "SELECT 1, SUM(o.total) FROM orders o JOIN marks m ON m.mark_id = o.order_id "
+        f"JOIN codes c ON c.id = m.mark_id WHERE {OWN_KEY} OR c.credit > 0",
+    ],
+)
+def test_a_wide_condition_that_repeats_nothing_passes(
+    keyed: tuple[Any, OBQCValidator], sql: str
+) -> None:
+    connection, validator = keyed
+    assert not _doubled(connection, sql), sql
+    assert validator.validate(sql, "duckdb").is_valid, sql
+
+
+def test_a_wide_condition_is_named_as_the_cause(
+    keyed: tuple[Any, OBQCValidator],
+) -> None:
+    """The ontology has codes on the "one" side: the condition is to blame."""
+    _, validator = keyed
+    query = f"FROM orders o JOIN codes c ON {OWN_KEY} OR c.credit > 0"
+    result = validator.validate(f"SELECT SUM(o.total) {query}", "duckdb")
+    (issue,) = [i for i in result.issues if "Fan-trap" in i.message]
+    assert "orders.order_id -> codes.id" in issue.message
+    assert "many side" not in issue.message
+    assert "in every branch of the condition" in (issue.suggestion or "")
+    assert not any(key.startswith("_") for key in result.fan_trap_findings[0])
+    counted = validator.validate(f"SELECT COUNT(*) {query}", "duckdb")
+    assert counted.is_valid
+    assert any("whose condition may match" in i.message for i in counted.issues)
 
 
 @pytest.mark.parametrize(

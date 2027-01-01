@@ -240,6 +240,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since `transform_null_in` may be on. An equality in `WHERE` ties the later of the two relations it
   compares, so an earlier one-to-one join is no longer blocked for it, and
   the columns it compares say which relationship a comma join uses.
+- **OBQC blocks a lookup whose condition matches more than its key.**
+  `JOIN customers c ON c.id = o.customer_id OR c.vip` pairs each order with
+  every VIP too, and `c.id <= o.customer_id` with every earlier customer, but
+  the join was trusted as a lookup by primary key and the inflated total
+  passed. The condition is now asked whether it can hold for another key. One
+  that states the key in every branch still passes, and the message names the
+  condition, not the ontology, as the cause.
 - **OBQC judges a CTE by what it reads, not by its name.** A CTE named after
   a table of the schema (`WITH order_items AS (SELECT DISTINCT order_id
   ...)`) was taken for that table, and a total joined to it was blocked. A
