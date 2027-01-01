@@ -3453,22 +3453,98 @@ class TestAliasNamedAsAnotherTable(unittest.TestCase):
                         self._judged(clashing, dialect), plain, (dialect, clashing)
                     )
 
-    def test_a_column_an_alias_names_is_known(self):
-        for sql in (
-            "SELECT u.uname FROM users AS u(uid, uname)",
-            "SELECT uname FROM users AS u(uid, uname)",
-            "SELECT u.uid FROM users AS u(uid, uname) "
-            "JOIN orders o ON o.user_id = u.uid",
-        ):
-            result = self.validator.validate(sql, dialect="duckdb")
-            errors = [i.message for i in result.issues if i.severity.value == "error"]
-            self.assertEqual(errors, [], sql)
-        # Its own names may be gone, so none of them is suggested.
-        result = self.validator.validate(
-            "SELECT u.nam FROM users AS u(uid, uname)", dialect="duckdb"
+    def test_a_listed_name_is_judged_as_the_column_it_is(self):
+        # As written with the names an alias lists, and with the table's own.
+        orders, own = "orders AS o(id, buyer, amount)", "orders AS o"
+        items = "JOIN items i ON i.order_id = o.id"
+        cases = (
+            (f"SELECT SUM(amount) FROM {orders} {items}", "SUM(o.total)", False),
+            (f"SELECT SUM(o.amount) FROM {orders} {items}", "SUM(o.total)", False),
+            (f"SELECT SUM(amount) FROM {orders}", "SUM(o.total)", True),
+            (f"SELECT SUM(o.buyer) FROM {orders}", "SUM(o.user_id)", False),
+            (f"SELECT SUM(buyer) FROM {orders}", "SUM(o.user_id)", False),
+            (f"SELECT buyer, SUM(amount) FROM {orders} GROUP BY buyer", None, True),
+            (
+                f"SELECT SUM(amount) AS amount FROM {orders} ORDER BY amount",
+                None,
+                True,
+            ),
+            # Through the star of a relation.
+            (
+                f"SELECT SUM(d.amount) FROM (SELECT * FROM {orders}) AS d "
+                "JOIN items i ON i.order_id = d.id",
+                None,
+                False,
+            ),
+            # The names of two columns, swapped.
+            ("SELECT SUM(o.user_id) FROM orders AS o(id, total, user_id)", None, True),
+            ("SELECT SUM(o.total) FROM orders AS o(id, total, user_id)", None, False),
         )
-        self.assertEqual(result.issues[0].did_you_mean, [])
-        self.assertIn("uid, uname", result.issues[0].suggestion)
+        for sql, measure, valid in cases:
+            judged = self._judged(sql, "duckdb")
+            self.assertEqual(judged[0], valid, sql)
+            if measure:
+                start = sql.index("SUM(")
+                end = sql.index(")", start) + 1
+                plain = (sql[:start] + measure + sql[end:]).replace(orders, own)
+                self.assertEqual(judged, self._judged(plain, "duckdb"), sql)
+
+    def test_a_listed_measure_is_of_its_table_without_the_places(self):
+        # An ontology from before it had them: which column amount is, it
+        # cannot say, but that the join repeats it, it can.
+        graph, base_uri = create_sample_ontology_graph()
+        validator = OBQCValidator()
+        validator.load_ontology(graph, base_uri)
+        sql = (
+            "SELECT SUM(amount) FROM orders AS o(id, buyer, amount) "
+            "JOIN order_items i ON i.order_id = o.id"
+        )
+        result = validator.validate(sql, dialect="duckdb")
+        self.assertTrue(result.fan_trap_blocking, result.issues)
+        # Nor does a list hide the one of another table, or of an outer query.
+        sql = (
+            "SELECT uid FROM users AS u(uid, uname) WHERE EXISTS "
+            "(SELECT 1 FROM orders AS o(oid) WHERE uname = 'x')"
+        )
+        self.assertTrue(validator.validate(sql, dialect="duckdb").is_valid)
+        sql = (
+            "SELECT uname FROM orders AS o(oid) "
+            "JOIN users AS u(uid, uname) ON o.user_id = uid"
+        )
+        self.assertEqual(validator.validate(sql, dialect="duckdb").issues, [])
+
+    def test_a_listed_name_is_read_where_its_table_is(self):
+        users = "users AS u(id, uname)"
+        for sql in (
+            f"SELECT uname FROM orders o SEMI JOIN {users} ON u.id = o.user_id",
+            f"SELECT uname FROM orders o ANTI JOIN {users} ON u.id = o.user_id",
+            "SELECT o.id FROM orders o JOIN items i ON i.order_id = o.id "
+            f"AND uname = 'x' JOIN {users} ON u.id = o.user_id",
+        ):
+            self.assertFalse(self._judged(sql, "duckdb")[0], sql)
+        for sql in (
+            f"SELECT uname FROM orders o JOIN {users} ON u.id = o.user_id",
+            f"SELECT o.id FROM orders o SEMI JOIN {users} ON uname = 'x'",
+            f"SELECT uname FROM {users} WHERE EXISTS "
+            "(SELECT 1 FROM orders o WHERE uname = 'x' AND o.user_id = u.id)",
+            # By no qualifier: the inner u is another.
+            f"SELECT uname FROM {users} WHERE EXISTS "
+            "(SELECT 1 FROM orders u WHERE uname = 'x')",
+        ):
+            self.assertTrue(self._judged(sql, "duckdb")[0], sql)
+
+    def test_a_name_the_list_replaced_is_reported(self):
+        for column, names in (
+            ("u.name", ["u.uname"]),
+            ("name", ["u.uname"]),
+            ("u.nam", []),
+        ):
+            result = self.validator.validate(
+                f"SELECT {column} FROM users AS u(uid, uname)", dialect="duckdb"
+            )
+            errors = [i for i in result.issues if i.severity == OBQCSeverity.ERROR]
+            self.assertEqual([i.did_you_mean for i in errors], [names], column)
+            self.assertIn("whose alias names the columns", errors[0].message)
 
 
 if __name__ == "__main__":

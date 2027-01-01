@@ -309,8 +309,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In `FROM users u JOIN orders users`, `users.total` is a column of
   `orders`. The joins, types and measures were judged by the table `users`
   or not, depending on the order of the joins.
-- **OBQC knows the columns an alias names.** `SELECT u.uname FROM users AS
-  u(uid, uname)` was blocked.
+- **OBQC reads the columns an alias names as the table's own.** `SELECT
+  u.uname FROM users AS u(uid, uname)` was blocked. Such a column is now
+  judged as the one it renames: `SUM(amount)` of `orders AS o(id, buyer,
+  amount)` is a sum of `orders.total`, and a fan-trap across their items.
 
 ## [2.7.0] - 2026-12-07
 
