@@ -292,6 +292,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never reports (it says `MANAGED`, `EXTERNAL`, `STREAMING_TABLE`, ...), so
   a schema showed no tables -- and without an error, the `SHOW TABLES`
   fallback never ran. Every kind but views now counts as a table.
+- **OBQC no longer blocks `t.*`.** `SELECT o.* FROM orders o` was read as a
+  column named `*` and blocked with "Column '*' not found in table
+  'orders'", in every dialect and for views too; beside an aggregate it
+  was also reported as ungrouped. `t.*` is now judged as a bare `*` is:
+  its qualifier must name a table of the query, and its columns are left
+  to the database.
+- **OBQC reports a table name its alias hides.** `SELECT orders.total FROM
+  orders AS o` passed, and the database rejected it. ClickHouse runs it, so
+  it still passes there. So is a column of a table that a `SEMI` or `ANTI`
+  join only tests for.
+- **OBQC no longer takes a derived table for the table it is named after.**
+  `SELECT users.quantity FROM (SELECT 1 AS quantity) AS users` was blocked
+  for a column the table `users` does not have.
+- **OBQC reads an alias that is the name of another table as the alias.**
+  In `FROM users u JOIN orders users`, `users.total` is a column of
+  `orders`. The joins, types and measures were judged by the table `users`
+  or not, depending on the order of the joins.
+- **OBQC reads the columns an alias names as the table's own.** `SELECT
+  u.uname FROM users AS u(uid, uname)` was blocked. Such a column is now
+  judged as the one it renames: `SUM(amount)` of `orders AS o(id, buyer,
+  amount)` is a sum of `orders.total`, and a fan-trap across their items --
+  also joined `USING` a listed name, or read through `COLUMNS(*)`.
+- **A bare column has the type of the table it is read from.** It was given
+  the type of any table of the ontology with a column of that name, and
+  `total = 'u'` reported as a mismatch where `total` was another's.
+- **A star in parentheses is a star.** `SUM(d.total)` over `(SELECT (*)
+  FROM orders) d` joined to the items passed; DuckDB adds up each order
+  once per item.
 
 ## [2.7.0] - 2026-12-07
 
