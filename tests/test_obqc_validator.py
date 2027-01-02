@@ -3641,6 +3641,88 @@ class TestAliasNamedAsAnotherTable(unittest.TestCase):
             )
             self.assertFalse(self._judged(sql, "duckdb")[0], sql)
 
+    def test_a_table_read_in_two_ways_is_one_whatever_its_case(self):
+        # The sibling of the measured table, in an ontology that keeps case.
+        def info(name, key, parent=None):
+            columns = [ColumnInfo("id", "INTEGER", False, True, False)]
+            columns.append(ColumnInfo(key, "INTEGER", True, False, bool(parent)))
+            columns.append(ColumnInfo("total", "DECIMAL", True, False, False))
+            keys = {"column": key, "referenced_table": parent}
+            keys["referenced_column"] = "id"
+            return TableInfo(name, "main", columns, ["id"], [keys] if parent else [])
+
+        for spell in (str.lower, str.title, str.upper):
+            generator = OntologyGenerator(base_uri="http://example.com/ontology/")
+            orders, items = spell("orders"), spell("items")
+            generator.generate_from_schema(
+                [info(orders, "number"), info(items, "order_id", orders)]
+            )
+            validator = OBQCValidator()
+            validator.load_ontology(generator.graph, "http://example.com/ontology/")
+            for name in ("orders", orders):
+                sql = (
+                    f"SELECT SUM(p.amount) FROM {name} o "
+                    f"JOIN {name} AS p(pid, no, amount) ON p.pid = o.id "
+                    f"JOIN {items} i ON i.order_id = o.id"
+                )
+                response = validator.validate(sql, dialect="duckdb").to_dict()
+                self.assertTrue(response["obqc_fan_trap"]["blocking"], sql)
+                self.assertEqual(len(response["obqc_fan_trap"]["findings"]), 1)
+                self.assertEqual(response["parsed_tables"], [name, items])
+
+    def test_a_response_names_what_the_database_has(self):
+        for sql, condition in (
+            (
+                "SELECT SUM(p.amount) FROM orders AS p(order_id, buyer, amount) "
+                "JOIN items i ON i.order_id = p.order_id",
+                "items.order_id = orders.id",
+            ),
+            (
+                "SELECT SUM(p.amount) FROM orders AS p(pid, buyer, amount) "
+                "JOIN items i ON i.order_id = p.pid AND p.buyer > 2",
+                "items.order_id = orders.id AND orders.user_id > 2",
+            ),
+            (
+                "SELECT SUM(p.amount), SUM(i.quantity) "
+                "FROM orders AS p(pid, buyer, amount) "
+                "JOIN items AS i(iid, pid) ON i.pid = p.pid",
+                "items.order_id = orders.id",
+            ),
+        ):
+            response = self.validator.validate(sql, dialect="duckdb").to_dict()
+            self.assertNotIn("__", str(response), sql)
+            self.assertEqual(response["parsed_tables"], ["orders", "items"])
+            self.assertEqual(response["parsed_joins"][0]["table"], "items")
+            (finding,) = response["obqc_fan_trap"]["findings"]
+            self.assertEqual(finding["relationship"], "items.order_id -> orders.id")
+            self.assertIn(condition, finding["example"]["sql"], sql)
+            self.assertNotRegex(finding["example"]["sql"], r"orders\.(pid|order_id)")
+        sql = "SELECT SUM(o.buyer) FROM orders AS o(oid, buyer)"
+        (issue,) = self.validator.validate(sql, dialect="duckdb").issues
+        self.assertEqual(issue.related_entities, ["orders.user_id"])
+
+    def test_a_bare_column_has_the_type_of_the_table_it_reads(self):
+        for sql, mismatch in (
+            ("SELECT total FROM users AS u(id, total) WHERE total = 'u'", False),
+            ("SELECT total FROM users AS u(id, total) WHERE total = 1", True),
+            ("SELECT total FROM orders WHERE total = 'u'", True),
+            # Of no table: an orders.total is not read here.
+            ("SELECT total FROM (SELECT 'u' AS total) AS d WHERE total = 'u'", False),
+            (
+                "WITH c AS (SELECT 'u' AS total) SELECT total FROM c WHERE total = 'u'",
+                False,
+            ),
+            # Of the query around it.
+            (
+                "SELECT total FROM orders WHERE EXISTS "
+                "(SELECT 1 FROM users u WHERE total = 'u')",
+                True,
+            ),
+        ):
+            issues = self.validator.validate(sql, dialect="duckdb").issues
+            found = OBQCIssueType.TYPE_MISMATCH in {i.issue_type for i in issues}
+            self.assertEqual(found, mismatch, sql)
+
     def test_a_name_the_list_replaced_is_reported(self):
         for column, names in (
             ("u.name", ["u.uname"]),

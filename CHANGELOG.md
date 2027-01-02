@@ -314,6 +314,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   judged as the one it renames: `SUM(amount)` of `orders AS o(id, buyer,
   amount)` is a sum of `orders.total`, and a fan-trap across their items --
   also joined `USING` a listed name, or read through `COLUMNS(*)`.
+- **A bare column has the type of the table it is read from.** It was given
+  the type of any table of the ontology with a column of that name, and
+  `total = 'u'` reported as a mismatch where `total` was another's.
 - **A star in parentheses is a star.** `SUM(d.total)` over `(SELECT (*)
   FROM orders) d` joined to the items passed; DuckDB adds up each order
   once per item.
