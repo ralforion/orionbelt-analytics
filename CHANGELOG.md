@@ -312,7 +312,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OBQC reads the columns an alias names as the table's own.** `SELECT
   u.uname FROM users AS u(uid, uname)` was blocked. Such a column is now
   judged as the one it renames: `SUM(amount)` of `orders AS o(id, buyer,
-  amount)` is a sum of `orders.total`, and a fan-trap across their items.
+  amount)` is a sum of `orders.total`, and a fan-trap across their items --
+  also joined `USING` a listed name, or read through `COLUMNS(*)`.
+- **A star in parentheses is a star.** `SUM(d.total)` over `(SELECT (*)
+  FROM orders) d` joined to the items passed; DuckDB adds up each order
+  once per item.
 
 ## [2.7.0] - 2026-12-07
 

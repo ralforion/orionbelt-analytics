@@ -2813,17 +2813,18 @@ def _write_matched_stars(tree: exp.Expr) -> None:
     """Write each output ``COLUMNS(* ...)`` of *tree* as the star it is.
 
     DuckDB returns for ``SELECT COLUMNS(* REPLACE (1 AS item_id))`` what
-    ``SELECT * REPLACE (1 AS item_id)`` does. Inside a function or under an
+    ``SELECT * REPLACE (1 AS item_id)`` does, and for ``(o.*)``, ``o.*``. Inside a function or under an
     alias it is no star, and stays.
     """
     for select in tree.find_all(exp.Select):
         for projection in list(select.expressions):
             matcher = projection.unnest()
-            if not isinstance(matcher, exp.Columns) or matcher.args.get("unpack"):
+            if matcher.args.get("unpack"):
                 continue
-            star = matcher.this
-            if isinstance(star, exp.Star) or (
-                isinstance(star, exp.Column) and isinstance(star.this, exp.Star)
+            star = matcher.this if isinstance(matcher, exp.Columns) else matcher
+            if star is not projection and (
+                isinstance(star, exp.Star)
+                or (isinstance(star, exp.Column) and isinstance(star.this, exp.Star))
             ):
                 projection.replace(star)
 
